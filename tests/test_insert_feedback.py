@@ -1,12 +1,40 @@
 import pytest
 
 from robot_action_composer.task_runtime.placement.feedback import InsertionProgress
+from robot_action_composer.task_runtime.placement.feedback import damped_correction
 from robot_action_composer.task_runtime.runner import execute_skill_plan
 from robot_action_composer.task_runtime.types import SkillPlan
 
 
 def progress(**kwargs):
     return InsertionProgress((0, 0, 0), (0, 0, -1), .05, .05, **kwargs)
+
+
+def test_damping_scales_residual_but_preserves_single_descent():
+    assert damped_correction((.008, 0, -.064), (0, 0, -.06), .45) == pytest.approx((.0036, 0, -.0618))
+    assert damped_correction((.008, 0, -.004), (0, 0, 0), .45) == pytest.approx((.0036, 0, -.0018))
+    for gain in (0, -1, 2, float('nan')):
+        with pytest.raises(ValueError):
+            damped_correction((0,0,0), (0,0,0), gain)
+
+
+def test_task_failure_propagates_after_cleanup(monkeypatch):
+    from types import SimpleNamespace as NS
+    from robot_action_composer.task_runtime import runner
+    from robot_action_composer.task_runtime.types import BlockSpec
+    calls = []
+    iface = NS(connect=lambda: calls.append('connect'), disconnect=lambda: calls.append('disconnect'))
+    monkeypatch.setattr(runner, '_make_interface', lambda cfg: iface)
+    monkeypatch.setattr(runner, 'SimTimeHelper', lambda: NS(shutdown=lambda: calls.append('shutdown')))
+    monkeypatch.setattr(runner.signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(runner, 'build_queue_runtime_context', lambda **kw: NS())
+    def fail(*a, **kw):
+        raise RuntimeError('alignment did not converge')
+    monkeypatch.setattr(runner, '_execute_block', fail)
+    with pytest.raises(RuntimeError, match='alignment did not converge'):
+        runner.run_task_queue(robot_cfg=NS(), runtime=NS(single_arm=None),
+                              blocks=[BlockSpec('test', {})], reset_env=False)
+    assert calls == ['connect', 'shutdown', 'disconnect']
 
 
 def test_release_requires_measured_seating_not_sent_goal():

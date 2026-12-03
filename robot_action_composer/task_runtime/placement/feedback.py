@@ -3,6 +3,14 @@
 import math
 
 
+def damped_correction(correction, planned_step, gain):
+    """Scale measured residual, without slowing the planned insertion distance."""
+    if not math.isfinite(gain) or not 0 < gain <= 1:
+        raise ValueError("feedback_gain must be in (0, 1]")
+    return tuple(step + gain * (delta - step)
+                 for delta, step in zip(correction, planned_step))
+
+
 class InsertionProgress:
     def __init__(self, rim, direction, approach, depth, *, step=0.01,
                  lateral_tolerance=0.002, axial_tolerance=0.003,

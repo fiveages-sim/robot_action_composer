@@ -82,7 +82,7 @@ from robot_action_composer.task_runtime.placement import (
     xyz,
 )
 from robot_action_composer.task_runtime.placement.frames import resolve_ee_tip_pair
-from robot_action_composer.task_runtime.placement.feedback import InsertionProgress
+from robot_action_composer.task_runtime.placement.feedback import InsertionProgress, damped_correction
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.config.single_arm import (
     QueueSingleArmSlice,
@@ -1063,6 +1063,8 @@ def skill_insert(
     if not math.isfinite(feedback_step) or feedback_step < 0:
         raise ValueError("feedback_step must be >= 0")
     if feedback_step > 0:
+        feedback_gain = float(params.get("feedback_gain", 1.0))
+        damped_correction((0., 0., 0.), (0., 0., 0.), feedback_gain)
         if not (ctx.use_stamped and hover_compensate and live_compensate and align_orientation):
             raise ValueError("feedback insertion requires stamped, hover/live compensation and axis alignment")
         progress = InsertionProgress(
@@ -1100,6 +1102,7 @@ def skill_insert(
                 held_axis_label=held_axis_label,
             )
             measured_index = progress.index
+            previous_goal = progress.point()
             goal = progress.observe(xyz(held_now), alignment.correction_deg)
             print(f"[InsertFeedback] measured={measured_index} next={progress.index}/{len(progress.offsets)-1} "
                   f"attempt={progress.attempts} lateral={progress.last_errors[0]*1000:.2f}mm "
@@ -1123,6 +1126,7 @@ def skill_insert(
             correction = vec_sub(aligned_goal.rim, xyz(eef_now))
             if vec_norm(correction) > feedback_step + max_align_corr:
                 raise RuntimeError("Insertion command correction too large; no descent/release")
+            correction = damped_correction(correction, vec_sub(goal, previous_goal), feedback_gain)
             last_command = vec_add(last_command, correction)
             ori = aligned_goal.orientation
             stages = [_stage(f"TaskQ-Insert-Feedback-{progress.index}", last_command, 0.0,

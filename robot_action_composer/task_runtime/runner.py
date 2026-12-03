@@ -620,6 +620,7 @@ def run_task_queue(
         print("[OK] Task queue completed")
     except Exception as err:
         print(f"[ERROR] Task queue failed: {err}")
+        raise
     finally:
         sim_time.shutdown()
         if robot_connected:

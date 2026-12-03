@@ -171,6 +171,24 @@
   - `place_position` 是**孔口**，不是最终落底；落底由 `insert_axis × insert_depth` 计算。
   - 与 `place_insert_clearance` 完全分离：后者只属于 `single_arm.place` 的工具轴插入。
 
+#### 可选分段反馈插入
+
+`feedback_step > 0` 时改用“接近 → 实测 → 修正/下一段 → 最终实测 → 松爪/撤手”。默认 `0` 保留原流程。要求 `use_stamped`、`hover_compensate`、`live_align_compensate`、`align_orientation` 全部开启，且服务能读取持物点和实际末端。
+
+| 参数 | 默认 | 含义 |
+|---|---:|---|
+| `feedback_step` | 0 m | 最大下探段间距；启用后最多 20 段 |
+| `feedback_gain` | 1.0 | (0,1]；只缩放测量残差，计划段位移完整保留 |
+| `feedback_lateral_tolerance` | 0.002 m | 垂直插入轴的到位阈值 |
+| `feedback_axial_tolerance` | 0.003 m | 沿插入轴的到位阈值 |
+| `feedback_tilt_tolerance_deg` | 3° | 推进前允许的持物轴偏差 |
+| `feedback_max_attempts` | 5 | 每检查点最多修正次数，整数 1–5 |
+| `feedback_contact_correction` | 0.005 m | 进入孔口后允许的横向修正上限 |
+
+反馈使用目标物体局部插入轴，不写死世界 Z。先验收当前检查点再推进；最后深度也须实测通过，才松爪。非有限姿态、超限修正、超过 `max_tilt_deg` 或次数耗尽会抛出异常，不继续后续松爪。任务 runner 清理连接后向调用方传播异常，以非零退出；正常退出仍不等于物理任务成功。
+
+降低 gain 可减小过冲，也可能增加修正次数，需结合精度和上限验收。step 大于 approach_distance + insert_depth 时只有接近点与终点两处检查，仍不会跳过终点验收。这是低频任务反馈，不是持续 world 位姿保持；参数需按目标几何、运动和等待时间验证，不以特定机器人参数作为平台默认。
+
 ### 1.5 回程缓存末端（`single_arm.goto_cache_pose`）
 
 - **效果**：回到 `robot.cache_ee_pose` 记录的缓存末端位姿。
