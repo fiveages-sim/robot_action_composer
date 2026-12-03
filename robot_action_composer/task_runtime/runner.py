@@ -173,10 +173,18 @@ def _execute_block(
             exec_kw.update(dict(execute_stage_kwargs))
         execute_stage_sequence(**exec_kw)
 
-    _run_stages(plan.stages, plan.meta)
-    if plan.replan is not None:
-        print(f"[{runner_prefix}] {idx_label} {label} -> re-planning after coarse stages")
-        _run_stages(plan.replan(), plan.meta, phase=" (replanned)")
+    execute_skill_plan(plan, _run_stages)
+
+
+def execute_skill_plan(plan: SkillPlan, run_stages: Any, *, max_phases: int = 128) -> None:
+    """Execute bounded measurement/command phases; a failed replan sends nothing."""
+    for phase in range(max_phases):
+        run_stages(plan.stages, plan.meta, phase=" (replanned)" if phase else "")
+        if plan.replan is None:
+            return
+        result = plan.replan()
+        plan = result if isinstance(result, SkillPlan) else SkillPlan(result, plan.meta)
+    raise RuntimeError(f"Skill exceeded {max_phases} feedback phases; stopped before next command")
 
 
 def _execute_parallel(

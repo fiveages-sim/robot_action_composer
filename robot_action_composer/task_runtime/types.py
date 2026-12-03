@@ -29,14 +29,15 @@ class SkillPlan:
 
     ``stages`` run first (e.g. approach + coarse align). If ``replan`` is set,
     the runner calls it after those stages complete and executes the returned
-    stages with the same ``meta``. This keeps measurement-dependent planning
+    stages with the same ``meta``, or a new SkillPlan for another feedback phase.
+    The runner bounds chained phases. This keeps measurement-dependent planning
     (precise insert) inside the runner instead of letting skills execute
     motions while planning.
     """
 
     stages: list[StageTarget]
     meta: ExecutionMeta
-    replan: Callable[[], list[StageTarget]] | None = None
+    replan: Callable[[], list[StageTarget] | SkillPlan] | None = None
 
 
 @dataclass(frozen=True)

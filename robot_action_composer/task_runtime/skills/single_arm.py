@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+import math
 from typing import Any
 
 from geometry_msgs.msg import Pose
@@ -81,6 +82,7 @@ from robot_action_composer.task_runtime.placement import (
     xyz,
 )
 from robot_action_composer.task_runtime.placement.frames import resolve_ee_tip_pair
+from robot_action_composer.task_runtime.placement.feedback import InsertionProgress
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.config.single_arm import (
     QueueSingleArmSlice,
@@ -657,6 +659,10 @@ def skill_insert(
         align_orientation：默认 true；把手中物体 held_axis 用最小旋转对齐到
             -insert_axis（保留绕轴 yaw），并重算 EE 位置使物体底部落在孔口。
         held_axis：手中物体参与对齐的局部轴，默认 ``+z``。
+        feedback_step：大于零时启用分段反馈插入（米）；默认关闭。
+            要求 stamped + hover_compensate + live_align_compensate，motion_frame_id
+            必须是任务的静止参考系。每段用实际物体位置和倾角验收，失败不松爪。
+            gripper_action_wait 也是每段反馈前的等待时间，应长于 arm_movel_duration。
     """
     if not isinstance(ctx.task_cfg, QueueSingleArmSlice):
         raise TypeError(
@@ -1052,6 +1058,81 @@ def skill_insert(
     #   3) 一次直线下去，中途不再停顿
     # 这样纠偏发生在空中，管底始终没有接触架面。
     hover_compensate = bool(params.get("hover_compensate", False))
+
+    feedback_step = float(params.get("feedback_step", 0.0))
+    if not math.isfinite(feedback_step) or feedback_step < 0:
+        raise ValueError("feedback_step must be >= 0")
+    if feedback_step > 0:
+        if not (ctx.use_stamped and hover_compensate and live_compensate and align_orientation):
+            raise ValueError("feedback insertion requires stamped, hover/live compensation and axis alignment")
+        progress = InsertionProgress(
+            xyz(target_pose), geometry.insert_dir, approach_distance, float(insert_depth),
+            step=feedback_step,
+            lateral_tolerance=float(params.get("feedback_lateral_tolerance", 0.002)),
+            axial_tolerance=float(params.get("feedback_axial_tolerance", 0.003)),
+            tilt_tolerance_deg=float(params.get("feedback_tilt_tolerance_deg", 3.0)),
+            max_correction=max_align_corr,
+            max_contact_correction=float(params.get("feedback_contact_correction", 0.005)),
+            max_attempts=params.get("feedback_max_attempts", 5),
+            max_tilt_deg=max_tilt_deg,
+        )
+        last_command = geometry.approach
+
+        def _feedback_phase() -> SkillPlan:
+            nonlocal last_command, ori
+            live = resolve_held_object_pose(ctx, params)
+            if live is None:
+                raise RuntimeError("Insertion lost held-object feedback; no release")
+            held_now = _held_in_exec(live[0])
+            tcp_now, _ = read_current_ee_pose_in_motion_frame(
+                iface, handler, base_f, ee_params, label=label
+            )
+            eef_now = feedback_pose_as_eef(ctx, tcp_now, arm_side, tft)
+            if eef_now is None:
+                raise RuntimeError("Insertion requires valid TCP-to-EEF feedback")
+            if base_f != exec_f:
+                eef_now = iface.transform_pose(eef_now, base_f, exec_f, timeout=tft)
+                if eef_now is None:
+                    raise RuntimeError("Insertion lost execution-frame TF; no release")
+            alignment = align_ee_to_object_axis(
+                ee_pose=eef_now, held_pose=held_now, rim_bottom=progress.point(),
+                desired_object_axis=vec_scale(geometry.insert_dir, -1.0),
+                held_axis_label=held_axis_label,
+            )
+            measured_index = progress.index
+            goal = progress.observe(xyz(held_now), alignment.correction_deg)
+            print(f"[InsertFeedback] measured={measured_index} next={progress.index}/{len(progress.offsets)-1} "
+                  f"attempt={progress.attempts} lateral={progress.last_errors[0]*1000:.2f}mm "
+                  f"axial={progress.last_errors[1]*1000:.2f}mm bottom={xyz(held_now)} "
+                  f"tilt={alignment.correction_deg:.2f}deg verified={goal is None}")
+            if goal is None:
+                stages = [_stage("TaskQ-Insert-VerifiedRelease", last_command, gripper_open,
+                                 skip_gripper=False, skip_arrival=True, settle=True)]
+                if retreat_distance > 0:
+                    retreat = vec_sub(last_command, vec_scale(geometry.insert_dir, retreat_distance))
+                    stages.append(_stage("TaskQ-Insert-VerifiedRetreat", retreat, gripper_open,
+                                         skip_gripper=False, skip_arrival=True, settle=True))
+                return SkillPlan(_finalize(stages), meta)
+            aligned_goal = align_ee_to_object_axis(
+                ee_pose=eef_now, held_pose=held_now, rim_bottom=goal,
+                desired_object_axis=vec_scale(geometry.insert_dir, -1.0),
+                held_axis_label=held_axis_label,
+            )
+            # Accumulate measured residual in command space, rather than replacing
+            # the command by measured EE (which would retain drive tracking error).
+            correction = vec_sub(aligned_goal.rim, xyz(eef_now))
+            if vec_norm(correction) > feedback_step + max_align_corr:
+                raise RuntimeError("Insertion command correction too large; no descent/release")
+            last_command = vec_add(last_command, correction)
+            ori = aligned_goal.orientation
+            stages = [_stage(f"TaskQ-Insert-Feedback-{progress.index}", last_command, 0.0,
+                             skip_arrival=True, settle=True)]
+            return SkillPlan(_finalize(stages), meta, _feedback_phase)
+
+        return SkillPlan(
+            _finalize([_stage("TaskQ-Insert-FeedbackHover", geometry.approach, 0.0,
+                              skip_arrival=True, settle=True)]), meta, _feedback_phase
+        )
 
     if not hover_compensate:
         pre_arm = [
