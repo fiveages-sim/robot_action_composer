@@ -562,7 +562,7 @@ def run_task_queue(
                 interface.disconnect()
         finally:
             sim_time.shutdown()
-        sys.exit(0)
+        sys.exit(130)
 
     signal.signal(signal.SIGINT, shutdown_handler)
 

@@ -82,7 +82,7 @@ from robot_action_composer.task_runtime.placement import (
     xyz,
 )
 from robot_action_composer.task_runtime.placement.frames import resolve_ee_tip_pair
-from robot_action_composer.task_runtime.placement.feedback import InsertionProgress, damped_correction
+from robot_action_composer.task_runtime.placement.feedback import InsertionFeedbackError, InsertionProgress, damped_correction
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.config.single_arm import (
     QueueSingleArmSlice,
@@ -661,7 +661,9 @@ def skill_insert(
         held_axis：手中物体参与对齐的局部轴，默认 ``+z``。
         feedback_step：大于零时启用分段反馈插入（米）；默认关闭。
             要求 stamped + hover_compensate + live_align_compensate，motion_frame_id
-            必须是任务的静止参考系。每段用实际物体位置和倾角验收，失败不松爪。
+            必须是任务的静止参考系。每段用实际物体位置和倾角验收。
+        feedback_failure：abort（默认）或 continue_nominal；后者在有限但
+            超差／不收敛时继续剩余计划下探、松爪与回撤，不追逐掉落物。
             gripper_action_wait 也是每段反馈前的等待时间，应长于 arm_movel_duration。
     """
     if not isinstance(ctx.task_cfg, QueueSingleArmSlice):
@@ -722,6 +724,9 @@ def skill_insert(
     live_compensate = bool(params.get("live_align_compensate", True))
     max_align_corr = float(params.get("max_align_corr", 0.03))
     max_tilt_deg = float(params.get("max_tilt_deg", 15.0))
+    failure_mode = str(params.get("feedback_failure", "abort"))
+    if failure_mode not in ("abort", "continue_nominal"):
+        raise ValueError("feedback_failure must be abort or continue_nominal")
     gripper_open = (
         float(params["gripper_open"])
         if params.get("gripper_open") is not None
@@ -919,11 +924,26 @@ def skill_insert(
             )
         return stages
 
+    def _nominal_finish(deep, *, descend=True) -> SkillPlan:
+        stages = []
+        if descend:
+            stages.append(_stage("TaskQ-Insert-NominalDescent", deep, 0.0,
+                                 skip_arrival=True, settle=True))
+        stages.append(_stage("TaskQ-Insert-NominalRelease", deep, gripper_open,
+                             skip_gripper=False, skip_arrival=True, settle=True))
+        if retreat_distance > 0:
+            retreat = vec_sub(deep, vec_scale(geometry.insert_dir, retreat_distance))
+            stages.append(_stage("TaskQ-Insert-NominalRetreat", retreat, gripper_open,
+                                 skip_gripper=False, skip_arrival=True, settle=True))
+        return SkillPlan(_finalize(stages), meta)
+
     def _replan() -> list[StageTarget]:
         held_live = resolve_held_object_pose(ctx, params)
         if held_live is None:
             raise RuntimeError(f"{label}: lost held object during re-plan")
         bottom_now = xyz(_held_in_exec(held_live[0]))
+        if not all(math.isfinite(v) for v in bottom_now):
+            raise RuntimeError("Insertion feedback is nonfinite")
         corr = align_correction(
             target_bottom_rim=xyz(target_pose),
             bottom_now=bottom_now,
@@ -954,6 +974,8 @@ def skill_insert(
         if held_live is None:
             raise RuntimeError(f"{label}: lost held object during re-plan")
         bottom_now = xyz(_held_in_exec(held_live[0]))
+        if not all(math.isfinite(v) for v in bottom_now):
+            raise RuntimeError("Insertion feedback is nonfinite")
         # 悬停时管底相对孔口的高度（正 = 仍在孔口上方）。仅日志/告警用：
         # 若 <= 0 说明没悬起来，纠偏会贴着孔沿做。
         hover_gap = float(bottom_now[2]) - float(xyz(target_pose)[2])
@@ -965,7 +987,7 @@ def skill_insert(
         corr_xy_norm = (dx * dx + dy * dy) ** 0.5
         limit = float(max_align_corr)
         if limit > 0.0 and corr_xy_norm > limit:
-            raise RuntimeError(
+            raise InsertionFeedbackError(
                 "single_arm.insert: hover alignment correction "
                 f"{corr_xy_norm:.4f} m exceeds max_align_corr={limit:.4f} m "
                 f"(bottom_now=({bottom_now[0]:.4f},{bottom_now[1]:.4f}), "
@@ -1079,9 +1101,10 @@ def skill_insert(
             max_tilt_deg=max_tilt_deg,
         )
         last_command = geometry.approach
+        command_index = 0
 
         def _feedback_phase() -> SkillPlan:
-            nonlocal last_command, ori
+            nonlocal last_command, ori, command_index
             live = resolve_held_object_pose(ctx, params)
             if live is None:
                 raise RuntimeError("Insertion lost held-object feedback; no release")
@@ -1125,17 +1148,31 @@ def skill_insert(
             # the command by measured EE (which would retain drive tracking error).
             correction = vec_sub(aligned_goal.rim, xyz(eef_now))
             if vec_norm(correction) > feedback_step + max_align_corr:
-                raise RuntimeError("Insertion command correction too large; no descent/release")
+                raise InsertionFeedbackError("Insertion command correction too large; no descent/release")
             correction = damped_correction(correction, vec_sub(goal, previous_goal), feedback_gain)
             last_command = vec_add(last_command, correction)
+            command_index = progress.index
             ori = aligned_goal.orientation
             stages = [_stage(f"TaskQ-Insert-Feedback-{progress.index}", last_command, 0.0,
                              skip_arrival=True, settle=True)]
-            return SkillPlan(_finalize(stages), meta, _feedback_phase)
+            return SkillPlan(_finalize(stages), meta, _next_feedback_phase)
+
+        def _next_feedback_phase() -> SkillPlan:
+            try:
+                return _feedback_phase()
+            except InsertionFeedbackError as exc:
+                if failure_mode == "abort":
+                    raise
+                # Finish the configured insertion, release and retreat. Never
+                # chase the measured pose of a dropped tube with a large correction.
+                print(f"[InsertFeedback] WARN {exc}; continuing nominal sequence")
+                remaining = progress.offsets[-1] - progress.offsets[command_index]
+                deep = vec_add(last_command, vec_scale(geometry.insert_dir, remaining))
+                return _nominal_finish(deep, descend=remaining > 1e-9)
 
         return SkillPlan(
             _finalize([_stage("TaskQ-Insert-FeedbackHover", geometry.approach, 0.0,
-                              skip_arrival=True, settle=True)]), meta, _feedback_phase
+                              skip_arrival=True, settle=True)]), meta, _next_feedback_phase
         )
 
     if not hover_compensate:
@@ -1149,11 +1186,20 @@ def skill_insert(
         # 悬停只是把管子送到空中位置，精度由随后的空中补偿负责。
         pre_arm = [_stage("TaskQ-Insert-1-Hover", geometry.approach, 0.0, skip_arrival=True, settle=True)]
 
+    def _next_alignment_phase():
+        try:
+            return (_replan_hover if hover_compensate else _replan)()
+        except InsertionFeedbackError as exc:
+            if failure_mode == "abort":
+                raise
+            print(f"[InsertFeedback] WARN {exc}; continuing nominal sequence")
+            return _nominal_finish(geometry.deep)
+
     if live_compensate:
         return SkillPlan(
             stages=_finalize(pre_arm),
             meta=meta,
-            replan=(_replan_hover if hover_compensate else _replan),
+            replan=_next_alignment_phase,
         )
     return SkillPlan(
         stages=_finalize(

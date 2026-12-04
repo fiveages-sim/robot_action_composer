@@ -3,6 +3,10 @@
 import math
 
 
+class InsertionFeedbackError(RuntimeError):
+    """Measured task error; distinct from unavailable feedback or control faults."""
+
+
 def damped_correction(correction, planned_step, gain):
     """Scale measured residual, without slowing the planned insertion distance."""
     if not math.isfinite(gain) or not 0 < gain <= 1:
@@ -63,7 +67,7 @@ class InsertionProgress:
         measured_depth = sum((b-r)*d for b, r, d in zip(bottom, self.rim, self.direction))
         limit = self.max_contact_correction if measured_depth >= 0 else self.max_correction
         if lateral > limit or abs(axial) > self.max_correction or tilt_deg > self.max_tilt_deg:
-            raise RuntimeError(f"Insertion feedback outside correction envelope: lateral={lateral:.4f}m "
+            raise InsertionFeedbackError(f"Insertion feedback outside correction envelope: lateral={lateral:.4f}m "
                                f"axial={axial:.4f}m tilt={tilt_deg:.2f}deg; gripper remains closed")
         arrived = (lateral <= self.lateral_tolerance and abs(axial) <= self.axial_tolerance
                    and tilt_deg <= self.tilt_tolerance_deg)
@@ -73,7 +77,7 @@ class InsertionProgress:
             self.index += 1
             self.attempts = 0
         if self.attempts >= self.max_attempts:
-            raise RuntimeError(f"Insertion feedback did not converge at segment {self.index}: "
+            raise InsertionFeedbackError(f"Insertion feedback did not converge at segment {self.index}: "
                                f"lateral={lateral:.4f}m axial={axial:.4f}m tilt={tilt_deg:.2f}deg; "
                                "no descent/release")
         self.attempts += 1

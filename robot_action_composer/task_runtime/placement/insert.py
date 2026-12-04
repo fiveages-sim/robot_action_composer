@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .feedback import InsertionFeedbackError
+
 from geometry_msgs.msg import Pose
 from ros2_robot_interface.utils.quat_pose import (  # pyright: ignore[reportMissingImports]
     quat_conjugate,
@@ -144,7 +146,7 @@ def align_correction(
     norm = vec_norm(corr)
     limit = float(max_corr)
     if limit > 0.0 and norm > limit:
-        raise RuntimeError(
+        raise InsertionFeedbackError(
             "single_arm.insert: alignment correction "
             f"{norm:.4f} m exceeds max_align_corr={limit:.4f} m "
             f"(bottom_now={bottom_now}, target_rim={target_bottom_rim}); "
