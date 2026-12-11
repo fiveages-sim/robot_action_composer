@@ -15,7 +15,13 @@
 
 ## 1) YAML 结构总览
 
-一个任务 YAML 通常由三块核心内容组成：
+`task_configs/` 下的任务 YAML 支持三种形态（完整链式/流式机制说明见 [`CHAIN_AND_STREAM.md`](CHAIN_AND_STREAM.md)）：
+
+- **原子队列任务**：`task_queue` + `skill_defaults` + `scene_presets`
+- **声明式链式任务（`chain`）**：通过 `chain.steps` 串接多份原子任务与场景预设（与 `task_queue`、`stream` 互斥）
+- **状态驱动流式任务（`stream`）**：用带 `${var}` 占位符 / `when` 条件的 `task_queue` 作为模板，配合 `stream:` 配置持续感知、调度与托盘补货
+
+标准原子队列 YAML 通常由三块核心内容组成：
 
 - `task_queue`：流程本身（按什么顺序跑哪些技能）
 - `skill_defaults`：该任务的默认技能参数
@@ -116,7 +122,9 @@ USD 项目工作区里直接在项目目录运行：`cd "<项目>" && motion-gen
 - `env_scene`（USD 项目工作区专用，见下）
 - `runtime_defaults`
 - `skill_defaults`
-- `task_queue`
+- `task_queue`（与 `chain` 互斥）
+- `chain`（声明式链式编排配置；不校验进 `runtime_defaults`）
+- `stream`（状态驱动流式编排配置；不校验进 `runtime_defaults`）
 - `scene_presets`
 - `objects` / `active_object`（可选；物体清单与默认目标，见下）
 
@@ -357,6 +365,65 @@ task_queue:
 - **多段 chain**：逐级下钻选 **叶子 task folder**（整链锁定同一叶子目录），再逐段选 task + scene；某段可选 ``__all__`` 展开该任务尚未用过的 scene（如 ``black_box_pick/__all__`` → ``default``、``box2``）。仅当本 segment 与前一段**连续且 task_key 相同**时跳过预备块；**不同 task**（搬运 → 黑盒）不跳过。同 task+scene 可重复加入（如首尾各一段搬运）。
 - 单 scene、单段首次执行时照常运行；并行块中可对子步骤分别设置。
 
+### 声明式高层链式任务（`chain`）
+
+除逐块写 `task_queue` 外，可以在 `task_configs/` 下直接编写 `chain` 任务 YAML，把多份已有任务与场景preset串成可共享、可 `--task-key` 一键启动的长程方案（与 `task_queue`、`stream` 互斥）：
+
+```yaml
+task_key: poc_full_demo
+label: "[POC] Full Logistics Demo"
+env_scene: env/Anigon/default_v2.usda
+default_scene: full
+
+chain:
+  steps:
+    - task_key: poc_port4_bimanual_carry
+      scenes: [box01, box02]        # 展开为 box01 -> box02
+    - task_key: poc_navigate_bimanual_2box
+      scenes: __all__               # 展开该任务全部 scene_presets
+    - task_key: poc_port7_navigate_and_carry
+      scene: box01
+      repeat: 2                     # 重复该步骤 2 次
+
+scene_presets:
+  full: {}
+  quick_demo:
+    chain:
+      steps:
+        - task_key: poc_port4_bimanual_carry
+          scene: box01
+        - task_key: poc_port7_navigate_and_carry
+          scene: box01
+```
+
+- 每个 step 可指定 `scene`、`scenes`（列表或 `"__all__"`），或二者都省略以使用目标任务的 `default_scene`；支持嵌套引用其他 `chain` 任务，不可引用 `stream` 任务且禁止循环引用。
+- 运行 `motion-generation` 进入交互式「多段链式」组装完成各段后，会在**开始执行前**询问是否将当前组合保存为 `chain` 任务 YAML，保存后即作为普通任务注册并支持直接运行。
+- 详细展开规则、约束与运行机制见 [`CHAIN_AND_STREAM.md`](CHAIN_AND_STREAM.md)。
+
+### 状态驱动流式编排（`stream`）
+
+在需要围绕多箱、多托盘持续自动搬运（而非写死固定段序）时，可在任务 YAML 中配置 `stream:` 段，并将 `task_queue` / `skill_defaults` 写成带 `${var}` 占位符与 `when: "${flag}"` 条件块的模板；`scene_presets.<name>.stream` 可按档位深度覆盖 `stream` 子项（例如 `fast_cycle`、`finite_layer`）：
+
+```yaml
+task_queue:
+  - skill: single_arm.pick
+    id: first_pull_handle
+    when: "${needs_lateral_pull}"
+skill_defaults:
+  first_pull_handle:
+    arm: "${first_arm}"
+    object_key: "${item_key}"
+    grasp_id: "${first_grasp_id}"
+stream:
+  items: { prim_prefix: /World/default/crates, name_pattern: "crate_*", item_height: 0.23 }
+  sources: [{ zone_id: pallet, object_key: pallet, layout: "2x2", max_layers: 4 }]
+  sinks: [{ zone_id: pallet_01, object_key: pallet_01, layout: "2x2", max_layers: 2, recycle_at_count: 4 }]
+  policy: { pick_order: top_layer_first, routing: fill_first, max_jobs: null }
+  world_flow: { enabled: true }
+```
+
+`stream` 不支持 `--scene __all__`，可通过 `--max-jobs <N>` 在 CLI 覆写本次运行上限（`0` 表示无限循环）。完整字段与机制说明（`WorldStateObserver` / `WorldFlowController` / `StreamScheduler` / `StreamJobJudge` / `robot_postures`）见 [`CHAIN_AND_STREAM.md`](CHAIN_AND_STREAM.md)。
+
 ### real/object-resolution replay 中的导航跳过
 
 real/object-resolution replay 使用交互式 task queue runner。遇到 `nav.*` 导航 skill 时，runner 会在执行前询问：
@@ -387,6 +454,7 @@ real/object-resolution replay 使用交互式 task queue runner。遇到 `nav.*`
 
 ## 6) 常看文档
 
+- 链式与流式编排机制与配置参考：[`CHAIN_AND_STREAM.md`](CHAIN_AND_STREAM.md)
 - 技能库与参数入口：[`SKILLS_REFERENCE.md`](SKILLS_REFERENCE.md)
 - 运行时架构：包根 [`README.md`](../README.md)（**架构与设计**）
 - 机器人配置约定：[`ROBOT_CONFIG.md`](ROBOT_CONFIG.md)

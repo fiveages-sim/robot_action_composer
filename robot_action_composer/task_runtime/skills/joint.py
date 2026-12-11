@@ -13,6 +13,7 @@ from robot_action_composer.motion_generation.tasks.movej_return import (  # pyri
 )
 
 from robot_action_composer.task_runtime.context import QueueRuntimeContext  # pyright: ignore[reportMissingImports]
+from robot_action_composer.task_runtime.log_utils import log_detail, log_sub, log_warn  # pyright: ignore[reportMissingImports]
 from robot_action_composer.task_runtime.registry import register_skill  # pyright: ignore[reportMissingImports]
 from robot_action_composer.task_runtime.types import ExecutionMeta  # pyright: ignore[reportMissingImports]
 
@@ -406,9 +407,9 @@ def skill_movej_to_config(
                 parameters=movej_parameters,
             )
             if ok:
-                print(f"[MoveJ] Set {body_ctrl} {movej_parameters}")
+                log_detail(f"[MoveJ] Set {body_ctrl} {movej_parameters}")
             else:
-                print(f"[MoveJ] WARN: failed to set {body_ctrl} {movej_parameters}")
+                log_warn(f"[MoveJ] failed to set {body_ctrl} {movej_parameters}")
                 restore_interpolation = [
                     item for item in restore_interpolation if item[0] != body_ctrl
                 ]
@@ -425,15 +426,15 @@ def skill_movej_to_config(
                     auto_switch_fsm=not skip_fsm_change,
                 )
                 moved = True
-                print(
+                log_detail(
                     f"[MoveJ] coordinated  body={body_positions is not None} "
                     f"L={left_positions is not None} R={right_positions is not None} "
                     f"head={head_positions is not None}"
                 )
                 if body_positions is not None:
-                    print(f"[MoveJ] body target={body_positions} check_idx={sorted(body_check)}")
+                    log_detail(f"[MoveJ] body target={body_positions} check_idx={sorted(body_check)}")
             except Exception as exc:
-                print(f"[MoveJ] WARN: send_coordinated_joint_positions failed: {exc}")
+                log_warn(f"[MoveJ] send_coordinated_joint_positions failed: {exc}")
 
         if moved and (left_positions or right_positions or body_positions):
             result = interface.wait_until_joint_arrive(
@@ -450,15 +451,26 @@ def skill_movej_to_config(
                 time_now_fn=time_now_fn,
                 sleep_fn=sleep_fn,
             )
+            active_parts = [
+                lbl
+                for lbl, present in (
+                    ("body", body_positions is not None),
+                    ("L", left_positions is not None),
+                    ("R", right_positions is not None),
+                    ("head", head_positions is not None),
+                )
+                if present
+            ]
+            parts_summary = "+".join(active_parts) if active_parts else "joints"
             if result.get("arrived"):
-                print("[MoveJ] Arrived at target config.")
+                log_sub(f"movej: {parts_summary} -> OK")
             else:
                 l_err = result.get("left_error_max_abs")
                 r_err = result.get("right_error_max_abs")
                 b_err = result.get("body_error_max_abs")
-                print(f"[MoveJ] WARN: timeout. L_err={l_err}  R_err={r_err}  Body_err={b_err}")
+                log_warn(f"[MoveJ] timeout ({parts_summary}). L_err={l_err} R_err={r_err} Body_err={b_err}")
                 if result.get("body_joint_errors"):
-                    print(f"[MoveJ] body per-joint err (idx:rad): {result['body_joint_errors']}")
+                    log_warn(f"[MoveJ] body per-joint err (idx:rad): {result['body_joint_errors']}")
     finally:
         for body_ctrl, previous in restore_interpolation:
             ok = interface.set_node_parameters(
@@ -466,10 +478,10 @@ def skill_movej_to_config(
                 parameters={"movej_interpolation_type": previous},
             )
             if ok:
-                print(f"[MoveJ] Restored {body_ctrl}.movej_interpolation_type = {previous}")
+                log_detail(f"[MoveJ] Restored {body_ctrl}.movej_interpolation_type = {previous}")
             else:
-                print(
-                    f"[MoveJ] WARN: failed to restore {body_ctrl}.movej_interpolation_type = {previous}"
+                log_warn(
+                    f"[MoveJ] failed to restore {body_ctrl}.movej_interpolation_type = {previous}"
                 )
 
     return [], _joint_meta(ctx)

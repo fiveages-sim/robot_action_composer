@@ -7,6 +7,7 @@ from robot_action_composer.task_runtime.stream.models import (
     PalletGeometry,
     PalletOccupancy,
     PalletZoneSpec,
+    RobotPosturesSpec,
     RoutingPolicySpec,
     StreamConfig,
     StreamJob,
@@ -15,20 +16,32 @@ from robot_action_composer.task_runtime.stream.models import (
     parse_stream_config,
 )
 from robot_action_composer.task_runtime.stream.judge import (
+    JUDGE_SCHEMA_VERSION,
+    FailureCategory,
     JobJudgeReport,
     JudgeAbortError,
     JudgeCheckResult,
+    RouteAction,
     RunJudgeReport,
+    StepFeedbackRecord,
     StreamJobJudge,
+    classify_failure,
     format_job_report,
+)
+from robot_action_composer.task_runtime.stream.probes import (
+    DeterministicProbeCollector,
+    ProbeThresholds,
+    parse_urdf_joint_limits,
 )
 from robot_action_composer.task_runtime.stream.runner import (
     StreamRunSummary,
     run_stream_task,
 )
 from robot_action_composer.task_runtime.stream.scheduler import (
+    BUILTIN_ROBOT_POSTURES,
     StreamScheduler,
     compute_bimanual_crate_pick_binding,
+    resolve_robot_postures,
 )
 from robot_action_composer.task_runtime.stream.template import (
     build_job_runtime,
@@ -41,8 +54,12 @@ from robot_action_composer.task_runtime.stream.world_flow import (
 from robot_action_composer.task_runtime.stream.world_state import WorldStateObserver
 
 __all__ = [
+    "BUILTIN_ROBOT_POSTURES",
+    "DeterministicProbeCollector",
+    "FailureCategory",
     "ItemPoolSpec",
     "ItemState",
+    "JUDGE_SCHEMA_VERSION",
     "JobJudgeReport",
     "JudgeAbortError",
     "JudgeCheckResult",
@@ -50,8 +67,12 @@ __all__ = [
     "PalletGeometry",
     "PalletOccupancy",
     "PalletZoneSpec",
+    "ProbeThresholds",
+    "RobotPosturesSpec",
+    "RouteAction",
     "RoutingPolicySpec",
     "RunJudgeReport",
+    "StepFeedbackRecord",
     "StreamConfig",
     "StreamJob",
     "StreamJobJudge",
@@ -63,9 +84,12 @@ __all__ = [
     "WorldSnapshot",
     "WorldStateObserver",
     "build_job_runtime",
+    "classify_failure",
     "compute_bimanual_crate_pick_binding",
     "format_job_report",
     "parse_stream_config",
+    "parse_urdf_joint_limits",
     "render_template_value",
+    "resolve_robot_postures",
     "run_stream_task",
 ]

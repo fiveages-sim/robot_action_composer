@@ -13,6 +13,7 @@ from robot_action_composer.motion_generation.tasks.movej_return import (  # pyri
 )
 
 from robot_action_composer.task_runtime.context import QueueRuntimeContext
+from robot_action_composer.task_runtime.log_utils import log_detail, log_sub, log_warn
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.types import ExecutionMeta
 
@@ -342,11 +343,11 @@ def skill_send_mode_command(
 
     for command in cmds:
         iface.send_mode_command(command)
-        print(f"[Session] robot.send_mode_command command={command!r}")
+        log_detail(f"[Session] robot.send_mode_command command={command!r}")
 
     ok = True
     if wait_for_state and hasattr(iface, "wait_until_mode_commands_applied"):
-        print(
+        log_detail(
             f"[Session] robot.send_mode_command waiting up to {wait_timeout:.1f}s "
             f"for modes={cmds!r}"
         )
@@ -359,7 +360,7 @@ def skill_send_mode_command(
             )
         )
         if ok:
-            print(f"[Session] robot.send_mode_command wait_ok=True modes={cmds!r}")
+            log_detail(f"[Session] robot.send_mode_command wait_ok=True modes={cmds!r}")
     elif wait_for_state and hasattr(iface, "wait_until_mode_command_applied"):
         # 旧接口兜底：仍按批末一次确认最后一条
         ok = bool(
@@ -377,11 +378,13 @@ def skill_send_mode_command(
         )
         if require_confirmed:
             raise RuntimeError(message)
-        print(f"[Session] WARN: {message}")
+        log_warn(message)
+    else:
+        log_sub(f"mode: {', '.join(cmds)} -> {'OK' if ok else 'SENT'}")
 
     if settle_extra > 0.0:
         sleep_fn(settle_extra)
-        print(f"[Session] robot.send_mode_command settle_extra={settle_extra:.3f}s")
+        log_detail(f"[Session] robot.send_mode_command settle_extra={settle_extra:.3f}s")
     return [], _session_meta(ctx)
 
 
@@ -436,7 +439,7 @@ def skill_head_recenter(
     poll_now_fn = sim_time.now_seconds if sim_time else time.monotonic
 
     iface.send_mode_command("HEAD_TRACKING")
-    print("[Session] robot.head_recenter command='HEAD_TRACKING'")
+    log_detail("[Session] robot.head_recenter command='HEAD_TRACKING'")
 
     if wait_for_state:
         ok = True
@@ -465,7 +468,7 @@ def skill_head_recenter(
             )
             if require_confirmed:
                 raise RuntimeError(message)
-            print(f"[Session] WARN: {message}")
+            log_warn(message)
 
     reported_frame = ""
     if explicit_pos is None:
@@ -502,12 +505,13 @@ def skill_head_recenter(
         iface.send_head_target_stamped(frame_id=frame, pose=pose)
     else:
         iface.send_head_target(pose)
-    print(
+    log_detail(
         f"[Session] robot.head_recenter head target "
         f"pos=({px:.3f},{py:.3f},{pz:.3f}) "
         f"quat_xyzw=({qx:.3f},{qy:.3f},{qz:.3f},{qw:.3f}) "
         f"frame={frame}"
     )
+    log_sub(f"head_recenter: ({px:.3f}, {py:.3f}, {pz:.3f}) ({frame})")
 
     if settle_time > 0.0:
         sleep_fn(settle_time)
@@ -584,11 +588,13 @@ def skill_fsm_command(
 
     name_of = {FSM_HOME: "HOME", FSM_HOLD: "HOLD", FSM_OCS2: "OCS2", FSM_MOVEJ: "MOVEJ"}
     for idx, code in enumerate(seq):
-        print(f"[Session] robot.fsm_command → {name_of.get(code, code)}")
+        cname = name_of.get(code, code)
+        log_detail(f"[Session] robot.fsm_command → {cname}")
         iface.send_fsm_command(code)
         sleep_fn(max(0.0, settle))
         getter = getattr(iface, "get_fsm_state", None)
         if getter is None:
+            log_sub(f"fsm: {cname} -> SENT")
             continue
         t0 = time.monotonic()
         ok = False
@@ -601,29 +607,23 @@ def skill_fsm_command(
                 pass
             sleep_fn(0.1)
         if ok:
-            print(f"[Session] robot.fsm_command confirmed {name_of.get(code, code)}")
+            log_detail(f"[Session] robot.fsm_command confirmed {cname}")
+            log_sub(f"fsm: {cname} -> OK")
         else:
-            msg = (f"robot.fsm_command: FSM did not reach {name_of.get(code, code)} "
-                   f"within {timeout:.1f}s")
+            msg = f"robot.fsm_command: FSM did not reach {cname} within {timeout:.1f}s"
             if require:
                 raise RuntimeError(msg)
-            print(f"[Session] WARN: {msg}")
+            log_warn(msg)
 
         # ---- 关键：HOME 是**异步插值**，FSM 立刻报 HOME 但动作还没做完 ----
-        #
-        # 运控的 StateHome 会 "Starting interpolation to home configuration
-        # over N seconds"（参数 home_duration，实测 5.0s）。而 /fsm_state 在
-        # 插值**开始时**就已经是 HOME 了。所以「确认到位」不等于「动作完成」——
-        # 立刻切下一个状态（HOLD）会把插值打断，机器人刚往 home 走就停了。
-        #
-        # 这里对 HOME 额外等一段插值时间（motion_wait，默认 6.0s > 5.0s）。
-        # 对其它状态不需要（HOLD/OCS2 是瞬时切换）。
         is_home = int(code) == int(FSM_HOME)
         if is_home and idx < len(seq) - 1:
             wait = float(params.get("motion_wait", 6.0))
             if wait > 0:
-                print(f"[Session] robot.fsm_command 等 HOME 插值完成 {wait:.1f}s "
-                      f"（home_duration 默认 5.0s）")
+                log_detail(
+                    f"[Session] robot.fsm_command 等 HOME 插值完成 {wait:.1f}s "
+                    f"（home_duration 默认 5.0s）"
+                )
                 sleep_fn(wait)
 
     return [], _session_meta(ctx)

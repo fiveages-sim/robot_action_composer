@@ -193,3 +193,73 @@ def test_motion_main_parses_isaac_headless_flags(monkeypatch: pytest.MonkeyPatch
     assert args.sim == "isaac-headless"
     assert args.keep_sim is True
     assert args.isaac_physics == "newton"
+
+
+@pytest.mark.parametrize("sim_choice", ["isaac-newton", "isaac-newton-headless"])
+def test_motion_main_parses_isaac_newton_sim_choices(
+    monkeypatch: pytest.MonkeyPatch,
+    sim_choice: str,
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["motion-generation", "--sim", sim_choice],
+    )
+    args = motion_main._parse_args()
+    assert args.sim == sim_choice
+
+
+def test_managed_isaac_process_asset_region_env_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_runner = tmp_path / "tools" / "launch_scene.sh"
+    fake_runner.parent.mkdir(parents=True, exist_ok=True)
+    fake_runner.write_text("#!/bin/bash\n", encoding="utf-8")
+    fake_usd = tmp_path / "scene.usda"
+    fake_usd.write_text("#usda 1.0\n", encoding="utf-8")
+    ready_path = tmp_path / "ready.json"
+    log_path = tmp_path / "isaac.log"
+
+    monkeypatch.setattr(isaac_launcher, "find_fasim_isaac_runner", lambda: fake_runner)
+    monkeypatch.setattr(isaac_launcher, "_default_ready_path", lambda: ready_path)
+    monkeypatch.setattr(isaac_launcher, "_default_log_path", lambda: log_path)
+
+    spawned_cmds: list[list[str]] = []
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            spawned_cmds.append(list(cmd))
+            self.pid = 42425
+            self.returncode = None
+            ready_path.write_text(json.dumps({"status": "playing", "pid": 51516}), encoding="utf-8")
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.returncode = 0
+            return 0
+
+    monkeypatch.setattr(isaac_launcher.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(isaac_launcher, "probe_isaac_sim", lambda *, timeout_sec=0.5: True)
+    monkeypatch.setattr(
+        "robot_action_composer.hardware_detection.read_robot_description_from_ros",
+        lambda *, timeout_sec=1.5: "<robot name='w2'/>",
+    )
+    monkeypatch.setattr(isaac_launcher, "_wait_for_joint_states", lambda *, timeout_sec=15.0: True)
+    monkeypatch.setattr(isaac_launcher.os, "kill", lambda _pid, _sig: None)
+
+    monkeypatch.setenv("FASIM_ISAAC_ASSET_REGION", "us")
+    proc_env = isaac_launcher.ManagedIsaacProcess(usd_path=fake_usd, headless=True)
+    assert spawned_cmds[-1][-2:] == ["--asset-region", "us"]
+    proc_env.close()
+
+    proc_override = isaac_launcher.ManagedIsaacProcess(
+        usd_path=fake_usd,
+        headless=True,
+        asset_region="china",
+    )
+    assert spawned_cmds[-1][-2:] == ["--asset-region", "china"]
+    proc_override.close()

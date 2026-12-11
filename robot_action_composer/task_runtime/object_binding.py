@@ -6,6 +6,11 @@ from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
 
+from robot_action_composer.task_runtime.log_utils import (
+    log_detail,
+    log_warn,
+)
+
 _IDENTITY_XYZ = (0.0, 0.0, 0.0)
 _IDENTITY_XYZW = (0.0, 0.0, 0.0, 1.0)
 
@@ -348,25 +353,25 @@ def resolve_object_local_offset_from_grasp_prim(
     rel = backend.get_prim_relative_pose(obj, grasp)
     if rel is not None:
         offset = (float(rel[0][0]), float(rel[0][1]), float(rel[0][2]))
-        print(
+        log_detail(
             f"[ObjectBind] grasp offset via {backend.name}: {obj} → {grasp} "
             f"xyz=({offset[0]:.6f}, {offset[1]:.6f}, {offset[2]:.6f})"
         )
     else:
-        print(f"[ObjectBind] resolving grasp offset via /get_prim_attribute: {obj} → {grasp}")
+        log_detail(f"[ObjectBind] resolving grasp offset via /get_prim_attribute: {obj} → {grasp}")
         offset = _compose_local_chain_translation(obj, grasp)
-        print(
+        log_detail(
             f"[ObjectBind] grasp offset xyz=({offset[0]:.6f}, {offset[1]:.6f}, {offset[2]:.6f})"
         )
     norm = (offset[0] ** 2 + offset[1] ** 2 + offset[2] ** 2) ** 0.5
     if norm < 1e-6:
-        print(
-            f"[ObjectBind] WARN: grasp offset for {obj} → {grasp} is ~zero; "
+        log_warn(
+            f"[ObjectBind] grasp offset for {obj} → {grasp} is ~zero; "
             "xformOp attributes may be missing (would grasp the object origin)."
         )
     elif norm > 2.0:
-        print(
-            f"[ObjectBind] WARN: grasp offset for {obj} → {grasp} is {norm:.3f} m; "
+        log_warn(
+            f"[ObjectBind] grasp offset for {obj} → {grasp} is {norm:.3f} m; "
             "check the grasp prim path / authored transforms."
         )
     if cache is not None:
@@ -398,14 +403,14 @@ def resolve_object_local_orient_from_grasp_prim(
     rel = backend.get_prim_relative_pose(obj, grasp)
     if rel is not None:
         orient = (float(rel[1][0]), float(rel[1][1]), float(rel[1][2]), float(rel[1][3]))
-        print(
+        log_detail(
             f"[ObjectBind] grasp orient via {backend.name}: {obj} → {grasp} "
             f"xyzw=({orient[0]:.6f}, {orient[1]:.6f}, {orient[2]:.6f}, {orient[3]:.6f})"
         )
     else:
-        print(f"[ObjectBind] resolving grasp orient via /get_prim_attribute: {obj} → {grasp}")
+        log_detail(f"[ObjectBind] resolving grasp orient via /get_prim_attribute: {obj} → {grasp}")
         orient = _compose_local_chain_orient(obj, grasp)
-        print(
+        log_detail(
             f"[ObjectBind] grasp orient xyzw=({orient[0]:.6f}, {orient[1]:.6f}, "
             f"{orient[2]:.6f}, {orient[3]:.6f})"
         )
@@ -596,26 +601,26 @@ def resolve_prim_relative_pose(
     if rel is not None:
         xyz = (float(rel[0][0]), float(rel[0][1]), float(rel[0][2]))
         xyzw = (float(rel[1][0]), float(rel[1][1]), float(rel[1][2]), float(rel[1][3]))
-        print(
+        log_detail(
             f"[ObjectBind] ee_tip via {backend.name}: {parent} → {tip} "
             f"xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
             f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
         )
     else:
         try:
-            print(f"[ObjectBind] resolving ee_tip via /get_entity_state: {parent} → {tip}")
+            log_detail(f"[ObjectBind] resolving ee_tip via /get_entity_state: {parent} → {tip}")
             xyz, xyzw = _relative_pose_from_entity_world(parent, tip)
-            print(
+            log_detail(
                 f"[ObjectBind] ee_tip (entity) xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
                 f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
             )
         except Exception as exc:
-            print(
+            log_detail(
                 f"[ObjectBind] ee_tip entity-state failed ({exc}); "
                 "falling back to /get_prim_attribute local chain"
             )
             xyz, xyzw = _compose_local_chain_pose(parent, tip)
-            print(
+            log_detail(
                 f"[ObjectBind] ee_tip (local) xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
                 f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
             )

@@ -31,6 +31,13 @@ from robot_action_composer.task_runtime.context import (
     QueueRuntimeContext,
     set_thread_block_meta,
 )
+from robot_action_composer.task_runtime.log_utils import (
+    compact_idx_label,
+    log_block_header,
+    log_detail,
+    log_sub,
+    log_warn,
+)
 from robot_action_composer.task_runtime.merge.utils import reset_settle_entity_path_from_queue
 from robot_action_composer.task_runtime.registry import get_skill
 from robot_action_composer.task_runtime.config.merged import MergedQueueConfig
@@ -116,15 +123,17 @@ def _execute_block(
     label = _block_label(spec)
     skip_reason = _skip_repeat_reason(ctx)
     if skip_reason is not None and spec.skip_when_not_first_scene:
-        print(
-            f"[{runner_prefix}] {idx_label} {label} -> skipped "
-            f"(skip_when_not_first_scene, {skip_reason})",
+        log_block_header(
+            runner_prefix,
+            idx_label,
+            block_id=spec.id,
+            skill=spec.skill,
+            extra=f"-> skipped ({skip_reason})",
         )
         return
+    log_block_header(runner_prefix, idx_label, block_id=spec.id, skill=spec.skill)
     if spec.start_delay_s > 0.0:
-        print(
-            f"[{runner_prefix}] {idx_label} {spec.skill!r} delaying {spec.start_delay_s:.3f}s before dispatch",
-        )
+        log_detail(f"delaying {spec.start_delay_s:.3f}s before dispatch")
         ctx.sim_time.sleep(spec.start_delay_s)
     skill_fn = get_skill(spec.skill)
     result = skill_fn(ctx, spec.params)
@@ -136,14 +145,12 @@ def _execute_block(
 
     def _run_stages(stages: list[Any], meta: Any, *, phase: str = "") -> None:
         if not stages:
-            print(
-                f"[{runner_prefix}] {idx_label} {label} -> "
-                f"(no stages / inline-only){phase}"
-            )
+            log_detail(f"{label} -> inline-only{phase}")
             return
-        print(
-            f"[{runner_prefix}] {idx_label} {label} -> {len(stages)} stage(s){phase}"
-        )
+        if len(stages) > 1:
+            log_sub(f"running {len(stages)} stages{phase}")
+        else:
+            log_detail(f"executing 1 stage{phase}")
         exec_kw: dict[str, Any] = dict(
             interface=ctx.interface,
             sequence=stages,
@@ -187,7 +194,7 @@ def _execute_block(
         except JudgeAbortError:
             raise
         except Exception as exc:  # noqa: BLE001
-            print(f"[{runner_prefix}] WARN: post_block_hook failed on {label}: {exc}")
+            log_warn(f"post_block_hook failed on {label}: {exc}")
 
 
 def execute_skill_plan(plan: SkillPlan, run_stages: Any, *, max_phases: int = 128) -> None:
@@ -221,12 +228,15 @@ def _execute_parallel(
         for i, sub in enumerate(par_spec.skills):
             if _should_skip_repeat_block(ctx, sub):
                 reason = _skip_repeat_reason(ctx) or "repeat batch"
-                print(
-                    f"[{runner_prefix}] {idx_label}[{i}] {_block_label(sub)} -> skipped "
-                    f"(skip_when_not_first_scene, {reason})",
+                log_block_header(
+                    runner_prefix,
+                    f"{idx_label}[{i}]",
+                    block_id=sub.id,
+                    skill=sub.skill,
+                    extra=f"-> skipped ({reason})",
                 )
     if not active:
-        print(f"[{runner_prefix}] {idx_label} parallel({len(par_spec.skills)}) -> all sub-steps skipped")
+        print(f"[{runner_prefix} {compact_idx_label(idx_label)}] parallel({len(par_spec.skills)}) -> all skipped")
         return
     _execute_parallel_active_subset(
         ctx,
@@ -256,11 +266,11 @@ def _execute_parallel_active_subset(
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     if not active_specs:
-        print(f"[{runner_prefix}] {idx_label} parallel({len(par_spec.skills)}) -> all sub-steps skipped")
+        print(f"[{runner_prefix} {compact_idx_label(idx_label)}] parallel({len(par_spec.skills)}) -> all skipped")
         return
 
     n = len(active_specs)
-    print(f"[{runner_prefix}] {idx_label} parallel({n}) -> dispatching {n} skill(s)")
+    print(f"[{runner_prefix} {compact_idx_label(idx_label)}] parallel({n})")
     errors: list[BaseException] = []
     lock = threading.Lock()
 
@@ -299,7 +309,7 @@ def _execute_parallel_active_subset(
 
     if errors:
         raise errors[0]
-    print(f"[{runner_prefix}] {idx_label} parallel({n}) -> all done")
+    log_detail(f"{idx_label} parallel({n}) done")
 
 
 def _make_interface(robot_cfg: Any) -> Any:

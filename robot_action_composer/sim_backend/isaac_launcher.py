@@ -128,7 +128,8 @@ class ManagedIsaacProcess:
         usd_path: Path | str,
         headless: bool = False,
         physics: str | None = None,
-        startup_timeout_sec: float = 240.0,
+        asset_region: str | None = None,
+        startup_timeout_sec: float | None = None,
         keep_alive: bool = False,
     ) -> None:
         self.usd_path = Path(usd_path).expanduser().resolve()
@@ -137,6 +138,12 @@ class ManagedIsaacProcess:
 
         self.headless = bool(headless)
         self.physics = str(physics).strip().lower() if physics else None
+        raw_region = (
+            str(asset_region).strip().lower()
+            if asset_region
+            else os.environ.get("FASIM_ISAAC_ASSET_REGION", "").strip().lower()
+        )
+        self.asset_region = raw_region or None
         self.keep_alive = bool(keep_alive)
         self._proc: subprocess.Popen | None = None
         self._log_file: TextIO | None = None
@@ -157,6 +164,8 @@ class ManagedIsaacProcess:
             cmd.append("--headless")
         if self.physics:
             cmd.extend(["--physics", self.physics])
+        if self.asset_region:
+            cmd.extend(["--asset-region", self.asset_region])
 
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_file = open(self.log_path, "w", encoding="utf-8", buffering=1)
@@ -173,7 +182,12 @@ class ManagedIsaacProcess:
             start_new_session=True,
         )
         try:
-            self._wait_ready(timeout_sec=startup_timeout_sec)
+            resolved_timeout = (
+                float(startup_timeout_sec)
+                if startup_timeout_sec is not None
+                else float(os.environ.get("FASIM_ISAAC_STARTUP_TIMEOUT", "240.0") or "240.0")
+            )
+            self._wait_ready(timeout_sec=resolved_timeout)
         except Exception:
             self.close(force=True)
             raise

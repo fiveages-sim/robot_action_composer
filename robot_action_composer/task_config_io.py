@@ -7,9 +7,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from robot_action_composer.task_chain import (
+    is_chain_task,
+    validate_chain_task_structure,
+    validate_discovered_chains,
+)
+
 _FORBIDDEN_ROOT_KEYS: frozenset[str] = frozenset({"pick", "place", "handover", "carry", "drawer"})
-# skill_params / objects / active_object / stream live on task or scene root but are not runtime_defaults
-_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset({"skill_params", "objects", "active_object", "stream"})
+# skill_params / objects / active_object / stream / chain live on task or scene root but are not runtime_defaults
+_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset({"skill_params", "objects", "active_object", "stream", "chain"})
 RUNTIME_DEFAULTS_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "base_link_entity_path",
@@ -231,11 +237,17 @@ def discover_task_configs(
                 raise ValueError(
                     f"Task config {path.relative_to(task_cfg_dir)!s} must define string task_key: {task_cfg_dir}"
                 )
-            tq = raw.get("task_queue")
-            if not isinstance(tq, list) or len(tq) == 0:
-                raise ValueError(
-                    f"Robot {robot_dir_name!r} task {task_key!r}: requires a non-empty list 'task_queue'."
+            if is_chain_task(raw):
+                validate_chain_task_structure(
+                    raw,
+                    context=f"Robot {robot_dir_name!r} task {task_key!r}",
                 )
+            else:
+                tq = raw.get("task_queue")
+                if not isinstance(tq, list) or len(tq) == 0:
+                    raise ValueError(
+                        f"Robot {robot_dir_name!r} task {task_key!r}: requires a non-empty list 'task_queue'."
+                    )
             if task_key in tasks:
                 prev = task_key_paths[task_key]
                 raise ValueError(
@@ -244,6 +256,11 @@ def discover_task_configs(
                 )
             task_key_paths[task_key] = path
             entry = dict(raw)
+            if is_chain_task(entry):
+                if not isinstance(entry.get("scene_presets"), dict) or not entry["scene_presets"]:
+                    entry["scene_presets"] = {"default": {}}
+                if not entry.get("default_scene"):
+                    entry["default_scene"] = next(iter(entry["scene_presets"]))
             entry["_config_path"] = str(path)
             entry["_config_dir"] = str(path.parent)
             tasks[task_key] = entry
@@ -251,6 +268,7 @@ def discover_task_configs(
             group_keys[group_id].append(task_key)
             group_dirs[group_id] = str(path.parent)
 
+    validate_discovered_chains(tasks, robot_dir_name=robot_dir_name)
     task_groups = {gid: sorted(keys) for gid, keys in sorted(group_keys.items(), key=lambda x: (x[0] != "", x[0]))}
     _validate_leaf_only_task_groups(task_groups, robot_dir_name=robot_dir_name)
     return TaskConfigDiscovery(

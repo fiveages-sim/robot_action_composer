@@ -18,6 +18,7 @@ from robot_action_composer.motion_generation.sequence.cartesian_stages import ( 
     ArmTarget,
     StageTarget,
 )
+from robot_action_composer.task_runtime.log_utils import log_detail
 from robot_action_composer.task_runtime.object_binding import (  # pyright: ignore[reportMissingImports]
     resolve_prim_relative_pose,
 )
@@ -206,7 +207,7 @@ def stages_in_command_ee_frame_from_usd(
             if not logged:
                 tq = pose_quat_xyzw(tip_pose)
                 pq = pose_quat_xyzw(command_pose)
-                print(
+                log_detail(
                     f"[{label}] arm={side.value} tip→parent sample: "
                     f"tip_xyzw=({tq[0]:.4f},{tq[1]:.4f},{tq[2]:.4f},{tq[3]:.4f}) "
                     f"parent_xyzw=({pq[0]:.4f},{pq[1]:.4f},{pq[2]:.4f},{pq[3]:.4f}) "
@@ -221,7 +222,7 @@ def stages_in_command_ee_frame_from_usd(
             else:
                 updated.append(replace(stage, left=new_arm))
         rewritten = updated
-        print(
+        log_detail(
             f"[{label}] arm={side.value} ee_tip tip={pair.tip_prim} -> "
             f"parent={pair.parent_prim} (USD local chain, {converted} stages)"
         )
@@ -318,7 +319,7 @@ def stages_in_command_ee_frame(
             command_frame=command_frame,
             timeout=timeout,
         )
-        print(
+        log_detail(
             f"[{label}] arm={side.value} {hop_label}={source_frame} -> "
             f"command_frame={command_frame} (live TF, {converted} stages)"
         )

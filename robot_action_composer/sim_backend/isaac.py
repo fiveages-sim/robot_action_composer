@@ -671,6 +671,54 @@ class IsaacSimBackend:
             "settle_seconds": float(settle_seconds),
         }
 
+    def query_contacts(
+        self,
+        target_prim: str,
+        *,
+        other_prims: Sequence[str] | None = None,
+        other_substrings: Sequence[str] | None = None,
+        timeout: float = 4.0,
+    ) -> dict[str, Any]:
+        del other_prims, other_substrings, timeout
+        return {
+            "available": False,
+            "backend": "isaac",
+            "target_link": str(target_prim),
+            "in_contact": None,
+            "contacting_links": [],
+            "contacting_geoms": [],
+            "matched_links": [],
+            "num_world_contacts": None,
+            "target_net_contact_force_n": None,
+            "target_net_contact_force_norm_n": None,
+        }
+
+    def get_body_velocities(
+        self,
+        entities: Sequence[str] | None = None,
+        *,
+        substrings: Sequence[str] | None = None,
+        timeout: float = 4.0,
+    ) -> dict[str, dict[str, Any]]:
+        del substrings
+        targets = [str(e) for e in (entities or ()) if str(e or "").strip()]
+        if not targets:
+            return {}
+        try:
+            poses = self.get_entity_poses_world(targets, timeout=timeout)
+        except Exception:
+            return {}
+        return {
+            ent: {
+                "linear_velocity": None,
+                "angular_velocity": None,
+                "linear_speed": float(entry[2]),
+                "net_contact_force_n": None,
+                "net_contact_force_norm_n": None,
+            }
+            for ent, entry in poses.items()
+        }
+
     def close(self) -> None:
         with self._service_lock:
             self._service_clients.clear()

@@ -112,7 +112,30 @@ class JudgePolicySpec:
     place_tol_z_m: float = 0.04
     place_tilt_max_deg: float = 12.0
     max_z_plunge_during_spread_m: float = 0.004
+    short_circuit_sim_artifact: bool = False
+    ee_pos_conflict_m: float = 0.05
+    joint_limit_margin_rad: float = 0.03
+    detect_wbc_conflict: bool = True
     report_path: str | None = None
+
+
+@dataclass(frozen=True)
+class RobotPosturesSpec:
+    """Robot-specific joint posture tables & approach distances for stream templates."""
+
+    layer_body_positions: dict[int, tuple[float, ...]]
+    retract_body_positions: tuple[float, ...]
+    retract_left_arm_positions: tuple[float, ...]
+    retract_right_arm_positions: tuple[float, ...]
+    pre_pick_left_arm_positions: tuple[float, ...]
+    pre_pick_right_arm_positions: tuple[float, ...]
+    pre_pick_head_positions: tuple[float, ...]
+    retract_head_positions: tuple[float, ...]
+    pick_approach_distance_l0: float = 0.45
+    pick_approach_distance: float = 0.52
+    bimanual_pick_offset_x: float = 0.0125
+    place_slide_in_offset: float = 0.22
+    place_lateral_offset: float = 0.18
 
 
 @dataclass(frozen=True)
@@ -125,6 +148,7 @@ class StreamConfig:
     policy: RoutingPolicySpec
     world_flow: WorldFlowSpec
     judge: JudgePolicySpec = field(default_factory=JudgePolicySpec)
+    robot_postures: dict[str, RobotPosturesSpec] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -294,6 +318,61 @@ def _parse_zone(raw: Mapping[str, Any], *, role: Literal["source", "sink"]) -> P
     )
 
 
+def _as_float_tuple(raw: Any, *, field_name: str) -> tuple[float, ...]:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(f"Expected non-empty float list for {field_name}, got {raw!r}")
+    return tuple(float(v) for v in raw)
+
+
+def _parse_robot_postures_entry(raw: Mapping[str, Any], *, robot_key: str) -> RobotPosturesSpec:
+    raw_layers = raw.get("layer_body_positions")
+    if not isinstance(raw_layers, Mapping) or not raw_layers:
+        raise ValueError(
+            f"stream.robot_postures.{robot_key}.layer_body_positions must be a non-empty mapping"
+        )
+    layer_body: dict[int, tuple[float, ...]] = {}
+    for layer_idx, vals in raw_layers.items():
+        layer_body[int(layer_idx)] = _as_float_tuple(
+            vals, field_name=f"stream.robot_postures.{robot_key}.layer_body_positions[{layer_idx}]"
+        )
+    return RobotPosturesSpec(
+        layer_body_positions=layer_body,
+        retract_body_positions=_as_float_tuple(
+            raw.get("retract_body_positions"),
+            field_name=f"stream.robot_postures.{robot_key}.retract_body_positions",
+        ),
+        retract_left_arm_positions=_as_float_tuple(
+            raw.get("retract_left_arm_positions"),
+            field_name=f"stream.robot_postures.{robot_key}.retract_left_arm_positions",
+        ),
+        retract_right_arm_positions=_as_float_tuple(
+            raw.get("retract_right_arm_positions"),
+            field_name=f"stream.robot_postures.{robot_key}.retract_right_arm_positions",
+        ),
+        pre_pick_left_arm_positions=_as_float_tuple(
+            raw.get("pre_pick_left_arm_positions"),
+            field_name=f"stream.robot_postures.{robot_key}.pre_pick_left_arm_positions",
+        ),
+        pre_pick_right_arm_positions=_as_float_tuple(
+            raw.get("pre_pick_right_arm_positions"),
+            field_name=f"stream.robot_postures.{robot_key}.pre_pick_right_arm_positions",
+        ),
+        pre_pick_head_positions=_as_float_tuple(
+            raw.get("pre_pick_head_positions"),
+            field_name=f"stream.robot_postures.{robot_key}.pre_pick_head_positions",
+        ),
+        retract_head_positions=_as_float_tuple(
+            raw.get("retract_head_positions"),
+            field_name=f"stream.robot_postures.{robot_key}.retract_head_positions",
+        ),
+        pick_approach_distance_l0=float(raw.get("pick_approach_distance_l0", 0.45)),
+        pick_approach_distance=float(raw.get("pick_approach_distance", 0.52)),
+        bimanual_pick_offset_x=float(raw.get("bimanual_pick_offset_x", 0.0125)),
+        place_slide_in_offset=max(0.0, float(raw.get("place_slide_in_offset", 0.22))),
+        place_lateral_offset=max(0.0, float(raw.get("place_lateral_offset", 0.18))),
+    )
+
+
 def parse_stream_config(
     task_entry: Mapping[str, Any],
     *,
@@ -409,8 +488,24 @@ def parse_stream_config(
         place_tol_z_m=max(0.0, float(raw_judge.get("place_tol_z_m", 0.04))),
         place_tilt_max_deg=max(0.0, float(raw_judge.get("place_tilt_max_deg", 12.0))),
         max_z_plunge_during_spread_m=max(0.0, float(raw_judge.get("max_z_plunge_during_spread_m", 0.004))),
+        short_circuit_sim_artifact=bool(raw_judge.get("short_circuit_sim_artifact", False)),
+        ee_pos_conflict_m=max(0.005, float(raw_judge.get("ee_pos_conflict_m", 0.05))),
+        joint_limit_margin_rad=max(0.001, float(raw_judge.get("joint_limit_margin_rad", 0.03))),
+        detect_wbc_conflict=bool(raw_judge.get("detect_wbc_conflict", True)),
         report_path=report_path,
     )
+
+    raw_postures = merged.get("robot_postures") or {}
+    if not isinstance(raw_postures, Mapping):
+        raise ValueError("stream.robot_postures must be a mapping")
+    robot_postures: dict[str, RobotPosturesSpec] = {}
+    for rk, entry in raw_postures.items():
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"stream.robot_postures.{rk} must be a mapping")
+        key_str = str(rk).strip()
+        if not key_str:
+            raise ValueError("stream.robot_postures keys must be non-empty strings")
+        robot_postures[key_str] = _parse_robot_postures_entry(entry, robot_key=key_str)
 
     return StreamConfig(
         items=items,
@@ -419,4 +514,5 @@ def parse_stream_config(
         policy=policy,
         world_flow=world_flow,
         judge=judge,
+        robot_postures=robot_postures,
     )

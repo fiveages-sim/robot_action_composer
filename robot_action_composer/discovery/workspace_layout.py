@@ -130,14 +130,38 @@ def _load_yaml_mapping(path: Path) -> dict[str, Any]:
     return data
 
 
-def read_project_robot_yaml(project_root: Path) -> dict[str, Any]:
-    """Load ``<project>/robot.yaml`` (scene overlay) or return ``{}`` when absent."""
-    path = Path(project_root) / "robot.yaml"
+def read_project_robot_yaml(project_root: Path, yaml_path: Path | None = None) -> dict[str, Any]:
+    """Load ``<project>/robot.yaml`` (or explicit overlay YAML) or return ``{}`` when absent."""
+    path = Path(yaml_path) if yaml_path is not None else (Path(project_root) / "robot.yaml")
     if not path.is_file():
         return {}
     data = _load_yaml_mapping(path)
     data.setdefault("_config_path", str(path))
     return data
+
+
+def discover_project_robot_yamls(project_root: Path) -> list[Path]:
+    """Discover project-level ``robot.yaml`` and per-robot ``env/*/robot.yaml`` overlays."""
+    root = Path(project_root)
+    found: list[Path] = []
+    seen: set[Path] = set()
+    root_yaml = root / "robot.yaml"
+    if root_yaml.is_file():
+        resolved = root_yaml.resolve()
+        found.append(root_yaml)
+        seen.add(resolved)
+    env_dir = root / "env"
+    if env_dir.is_dir():
+        for child in sorted(env_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            cand = child / "robot.yaml"
+            if cand.is_file():
+                resolved = cand.resolve()
+                if resolved not in seen:
+                    found.append(cand)
+                    seen.add(resolved)
+    return found
 
 
 def _robots_root_from_mapping(data: Mapping[str, Any], *, base: Path) -> Path | None:
@@ -166,10 +190,13 @@ class WorkspaceLayout:
     """USD project root (``<project>`` with ``env/``) when ``legacy`` is False."""
 
     project_robot_yaml: Path | None = None
-    """``<project>/robot.yaml`` scene overlay (may be absent)."""
+    """``<project>/robot.yaml`` primary scene overlay (may be absent)."""
 
     task_configs_root: Path | None = None
     """``<project>/task_configs`` when the scene project provides one."""
+
+    project_robot_yamls: tuple[Path, ...] = ()
+    """All discovered scene overlays (``<project>/robot.yaml`` and ``<project>/env/*/robot.yaml``)."""
 
     @property
     def project_root(self) -> Path | None:
@@ -224,8 +251,13 @@ def load_workspace_layout(
             "Run from examples/IsaacSim or from a fa-project-usd project folder."
         )
 
-    project_data = read_project_robot_yaml(workspace)
-    resolved = resolve_robots_root(workspace, cli_robots_root=robots_root, project_data=project_data)
+    discovered_yamls = discover_project_robot_yamls(workspace)
+    resolved: Path | None = None
+    for cand_yaml in discovered_yamls or [workspace / "robot.yaml"]:
+        project_data = read_project_robot_yaml(workspace, cand_yaml)
+        resolved = resolve_robots_root(workspace, cli_robots_root=robots_root, project_data=project_data)
+        if resolved is not None:
+            break
     if resolved is None and fallback_to_lerobot_root:
         detected = detect_lerobot_root()
         if detected is not None:
@@ -243,15 +275,19 @@ def load_workspace_layout(
             f"robots_root {resolved} does not exist (from {workspace / 'robot.yaml'} or --robots-root)"
         )
 
+    primary_yaml = (workspace / "robot.yaml") if (workspace / "robot.yaml").is_file() else (
+        discovered_yamls[0] if discovered_yamls else None
+    )
     return WorkspaceLayout(
         workspace_dir=workspace,
         robots_root=resolved,
         legacy=False,
         scene_project=workspace,
-        project_robot_yaml=(workspace / "robot.yaml") if (workspace / "robot.yaml").is_file() else None,
+        project_robot_yaml=primary_yaml,
         task_configs_root=(workspace / "task_configs")
         if (workspace / "task_configs").is_dir()
         else None,
+        project_robot_yamls=tuple(discovered_yamls),
     )
 
 
@@ -261,6 +297,7 @@ __all__ = [
     "WorkspaceLayout",
     "WorkspaceLayoutError",
     "detect_lerobot_root",
+    "discover_project_robot_yamls",
     "expand_path",
     "has_robot_profiles",
     "is_usd_project",

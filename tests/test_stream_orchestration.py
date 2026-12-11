@@ -810,10 +810,10 @@ def test_place_slide_in_binding_all_quadrants_and_4quad_waypoints() -> None:
     import math
 
     cases = [
-        ("-y", (0, 0), True, "left", 0.14),
-        ("-y", (1, 0), True, "right", 0.14),
-        ("+y", (0, 1), True, "right", 0.14),
-        ("+y", (1, 1), True, "left", 0.14),
+        ("-y", (0, 0), True, "left", 0.22),
+        ("-y", (1, 0), True, "right", 0.22),
+        ("+y", (0, 1), True, "right", 0.22),
+        ("+y", (1, 1), True, "left", 0.22),
         ("-y", (0, 0), False, "", 0.0),
     ]
     for p_side, p_slot, occ, exp_arm, exp_off in cases:
@@ -838,7 +838,7 @@ def test_place_slide_in_binding_all_quadrants_and_4quad_waypoints() -> None:
         assert b["place_adjacent_occupied"] is occ
         assert b["place_slide_in_arm"] == exp_arm
         assert b["place_slide_in_offset"] == pytest.approx(exp_off)
-        expected_lat = 0.0 if not occ else (0.10 if exp_arm == "left" else -0.10)
+        expected_lat = 0.0 if not occ else (0.18 if exp_arm == "left" else -0.18)
         assert b["place_lateral_offset"] == pytest.approx(expected_lat)
         assert abs(b["second_prepare_offset"][0]) == pytest.approx(0.12)
         assert b["second_prepare_offset"][2] == pytest.approx(0.14)
@@ -866,8 +866,8 @@ def test_place_slide_in_binding_all_quadrants_and_4quad_waypoints() -> None:
     assert j2.bindings["place_side"] == "-y"
     assert j2.bindings["place_adjacent_occupied"] is True
     assert j2.bindings["place_slide_in_arm"] == "left"
-    assert j2.bindings["place_slide_in_offset"] == pytest.approx(0.14)
-    assert j2.bindings["place_lateral_offset"] == pytest.approx(0.10)
+    assert j2.bindings["place_slide_in_offset"] == pytest.approx(0.22)
+    assert j2.bindings["place_lateral_offset"] == pytest.approx(0.18)
 
     # Fill [0, 0] L0 with crate_yellow_04 -> next job picks [0, 0] L3 (-y) and places [1, 1] (+y) via full -X aisle
     sim.poses["/World/default/crates/crate_yellow_04"] = ((-0.3, 2.667, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
@@ -890,8 +890,8 @@ def test_place_slide_in_binding_all_quadrants_and_4quad_waypoints() -> None:
     assert j4.bindings["place_side"] == "+y"
     assert j4.bindings["place_adjacent_occupied"] is True
     assert j4.bindings["place_slide_in_arm"] == "right"
-    assert j4.bindings["place_slide_in_offset"] == pytest.approx(0.14)
-    assert j4.bindings["place_lateral_offset"] == pytest.approx(-0.10)
+    assert j4.bindings["place_slide_in_offset"] == pytest.approx(0.22)
+    assert j4.bindings["place_lateral_offset"] == pytest.approx(-0.18)
 
 
 def test_fine_align_base_cmd_vel_body_frame_signs_stop_and_guard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1139,3 +1139,176 @@ def test_bimanual_align_square_yaw_rotates_rigidly_around_midpoint() -> None:
     assert abs(l1.orientation.w) == pytest.approx(1.0, abs=1e-5)
     assert abs(r1.orientation.z) < 1e-5
     assert abs(r1.orientation.w) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_stream_scheduler_agibot_g2_and_yaml_posture_overrides() -> None:
+    base_task = {
+        "task_key": "stream_test",
+        "stream": {
+            "items": {"prim_prefix": "/World/default/crates", "name_pattern": "crate_*"},
+            "sources": [
+                {
+                    "zone_id": "pallet",
+                    "object_key": "pallet",
+                    "layout": "2x2",
+                    "max_layers": 4,
+                    "approach_sides": ["+y", "-y"],
+                }
+            ],
+            "sinks": [
+                {
+                    "zone_id": "pallet_01",
+                    "object_key": "pallet_01",
+                    "layout": "2x2",
+                    "max_layers": 2,
+                    "approach_sides": ["-y"],
+                }
+            ],
+        },
+    }
+    cfg = parse_stream_config(base_task)
+    sim = FakeSimBackend()
+    obs = WorldStateObserver(
+        cfg,
+        objects={
+            "pallet": {"object_prim_path": "/World/default/pallet"},
+            "pallet_01": {"object_prim_path": "/World/default/pallet_01"},
+        },
+        base_link_entity_path=sim.robot_prim,
+        backend=sim,
+    )
+    snap = obs.observe()
+
+    w2_sched = StreamScheduler(cfg, robot_key="fiveages_w2")
+    w2_job = w2_sched.next_job(snap, 1)
+    assert w2_job is not None
+    assert len(w2_job.bindings["pre_pick_body_positions"]) == 4
+    assert len(w2_job.bindings["retract_body_positions"]) == 4
+    assert len(w2_job.bindings["pre_pick_head_positions"]) == 2
+    assert len(w2_job.bindings["retract_head_positions"]) == 2
+    assert w2_job.bindings["pick_approach_distance"] == 0.52
+    assert abs(w2_job.bindings["left_object_offset"][0]) == pytest.approx(0.0125)
+    assert abs(w2_job.bindings["right_object_offset"][0]) == pytest.approx(0.0125)
+
+    g2_sched = StreamScheduler(cfg, robot_key="agibot_g2")
+    g2_job = g2_sched.next_job(snap, 1)
+    assert g2_job is not None
+    assert len(g2_job.bindings["pre_pick_body_positions"]) == 5
+    assert len(g2_job.bindings["retract_body_positions"]) == 5
+    assert len(g2_job.bindings["place_fold_waist_positions"]) == 5
+    assert len(g2_job.bindings["pre_pick_left_arm_positions"]) == 7
+    assert len(g2_job.bindings["pre_pick_right_arm_positions"]) == 7
+    assert len(g2_job.bindings["retract_left_arm_positions"]) == 7
+    assert len(g2_job.bindings["retract_right_arm_positions"]) == 7
+    assert len(g2_job.bindings["pre_pick_head_positions"]) == 3
+    assert len(g2_job.bindings["retract_head_positions"]) == 3
+    # G2 torso pitch sum j1+j2+j3 == 0 keeps torso upright
+    b = g2_job.bindings["pre_pick_body_positions"]
+    assert sum(b[:3]) == pytest.approx(0.0, abs=1e-6)
+    assert abs(g2_job.bindings["left_object_offset"][0]) == pytest.approx(0.0095)
+    assert abs(g2_job.bindings["right_object_offset"][0]) == pytest.approx(0.0095)
+
+    # Explicit YAML stream.robot_postures overrides built-in table
+    override_task = {
+        "task_key": "stream_test",
+        "stream": {
+            **base_task["stream"],
+            "robot_postures": {
+                "agibot_g2": {
+                    "layer_body_positions": {
+                        0: [-1.0, 2.0, -1.0, 0.0, 0.0],
+                        3: [-0.1, 0.2, -0.1, 0.0, 0.0],
+                    },
+                    "retract_body_positions": [-1.0, 2.0, -1.0, 0.0, 0.0],
+                    "retract_left_arm_positions": [-0.5, 1.5, 1.5, -1.6, 0.0, -0.7, 0.0],
+                    "retract_right_arm_positions": [0.5, 1.5, -1.5, -1.6, 0.0, -0.7, 0.0],
+                    "pre_pick_left_arm_positions": [-0.5, 1.0, 0.8, -1.8, -0.9, -0.5, -0.4],
+                    "pre_pick_right_arm_positions": [0.5, 1.0, -0.8, -1.8, 0.9, -0.5, 0.4],
+                    "pre_pick_head_positions": [0.0, 0.0, 0.2],
+                    "retract_head_positions": [0.0, 0.0, 0.0],
+                    "pick_approach_distance": 0.55,
+                    "bimanual_pick_offset_x": 0.010,
+                    "place_slide_in_offset": 0.25,
+                    "place_lateral_offset": 0.21,
+                }
+            },
+        },
+    }
+    cfg2 = parse_stream_config(override_task)
+    g2_override = StreamScheduler(cfg2, robot_key="agibot_g2").next_job(snap, 1)
+    assert g2_override is not None
+    assert g2_override.bindings["pre_pick_body_positions"] == [-0.1, 0.2, -0.1, 0.0, 0.0]
+    assert g2_override.bindings["pick_approach_distance"] == 0.55
+    assert abs(g2_override.bindings["left_object_offset"][0]) == pytest.approx(0.010)
+
+    # Custom place_slide_in_offset & place_lateral_offset apply only when place_adjacent_occupied=True
+    custom_postures = cfg2.robot_postures["agibot_g2"]
+    assert custom_postures.place_slide_in_offset == pytest.approx(0.25)
+    assert custom_postures.place_lateral_offset == pytest.approx(0.21)
+    b_left = compute_bimanual_crate_pick_binding(
+        pick_side="+y",
+        pick_slot=(0, 1),
+        source_layout=(2, 2),
+        pick_layer=3,
+        place_side="-y",
+        place_slot=(0, 0),
+        place_layer=0,
+        item_key="crate_gray_04",
+        source_object_key="pallet",
+        sink_object_key="pallet_01",
+        source_layout_str="2x2",
+        sink_layout_str="2x2",
+        item_height=0.23,
+        adjacent_occupied=True,
+        sink_layout=(2, 2),
+        place_adjacent_occupied=True,
+        postures=custom_postures,
+    )
+    assert b_left["place_slide_in_arm"] == "left"
+    assert b_left["place_slide_in_offset"] == pytest.approx(0.25)
+    assert b_left["place_lateral_offset"] == pytest.approx(0.21)
+
+    b_right = compute_bimanual_crate_pick_binding(
+        pick_side="+y",
+        pick_slot=(0, 1),
+        source_layout=(2, 2),
+        pick_layer=3,
+        place_side="+y",
+        place_slot=(0, 1),
+        place_layer=0,
+        item_key="crate_gray_04",
+        source_object_key="pallet",
+        sink_object_key="pallet_01",
+        source_layout_str="2x2",
+        sink_layout_str="2x2",
+        item_height=0.23,
+        adjacent_occupied=True,
+        sink_layout=(2, 2),
+        place_adjacent_occupied=True,
+        postures=custom_postures,
+    )
+    assert b_right["place_slide_in_arm"] == "right"
+    assert b_right["place_slide_in_offset"] == pytest.approx(0.25)
+    assert b_right["place_lateral_offset"] == pytest.approx(-0.21)
+
+    b_clear = compute_bimanual_crate_pick_binding(
+        pick_side="+y",
+        pick_slot=(0, 1),
+        source_layout=(2, 2),
+        pick_layer=3,
+        place_side="-y",
+        place_slot=(0, 0),
+        place_layer=0,
+        item_key="crate_gray_04",
+        source_object_key="pallet",
+        sink_object_key="pallet_01",
+        source_layout_str="2x2",
+        sink_layout_str="2x2",
+        item_height=0.23,
+        adjacent_occupied=True,
+        sink_layout=(2, 2),
+        place_adjacent_occupied=False,
+        postures=custom_postures,
+    )
+    assert b_clear["place_slide_in_offset"] == pytest.approx(0.0)
+    assert b_clear["place_lateral_offset"] == pytest.approx(0.0)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
@@ -15,13 +15,55 @@ from robot_action_composer.task_runtime.stream.models import (
     StreamJob,
     WorldSnapshot,
 )
+from robot_action_composer.task_runtime.stream.probes import (
+    DeterministicProbeCollector,
+    ProbeThresholds,
+)
 
+JUDGE_SCHEMA_VERSION = "rac.judge.v1"
 JudgeStatus = Literal["PASS", "WARN", "FAIL"]
+FailureCategory = Literal["AGENT_LOGIC_ERROR", "WBC_OPT_CONFLICT", "SIM_PHYSICS_ARTIFACT"]
+RouteAction = Literal["RETRY_OR_REPLAN", "ADJUST_NAV_OR_WAIST", "ABORT_EPISODE_BLACKLIST_DR"]
 _STATUS_ORDER: dict[JudgeStatus, int] = {"PASS": 0, "WARN": 1, "FAIL": 2}
+_CATEGORY_PRIORITY: dict[FailureCategory, int] = {
+    "AGENT_LOGIC_ERROR": 1,
+    "WBC_OPT_CONFLICT": 2,
+    "SIM_PHYSICS_ARTIFACT": 3,
+}
 
 
 class JudgeAbortError(RuntimeError):
-    """Raised when ``fail_fast_on_phase_fail`` is enabled and a phase check fails."""
+    """Raised when ``fail_fast_on_phase_fail`` or ``short_circuit_sim_artifact`` aborts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_category: FailureCategory | None = None,
+        failure_code: str | None = None,
+        route_action: RouteAction | None = None,
+        feedback: StepFeedbackRecord | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.failure_category = failure_category
+        self.failure_code = failure_code
+        self.route_action = route_action
+        self.feedback = feedback
+
+
+@dataclass(frozen=True)
+class StepFeedbackRecord:
+    """Structured per-step closed-loop telemetry and 3-way routing feedback."""
+
+    step_id: int
+    phase: str
+    command_sent: str
+    status: JudgeStatus
+    failure_type: FailureCategory | None = None
+    failure_code: str | None = None
+    route_action: RouteAction | None = None
+    telemetry_evidence: dict[str, Any] = field(default_factory=dict)
+    actionable_feedback: str = ""
 
 
 @dataclass(frozen=True)
@@ -35,6 +77,9 @@ class JudgeCheckResult:
     offenders: tuple[dict[str, Any], ...] = ()
     failure_code: str | None = None
     advice: str | None = None
+    failure_category: FailureCategory | None = None
+    route_action: RouteAction | None = None
+    telemetry_evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -60,6 +105,9 @@ class JobJudgeReport:
     max_non_target_shift_xy_m: float
     max_non_target_shift_z_m: float
     diagnosis: tuple[dict[str, Any], ...] = ()
+    step_feedback: tuple[StepFeedbackRecord, ...] = ()
+    primary_failure_category: FailureCategory | None = None
+    recommended_route: RouteAction | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -74,6 +122,45 @@ class RunJudgeReport:
     warned_jobs: int
     failed_jobs: int
     jobs: tuple[JobJudgeReport, ...]
+    schema_version: str = JUDGE_SCHEMA_VERSION
+    failure_counts_by_category: dict[str, int] = field(default_factory=dict)
+    sim_artifact_events: tuple[dict[str, Any], ...] = ()
+
+    @classmethod
+    def from_jobs(cls, jobs: Sequence[JobJudgeReport]) -> RunJudgeReport:
+        job_tuple = tuple(jobs)
+        counts: dict[str, int] = {
+            "AGENT_LOGIC_ERROR": 0,
+            "WBC_OPT_CONFLICT": 0,
+            "SIM_PHYSICS_ARTIFACT": 0,
+        }
+        artifacts: list[dict[str, Any]] = []
+        for rep in job_tuple:
+            if rep.primary_failure_category in counts:
+                counts[rep.primary_failure_category] += 1
+            for chk in rep.checks:
+                if chk.failure_category == "SIM_PHYSICS_ARTIFACT":
+                    artifacts.append(
+                        {
+                            "job_idx": rep.job_idx,
+                            "item_key": rep.item_key,
+                            "phase": chk.phase,
+                            "failure_code": chk.failure_code,
+                            "pick_mode": rep.pick_mode,
+                            "slide_in_arm": rep.slide_in_arm,
+                            "telemetry_evidence": dict(chk.telemetry_evidence),
+                        }
+                    )
+        return cls(
+            total_jobs=len(job_tuple),
+            passed_jobs=sum(1 for r in job_tuple if r.status == "PASS"),
+            warned_jobs=sum(1 for r in job_tuple if r.status == "WARN"),
+            failed_jobs=sum(1 for r in job_tuple if r.status == "FAIL"),
+            jobs=job_tuple,
+            schema_version=JUDGE_SCHEMA_VERSION,
+            failure_counts_by_category=counts,
+            sim_artifact_events=tuple(artifacts),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,12 +188,105 @@ class RunJudgeReport:
             extras.append(f"worst_other_dxy={worst_dist_xy * 1000.0:.1f}mm(job#{worst_dist_job})")
         if worst_place_job is not None:
             extras.append(f"worst_place_err_xy={worst_place_xy * 1000.0:.1f}mm(job#{worst_place_job})")
+        non_zero_cats = {k: v for k, v in self.failure_counts_by_category.items() if v > 0}
+        if non_zero_cats:
+            cats_s = ",".join(f"{k}={v}" for k, v in sorted(non_zero_cats.items()))
+            extras.append(f"categories={{{cats_s}}}")
         extra_str = (" " + " ".join(extras)) if extras else ""
         return (
             f"[Judge] Run Summary: total={self.total_jobs} "
             f"pass={self.passed_jobs} warn={self.warned_jobs} fail={self.failed_jobs}"
             f"{extra_str}"
         )
+
+
+def classify_failure(
+    *,
+    phase: str,
+    failure_code: str | None,
+    evidence: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+    default_advice: str | None,
+    cfg: JudgePolicySpec,
+) -> tuple[FailureCategory, RouteAction, str]:
+    """Classify a failed check into 3-way attribution and deterministic routing action."""
+    grippers = evidence.get("grippers")
+    gripper_vals = (
+        [g for g in grippers.values() if isinstance(g, Mapping)]
+        if isinstance(grippers, Mapping)
+        else []
+    )
+    any_interlock = any(bool(g.get("stalled_interlock")) for g in gripper_vals)
+    any_kin_stall = any(bool(g.get("kinematic_stalled")) for g in gripper_vals)
+    any_open_cmd = any(
+        bool(g.get("is_open_cmd")) or float(g.get("cmd_open_fraction") or 0.0) >= 0.9
+        for g in gripper_vals
+    )
+    any_open_stalled = any(
+        float(g.get("cmd_open_fraction") or 0.0) >= 0.9
+        and (bool(g.get("stalled_interlock")) or bool(g.get("kinematic_stalled")))
+        for g in gripper_vals
+    )
+    contact_active = evidence.get("gripper_contact_active") is True
+    drag_vel = evidence.get("velocity_coupled_drag") is True
+
+    # Priority 1: SIM_PHYSICS_ARTIFACT (short-circuit & blacklist DR/asset; never retry blindly)
+    if (
+        failure_code == "GRIPPER_STICKING_ARTIFACT"
+        or (
+            failure_code == "SPREAD_DRAG_OR_TIP"
+            and (contact_active or drag_vel or any_open_stalled)
+        )
+        or (
+            failure_code in ("GRIPPER_NOT_OPEN_BEFORE_SPREAD", "GRIPPER_STALLED_AT_PLACE")
+            and (any_interlock or (any_kin_stall and contact_active))
+        )
+        or (phase == "retract" and drag_vel and contact_active and any_open_cmd)
+    ):
+        feedback = (
+            f"[物理仿真异常熔断] 检测到疑似粘箱/穿模互锁 (code={failure_code or 'ARTIFACT'}, "
+            f"contact={contact_active}, coupled_drag={drag_vel}, interlock={any_interlock})。"
+            "直接短路并丢弃本 Episode，不回传编排器重试；已记录资产与 DR 参数供异常隔离。"
+        )
+        return "SIM_PHYSICS_ARTIFACT", "ABORT_EPISODE_BLACKLIST_DR", feedback
+
+    # Priority 2: WBC_OPT_CONFLICT (forbid local EE micro-tweaks; re-position chassis nav / waist)
+    raw_ee_err = evidence.get("ee_pos_error_m")
+    ee_err = float(raw_ee_err) if isinstance(raw_ee_err, (int, float)) else None
+    sat_joints = [str(j) for j in (evidence.get("saturated_joints") or ())]
+    fsm_hold = evidence.get("fsm_in_hold") is True
+    wbc_state = evidence.get("wbc_state")
+    base_locked = isinstance(wbc_state, Mapping) and wbc_state.get("base_state") == 0
+    ee_or_ok_bad = (
+        (ee_err is not None and ee_err >= cfg.ee_pos_conflict_m)
+        or metrics.get("left_ok") is False
+        or metrics.get("right_ok") is False
+    )
+
+    if (
+        failure_code == "WBC_TRACKING_CONFLICT"
+        or (fsm_hold and (phase in ("grasp", "pick", "place") or phase.startswith("stage:")))
+        or (bool(sat_joints) and ee_or_ok_bad)
+        or (
+            ee_err is not None
+            and ee_err >= max(0.08, cfg.ee_pos_conflict_m)
+            and base_locked
+            and failure_code in ("TARGET_NOT_LIFTED", "PLACEMENT_OUT_OF_TOLERANCE")
+        )
+    ):
+        ee_cm = f"{ee_err * 100.0:.1f}cm" if ee_err is not None else "NA"
+        sat_str = ", ".join(sat_joints) if sat_joints else ("FSM_HOLD(自碰撞/保护触发)" if fsm_hold else "无")
+        feedback = (
+            f"WBC/可达性冲突：末端跟踪误差 {ee_cm}，受限关节/状态=[{sat_str}]。"
+            "禁止原地微调手部坐标，请优先调用 nav 调整底盘站位或调整 waist 高度/俯仰。"
+        )
+        return "WBC_OPT_CONFLICT", "ADJUST_NAV_OR_WAIST", feedback
+
+    # Priority 3: AGENT_LOGIC_ERROR (command sequence / alignment / phase preconditions)
+    feedback = default_advice or (
+        f"阶段 {phase} 执行逻辑/对齐异常 ({failure_code or 'LOGIC_ERROR'})，回传编排器调整指令或重规划。"
+    )
+    return "AGENT_LOGIC_ERROR", "RETRY_OR_REPLAN", feedback
 
 
 def _worst_status(*statuses: JudgeStatus) -> JudgeStatus:
@@ -392,6 +572,7 @@ class StreamJobJudge:
         config: JudgePolicySpec,
         item_height_m: float,
         interface: Any = None,
+        probe_collector: DeterministicProbeCollector | None = None,
     ) -> None:
         self._job_idx = int(job_idx)
         self._job = job
@@ -400,6 +581,20 @@ class StreamJobJudge:
         self._cfg = config
         self._item_height = float(item_height_m)
         self._interface = interface
+
+        if probe_collector is not None:
+            self._probe = probe_collector
+        else:
+            sim_fn = getattr(observer, "_sim", None)
+            sim_backend = sim_fn() if callable(sim_fn) else None
+            self._probe = DeterministicProbeCollector(
+                interface=interface,
+                sim_backend=sim_backend,
+                thresholds=ProbeThresholds(
+                    ee_pos_conflict_m=float(config.ee_pos_conflict_m),
+                    joint_limit_margin_rad=float(config.joint_limit_margin_rad),
+                ),
+            )
 
         self._target_key = job.item.key
         self._target_prim = job.item.prim_path
@@ -414,6 +609,8 @@ class StreamJobJudge:
         self._pick_lifted_z: float | None = None
 
         self._checks: list[JudgeCheckResult] = []
+        self._step_feedback: list[StepFeedbackRecord] = []
+        self._step_counter: int = 0
         self._stage_telemetry: list[dict[str, Any]] = []
         self._prev_place_target_pos: tuple[float, float, float] | None = None
         self._prev_place_ee_z: tuple[float | None, float | None] = (None, None)
@@ -421,6 +618,88 @@ class StreamJobJudge:
         self._spread_drag_metrics: dict[str, Any] = {}
         self._release_peak_grip: dict[str, float] = {"left": 0.0, "right": 0.0}
         self._release_open_phase_active: bool = False
+
+    def _next_step_id(self) -> int:
+        self._step_counter += 1
+        return self._step_counter
+
+    def _sample_probe(self, step_context: str) -> dict[str, Any]:
+        return self._probe.sample(target_prim=self._target_prim, step_context=step_context)
+
+    def _record_check(
+        self,
+        *,
+        phase: str,
+        command_sent: str,
+        status: JudgeStatus,
+        summary: str,
+        metrics: dict[str, Any],
+        offenders: tuple[dict[str, Any], ...] = (),
+        failure_code: str | None = None,
+        advice: str | None = None,
+        evidence: dict[str, Any] | None = None,
+        allow_abort: bool = True,
+    ) -> JudgeCheckResult:
+        ev = dict(evidence or {})
+        category: FailureCategory | None = None
+        route: RouteAction | None = None
+        fb_text = summary
+        if status == "FAIL":
+            category, route, fb_text = classify_failure(
+                phase=phase,
+                failure_code=failure_code,
+                evidence=ev,
+                metrics=metrics,
+                default_advice=advice,
+                cfg=self._cfg,
+            )
+            advice = fb_text
+        elif advice:
+            fb_text = advice
+
+        fb_rec = StepFeedbackRecord(
+            step_id=self._next_step_id(),
+            phase=phase,
+            command_sent=command_sent,
+            status=status,
+            failure_type=category,
+            failure_code=failure_code,
+            route_action=route,
+            telemetry_evidence=ev,
+            actionable_feedback=fb_text,
+        )
+        self._step_feedback.append(fb_rec)
+
+        result = JudgeCheckResult(
+            phase=phase,
+            status=status,
+            summary=summary,
+            metrics=metrics,
+            offenders=offenders,
+            failure_code=failure_code,
+            advice=advice,
+            failure_category=category,
+            route_action=route,
+            telemetry_evidence=ev,
+        )
+        self._checks.append(result)
+
+        should_abort = allow_abort and status == "FAIL" and (
+            self._cfg.fail_fast_on_phase_fail
+            or (self._cfg.short_circuit_sim_artifact and category == "SIM_PHYSICS_ARTIFACT")
+        )
+        if should_abort:
+            tag = f" [{failure_code}]" if failure_code else ""
+            cat_tag = f" [{category}->{route}]" if category else ""
+            adv = f" | advice: {advice}" if advice else ""
+            raise JudgeAbortError(
+                f"[Judge] ABORT phase={phase}{tag}{cat_tag} item={self._target_key}: {result.summary}{adv}",
+                failure_category=category,
+                failure_code=failure_code,
+                route_action=route,
+                feedback=fb_rec,
+            )
+        return result
 
     def on_stage_end(
         self,
@@ -457,21 +736,66 @@ class StreamJobJudge:
         if r_ee_z is not None and self._prev_place_ee_z[1] is not None:
             ee_dz_r = float(r_ee_z) - float(self._prev_place_ee_z[1])
 
-        self._stage_telemetry.append(
-            {
-                "stage": stage_name,
-                "l_grip": l_grip,
-                "r_grip": r_grip,
-                "l_ee_z_m": round(l_ee_z, 5) if l_ee_z is not None else None,
-                "r_ee_z_m": round(r_ee_z, 5) if r_ee_z is not None else None,
-                "ee_dz_l_m": round(ee_dz_l, 5) if ee_dz_l is not None else None,
-                "ee_dz_r_m": round(ee_dz_r, 5) if ee_dz_r is not None else None,
-                "target_drag_xy_m": round(drag_xy, 5) if drag_xy is not None else None,
-                "target_tilt_deg": round(tilt, 2) if tilt is not None else None,
-                "left_ok": bool(left_arrive.get("ok", True)) if isinstance(left_arrive, Mapping) else None,
-                "right_ok": bool(right_arrive.get("ok", True)) if isinstance(right_arrive, Mapping) else None,
-            }
+        left_ok = bool(left_arrive.get("ok", True)) if isinstance(left_arrive, Mapping) else True
+        right_ok = bool(right_arrive.get("ok", True)) if isinstance(right_arrive, Mapping) else True
+
+        sample_stage = (
+            any(tok in stage_name for tok in ("SpreadClearOpen", "SpreadOpen", "RetreatOpen"))
+            or not left_ok
+            or not right_ok
         )
+        stage_evidence_box: list[dict[str, Any] | None] = [
+            self._sample_probe(f"stage:{stage_name}") if sample_stage else None
+        ]
+
+        def _get_stage_evidence() -> dict[str, Any]:
+            if stage_evidence_box[0] is None:
+                stage_evidence_box[0] = self._sample_probe(f"stage:{stage_name}")
+            return stage_evidence_box[0]
+
+        stage_row: dict[str, Any] = {
+            "stage": stage_name,
+            "l_grip": l_grip,
+            "r_grip": r_grip,
+            "l_ee_z_m": round(l_ee_z, 5) if l_ee_z is not None else None,
+            "r_ee_z_m": round(r_ee_z, 5) if r_ee_z is not None else None,
+            "ee_dz_l_m": round(ee_dz_l, 5) if ee_dz_l is not None else None,
+            "ee_dz_r_m": round(ee_dz_r, 5) if ee_dz_r is not None else None,
+            "target_drag_xy_m": round(drag_xy, 5) if drag_xy is not None else None,
+            "target_tilt_deg": round(tilt, 2) if tilt is not None else None,
+            "left_ok": bool(left_arrive.get("ok", True)) if isinstance(left_arrive, Mapping) else None,
+            "right_ok": bool(right_arrive.get("ok", True)) if isinstance(right_arrive, Mapping) else None,
+        }
+        if stage_evidence_box[0] is not None:
+            stage_row["ee_pos_error_m"] = stage_evidence_box[0].get("ee_pos_error_m")
+            stage_row["gripper_contact_active"] = stage_evidence_box[0].get("gripper_contact_active")
+            stage_row["velocity_coupled_drag"] = stage_evidence_box[0].get("velocity_coupled_drag")
+        self._stage_telemetry.append(stage_row)
+
+        # Detect WBC/reachability conflict on failed stage arrival when controller probes concur.
+        if (not left_ok or not right_ok) and self._cfg.detect_wbc_conflict:
+            ev_arr = _get_stage_evidence()
+            ee_err = ev_arr.get("ee_pos_error_m")
+            sat = ev_arr.get("saturated_joints") or []
+            if (
+                ev_arr.get("fsm_in_hold") is True
+                or (ee_err is not None and float(ee_err) >= self._cfg.ee_pos_conflict_m)
+                or bool(sat)
+            ):
+                self._record_check(
+                    phase=f"stage:{stage_name}",
+                    command_sent=stage_name,
+                    status="FAIL",
+                    summary=f"{stage_name} arrival failed (left_ok={left_ok}, right_ok={right_ok})",
+                    metrics={
+                        "left_ok": left_ok,
+                        "right_ok": right_ok,
+                        "ee_pos_error_m": ee_err,
+                        "saturated_joints": list(sat),
+                    },
+                    failure_code="WBC_TRACKING_CONFLICT",
+                    evidence=ev_arr,
+                )
 
         # Detect workflow anomaly: gripper opened at release then re-closed before spreading outward.
         if any(tok in stage_name for tok in ("OuterBumperClose", "BumperPush", "BumperClearOut")):
@@ -491,26 +815,21 @@ class StreamJobJudge:
                         "夹爪松开后尚未向两侧张开就重新闭合（多由释放阶段 Z 轴下压/卡滞或夹爪指令冲突引起）；"
                         "检查 PlaceRel-2* 阶段是否下压、增大 place_clearance 至 >=0.0 或移除下压动作后再外张。"
                     )
-                    self._checks.append(
-                        JudgeCheckResult(
-                            phase=f"stage:{stage_name}",
-                            status="FAIL",
-                            summary=summary,
-                            metrics={
-                                "side": side,
-                                "peak_grip": round(peak, 4),
-                                "current_grip": round(cur, 4),
-                                "ee_dz_m": round(dz_val, 5) if dz_val is not None else None,
-                            },
-                            failure_code="GRIPPER_RECLOSED_BEFORE_SPREAD",
-                            advice=advice,
-                        )
+                    self._record_check(
+                        phase=f"stage:{stage_name}",
+                        command_sent=stage_name,
+                        status="FAIL",
+                        summary=summary,
+                        metrics={
+                            "side": side,
+                            "peak_grip": round(peak, 4),
+                            "current_grip": round(cur, 4),
+                            "ee_dz_m": round(dz_val, 5) if dz_val is not None else None,
+                        },
+                        failure_code="GRIPPER_RECLOSED_BEFORE_SPREAD",
+                        advice=advice,
+                        evidence=_get_stage_evidence(),
                     )
-                    if self._cfg.fail_fast_on_phase_fail:
-                        raise JudgeAbortError(
-                            f"[Judge] ABORT {stage_name} [GRIPPER_RECLOSED_BEFORE_SPREAD]: "
-                            f"{summary} | advice: {advice}"
-                        )
                 self._release_peak_grip[side] = max(peak, cur)
 
         # SpreadClearOpen / SpreadOpen check: catch crate drag and Z-plunge relative to ReleaseUnclamp3.
@@ -550,6 +869,8 @@ class StreamJobJudge:
                 "spread_ee_dz_m": round(min_dz, 5) if min_dz is not None else None,
                 "spread_l_grip": l_grip,
                 "spread_r_grip": r_grip,
+                "left_ok": left_ok,
+                "right_ok": right_ok,
             }
             if drag_status == "FAIL":
                 if open_vals and min(open_vals) < self._cfg.grip_open_fail_min:
@@ -569,20 +890,16 @@ class StreamJobJudge:
                     f"R_grip={'NA' if r_grip is None else f'{r_grip:.2f}'} "
                     f"drag={'NA' if drag_xy is None else f'{drag_xy * 1000.0:.1f}mm'}"
                 )
-                self._checks.append(
-                    JudgeCheckResult(
-                        phase=f"stage:{stage_name}",
-                        status="FAIL",
-                        summary=st_summary,
-                        metrics=dict(self._spread_drag_metrics),
-                        failure_code=st_code,
-                        advice=st_advice,
-                    )
+                self._record_check(
+                    phase=f"stage:{stage_name}",
+                    command_sent=stage_name,
+                    status="FAIL",
+                    summary=st_summary,
+                    metrics=dict(self._spread_drag_metrics),
+                    failure_code=st_code,
+                    advice=st_advice,
+                    evidence=_get_stage_evidence(),
                 )
-                if self._cfg.fail_fast_on_phase_fail:
-                    raise JudgeAbortError(
-                        f"[Judge] ABORT {stage_name} [{st_code}]: {st_summary} | advice: {st_advice}"
-                    )
 
         if t_pos is not None:
             self._prev_place_target_pos = t_pos
@@ -592,6 +909,7 @@ class StreamJobJudge:
         """Evaluate non-target disturbance and phase-specific post-conditions."""
         del ctx
         phase = _classify_phase(block_id)
+        evidence = self._sample_probe(f"block:{block_id}")
         after_poses = _snapshot_item_poses(
             self._obs, self._prims_by_key, self._initial_snapshot
         )
@@ -695,10 +1013,23 @@ class StreamJobJudge:
             elif t_dxy >= self._cfg.spread_drag_warn_xy_m:
                 status = _worst_status(status, "WARN")
 
+        # Promote active manipulation drop to HOLD into WBC_TRACKING_CONFLICT.
+        forced_hold_conflict = (
+            status != "FAIL"
+            and self._cfg.detect_wbc_conflict
+            and phase in ("grasp", "pick", "place")
+            and evidence.get("fsm_in_hold") is True
+        )
+        if forced_hold_conflict:
+            status = "FAIL"
+            notes.append("fsm=HOLD(unexpected)")
+
         failure_code: str | None = None
         advice: str | None = None
         if status == "FAIL":
-            if phase == "pick" and (
+            if forced_hold_conflict:
+                failure_code = "WBC_TRACKING_CONFLICT"
+            elif phase == "pick" and (
                 metrics.get("target_lift_dz_m", 1.0) < self._cfg.target_lift_min_m
                 or metrics.get("target_upright_cos", 1.0) < self._cfg.target_upright_cos_min
             ):
@@ -722,32 +1053,44 @@ class StreamJobJudge:
                     moved = ", ".join(o["item"] for o in offenders[:3])
                     failure_code = "NON_TARGET_DISTURBED"
                     advice = f"阶段 {phase} 碰动了非目标箱子 [{moved}]；增大内侧避让距离、抬升高度或后撤安全余量。"
+            elif phase == "retract":
+                grippers_ev = evidence.get("grippers")
+                any_open = isinstance(grippers_ev, Mapping) and any(
+                    bool(g.get("is_open_cmd")) or float(g.get("cmd_open_fraction") or 0.0) >= 0.9
+                    for g in grippers_ev.values()
+                    if isinstance(g, Mapping)
+                )
+                retract_drag = float(metrics.get("target_retract_shift_xy_m") or 0.0) >= self._cfg.spread_drag_fail_xy_m
+                if (
+                    retract_drag
+                    and evidence.get("gripper_contact_active") is True
+                    and evidence.get("velocity_coupled_drag") is True
+                    and any_open
+                ):
+                    failure_code = "GRIPPER_STICKING_ARTIFACT"
+                else:
+                    moved = ", ".join(o["item"] for o in offenders[:3]) or self._target_key
+                    failure_code = "NON_TARGET_DISTURBED"
+                    advice = f"阶段 {phase} 碰动了周围箱子 [{moved}]；检查导航绕行路线、抬升高度 (coupled_hands_lift) 或后撤清理距离。"
             elif shift_status == "FAIL" or (
-                phase in ("approach", "retract") and failure_code is None
+                phase == "approach" and failure_code is None
             ):
                 moved = ", ".join(o["item"] for o in offenders[:3]) or self._target_key
                 failure_code = "NON_TARGET_DISTURBED"
                 advice = f"阶段 {phase} 碰动了周围箱子 [{moved}]；检查导航绕行路线、抬升高度 (coupled_hands_lift) 或后撤清理距离。"
 
         self._phase_start_poses = after_poses
-        result = JudgeCheckResult(
+        return self._record_check(
             phase=phase,
+            command_sent=block_id,
             status=status,
             summary=" ".join(notes),
             metrics=metrics,
             offenders=offenders,
             failure_code=failure_code,
             advice=advice,
+            evidence=evidence,
         )
-        self._checks.append(result)
-
-        if self._cfg.fail_fast_on_phase_fail and status == "FAIL":
-            tag = f" [{failure_code}]" if failure_code else ""
-            adv = f" | advice: {advice}" if advice else ""
-            raise JudgeAbortError(
-                f"[Judge] ABORT phase={phase}{tag} item={self._target_key}: {result.summary}{adv}"
-            )
-        return result
 
     def finalize(
         self,
@@ -829,28 +1172,39 @@ class StreamJobJudge:
 
         final_code: str | None = None
         final_advice: str | None = None
+        final_evidence: dict[str, Any] = {}
         if final_status == "FAIL":
             final_code = "PLACEMENT_OUT_OF_TOLERANCE"
             final_advice = (
                 f"最终放置位姿偏离预期 ({final_summary})；"
                 "检查 nav_to_place 对齐精度、place_clearance、release_unclamp_half 或 slide_in_offset/margin。"
             )
+            final_evidence = self._sample_probe("final")
 
-        checks = list(self._checks)
-        checks.append(
-            JudgeCheckResult(
-                phase="final",
-                status=final_status,
-                summary=final_summary,
-                metrics=dict(final_info),
-                failure_code=final_code,
-                advice=final_advice,
-            )
+        self._record_check(
+            phase="final",
+            command_sent="verify_placement",
+            status=final_status,
+            summary=final_summary,
+            metrics=dict(final_info),
+            failure_code=final_code,
+            advice=final_advice,
+            evidence=final_evidence,
+            allow_abort=False,
         )
+        checks = list(self._checks)
 
         diagnosis_list: list[dict[str, Any]] = []
         seen_diag: set[tuple[str, str]] = set()
+        primary_cat: FailureCategory | None = None
+        recommended_route: RouteAction | None = None
         for chk in checks:
+            if chk.failure_category is not None:
+                if primary_cat is None or (
+                    _CATEGORY_PRIORITY[chk.failure_category] > _CATEGORY_PRIORITY[primary_cat]
+                ):
+                    primary_cat = chk.failure_category
+                    recommended_route = chk.route_action
             if chk.failure_code and chk.advice:
                 sig = (chk.failure_code, chk.phase)
                 if sig in seen_diag:
@@ -860,6 +1214,8 @@ class StreamJobJudge:
                     {
                         "phase": chk.phase,
                         "code": chk.failure_code,
+                        "category": chk.failure_category,
+                        "route_action": chk.route_action,
                         "reason": chk.summary,
                         "advice": chk.advice,
                     }
@@ -898,6 +1254,9 @@ class StreamJobJudge:
             max_non_target_shift_xy_m=round(max_other_xy, 5),
             max_non_target_shift_z_m=round(max_other_z, 5),
             diagnosis=tuple(diagnosis_list),
+            step_feedback=tuple(self._step_feedback),
+            primary_failure_category=primary_cat,
+            recommended_route=recommended_route,
         )
 
 
@@ -909,11 +1268,16 @@ def _upright_cos_ok(quat: Sequence[float] | None, threshold: float) -> bool:
 
 def format_job_report(report: JobJudgeReport) -> str:
     """Render a compact multi-line per-job Judge scorecard."""
+    cat_tag = (
+        f" [{report.primary_failure_category} -> {report.recommended_route}]"
+        if report.primary_failure_category
+        else ""
+    )
     header = (
         f"[Judge] Job #{report.job_idx} "
         f"({report.item_key} | {report.pick_mode} | slide={report.slide_in_arm} | "
         f"{report.source_zone}{list(report.pick_slot)}L{report.pick_layer} -> "
-        f"{report.sink_zone}{list(report.place_slot)}L{report.place_layer}): {report.status}"
+        f"{report.sink_zone}{list(report.place_slot)}L{report.place_layer}): {report.status}{cat_tag}"
     )
     lines = [header]
     for chk in report.checks:
@@ -924,17 +1288,27 @@ def format_job_report(report: JobJudgeReport) -> str:
                 for o in chk.offenders[:3]
             )
             off_str = f" | moved=[{top}]"
-        code_str = f" [{chk.failure_code}]" if chk.failure_code else ""
+        if chk.failure_code and chk.failure_category:
+            code_str = f" [{chk.failure_code} | {chk.failure_category} -> {chk.route_action}]"
+        elif chk.failure_code:
+            code_str = f" [{chk.failure_code}]"
+        else:
+            code_str = ""
         lines.append(f"  {chk.phase:<10s}: {chk.status:<4s} {chk.summary}{off_str}{code_str}")
     if report.diagnosis:
         lines.append("  [Next-Round Advice]")
         seen_adv: set[tuple[str, str]] = set()
         for d in report.diagnosis:
-            pair = (str(d.get("code") or ""), str(d.get("advice") or ""))
+            code_lbl = str(d.get("code") or "")
+            cat_lbl = str(d.get("category") or "")
+            route_lbl = str(d.get("route_action") or "")
+            adv_lbl = str(d.get("advice") or "")
+            pair = (code_lbl, adv_lbl)
             if pair in seen_adv:
                 continue
             seen_adv.add(pair)
-            lines.append(f"    - [{pair[0]}] ({d.get('phase')}) {pair[1]}")
+            meta = f"{code_lbl} | {cat_lbl} -> {route_lbl}" if cat_lbl else code_lbl
+            lines.append(f"    - [{meta}] ({d.get('phase')}) {adv_lbl}")
     if not report.execution_ok:
         lines.append(f"  exec_err: {report.execution_reason}")
     return "\n".join(lines)

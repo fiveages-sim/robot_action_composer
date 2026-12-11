@@ -152,3 +152,35 @@ def test_scene_project_discovery_merges_project_tasks(tmp_path: Path) -> None:
     assert entry["robot_dir"] == str((shared / "robots" / "Vendor" / "Bot").resolve())
     assert entry["task_group_dirs"][""] == str((project / "task_configs").resolve())
     assert entry["tasks"]["carry"]["_config_dir"] == str((project / "task_configs").resolve())
+
+
+def test_scene_project_discovers_multiple_robot_overlays(tmp_path: Path) -> None:
+    from robot_action_composer.discovery.registry_loader import load_motion_entries
+
+    shared = tmp_path / "shared"
+    _write_robot_profile(shared, rel="Vendor/BotA", key="bot_a")
+    _write_robot_profile(shared, rel="Vendor/BotB", key="bot_b")
+    project = tmp_path / "project"
+    (project / "env" / "BotA").mkdir(parents=True)
+    (project / "env" / "BotB").mkdir(parents=True)
+    (project / "env" / "BotA" / "default.usda").write_text("#usda 1.0\n", encoding="utf-8")
+    (project / "env" / "BotB" / "default.usda").write_text("#usda 1.0\n", encoding="utf-8")
+    (project / "task_configs").mkdir()
+    (project / "task_configs" / "carry.yaml").write_text(
+        "task_key: carry\nlabel: Carry\ntask_queue:\n  - skill: robot.snapshot_state\n",
+        encoding="utf-8",
+    )
+    (project / "robot.yaml").write_text(
+        f"robots_root: {shared / 'robots'}\nextends: bot_a\ndefault_env_scene: env/BotA/default.usda\n",
+        encoding="utf-8",
+    )
+    (project / "env" / "BotB" / "robot.yaml").write_text(
+        f"robots_root: {shared / 'robots'}\nextends: bot_b\ndefault_env_scene: env/BotB/default.usda\n",
+        encoding="utf-8",
+    )
+
+    registry = load_motion_entries(project)
+    assert set(registry) == {"bot_a", "bot_b"}
+    assert registry["bot_a"]["default_env_scene"] == "env/BotA/default.usda"
+    assert registry["bot_b"]["default_env_scene"] == "env/BotB/default.usda"
+    assert registry["bot_b"]["project_robot_yaml"] == str((project / "env" / "BotB" / "robot.yaml").resolve())

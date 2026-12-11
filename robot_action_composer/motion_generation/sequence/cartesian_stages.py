@@ -2007,15 +2007,22 @@ def execute_stage_sequence(
             for part, r in not_arrived.items():
                 inner = r.get("result") or {}
                 pos_d = inner.get("position_distance")
+                ori_deg = inner.get("orientation_angle_deg")
                 ori_d = inner.get("orientation_distance")
                 elapsed = r.get("elapsed")
-                if isinstance(pos_d, float) and isinstance(ori_d, float):
+                if not isinstance(ori_deg, (int, float)) and isinstance(ori_d, (int, float)):
+                    ori_deg = math.degrees(2.0 * math.acos(max(0.0, min(1.0, 1.0 - float(ori_d)))))
+                if isinstance(pos_d, (int, float)) and isinstance(ori_deg, (int, float)):
                     parts.append(
-                        f"{part}(pos_dist={pos_d:.4f}, ori_dist={ori_d:.4f}, elapsed={elapsed:.2f}s)"
+                        f"{part} pos_err={float(pos_d) * 1000.0:.1f}mm ori_err={float(ori_deg):.1f}deg ({elapsed:.2f}s)"
                     )
                 else:
                     parts.append(f"{part}(no_feedback, elapsed={elapsed:.2f}s)" if elapsed else f"{part}(no_feedback)")
-            logger.warning("%s [%s]: %s", warn_prefix, stage.name, ", ".join(parts))
+            from robot_action_composer.task_runtime.log_utils import log_warn
+
+            msg = f"timeout [{stage.name}]: {', '.join(parts)}"
+            log_warn(msg)
+            logger.debug("%s %s", warn_prefix, msg)
 
         left_arrive = arrive_results.get("left_arm", {"arrived": True})
         right_arrive = arrive_results.get("right_arm", {"arrived": True})
@@ -2030,7 +2037,7 @@ def execute_stage_sequence(
             )
         if (
             os.environ.get("RAC_STREAM_TRACE", "").strip().lower() in ("1", "true", "yes")
-            and stage.name.startswith("PlaceRel")
+            and (stage.name.startswith("PlaceRel") or "ParallelPick" in stage.name)
         ):
             def _fmt_ee(handler: Any) -> str:
                 p = handler.get_pose() if handler is not None else None

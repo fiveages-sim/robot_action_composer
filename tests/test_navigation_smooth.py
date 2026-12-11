@@ -1,0 +1,257 @@
+"""Unit tests for smooth multi-waypoint navigation, direct servo approach, and direct relative move."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import robot_action_composer.task_runtime.skills.navigation as nav_mod
+
+
+def _make_ctx(*, base_pos=(0.0, 0.0, 0.0), base_quat=(0.0, 0.0, 0.0, 1.0), node=None, iface=None):
+    clock = {"t": 0.0}
+    if iface is None:
+        iface = SimpleNamespace(
+            robot_node=node,
+            navigate_to_pose=MagicMock(return_value=True),
+            lookup_transform=None,
+        )
+    return SimpleNamespace(
+        base_link_entity_path="/World/FiveAges_W2/Linkhou_S2/base_footprint",
+        base_world_pos=base_pos,
+        base_world_quat=base_quat,
+        objects={
+            "pallet_01": {"object_prim_path": "/World/default/pallet_01"},
+        },
+        interface=iface,
+        sim_time=SimpleNamespace(
+            now_seconds=lambda: clock["t"],
+            sleep=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+        ),
+    )
+
+
+def test_servo_prefers_cmd_vel_nav_when_subscribed_and_falls_back_to_cmd_vel(monkeypatch) -> None:
+    topics_created: list[str] = []
+    published_nav: list[tuple[float, float, float]] = []
+    published_raw: list[tuple[float, float, float]] = []
+
+    class _FakePub:
+        def __init__(self, sink: list[tuple[float, float, float]]) -> None:
+            self._sink = sink
+
+        def publish(self, msg) -> None:
+            self._sink.append((msg.linear.x, msg.linear.y, msg.angular.z))
+
+    class _FakeNodeSubscribed:
+        def count_subscribers(self, topic: str) -> int:
+            return 1 if "cmd_vel_nav" in topic else 0
+
+        def create_publisher(self, _msg_t, topic: str, _qos: int):
+            topics_created.append(topic)
+            return _FakePub(published_nav if topic == "cmd_vel_nav" else published_raw)
+
+    poses = iter(
+        [
+            ((0.0, 0.10, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ]
+    )
+    last_pose = ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0))
+
+    def _fake_pose(_path: str):
+        nonlocal last_pose
+        try:
+            last_pose = next(poses)
+        except StopIteration:
+            pass
+        return last_pose
+
+    monkeypatch.setattr(nav_mod, "get_entity_pose_world_service", _fake_pose)
+
+    ctx = _make_ctx(node=_FakeNodeSubscribed())
+    ok = nav_mod._servo_base_to_world_pose(ctx, target_x=0.0, target_y=0.0, target_yaw=0.0)
+    assert ok is True
+    assert topics_created == ["cmd_vel_nav"]
+    assert len(published_nav) >= 2
+    assert published_nav[-1] == (0.0, 0.0, 0.0)
+    assert published_raw == []
+
+    # Fallback to cmd_vel when no subscribers exist on cmd_vel_nav
+    topics_created.clear()
+    published_nav.clear()
+    poses = iter(
+        [
+            ((0.0, 0.10, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ]
+    )
+
+    class _FakeNodeUnsubscribed:
+        def count_subscribers(self, _topic: str) -> int:
+            return 0
+
+        def create_publisher(self, _msg_t, topic: str, _qos: int):
+            topics_created.append(topic)
+            return _FakePub(published_raw)
+
+    ctx2 = _make_ctx(node=_FakeNodeUnsubscribed())
+    ok2 = nav_mod._servo_base_to_world_pose(ctx2, target_x=0.0, target_y=0.0, target_yaw=0.0)
+    assert ok2 is True
+    assert topics_created == ["cmd_vel"]
+    assert published_raw[-1] == (0.0, 0.0, 0.0)
+
+
+def _mock_pallet_edges(monkeypatch, *, cx: float = 1.0, cy: float = 2.0, half: float = 0.6):
+    def _pose(x: float, y: float):
+        return SimpleNamespace(position=SimpleNamespace(x=float(x), y=float(y), z=0.0))
+
+    edge_map = {
+        "/World/default/pallet_01/edge_mid_pos_x": _pose(cx + half, cy),
+        "/World/default/pallet_01/edge_mid_neg_x": _pose(cx - half, cy),
+        "/World/default/pallet_01/edge_mid_pos_y": _pose(cx, cy + half),
+        "/World/default/pallet_01/edge_mid_neg_y": _pose(cx, cy - half),
+    }
+
+    def _resolve_nav(_ctx, *, object_prim_path: str, **_kw):
+        return edge_map[object_prim_path]
+
+    monkeypatch.setattr(nav_mod, "resolve_nav_object_pose_for_task", _resolve_nav)
+
+
+def test_navigate_to_pallet_uses_through_poses_and_direct_approach(monkeypatch) -> None:
+    _mock_pallet_edges(monkeypatch, cx=1.0, cy=2.0, half=0.6)
+
+    through_calls: list[list[tuple[float, float, float]]] = []
+    world_nav_calls: list[tuple[float, float, float]] = []
+    servo_calls: list[tuple[float, float, float]] = []
+    fine_align_calls: list[tuple[float, float, float]] = []
+
+    def _fake_through(_ctx, *, waypoints_world, **_kw):
+        through_calls.append(list(waypoints_world))
+        return [], nav_mod._default_meta(_ctx)
+
+    def _fake_world(_ctx, *, nav_x, nav_y, yaw, **_kw):
+        world_nav_calls.append((nav_x, nav_y, yaw))
+        return [], nav_mod._default_meta(_ctx)
+
+    def _fake_servo(_ctx, *, target_x, target_y, target_yaw, **_kw):
+        servo_calls.append((target_x, target_y, target_yaw))
+        return True
+
+    def _fake_fine(_ctx, *, target_x, target_y, target_yaw, **_kw):
+        fine_align_calls.append((target_x, target_y, target_yaw))
+
+    monkeypatch.setattr(nav_mod, "_execute_world_nav_through_poses", _fake_through)
+    monkeypatch.setattr(nav_mod, "_execute_world_nav", _fake_world)
+    monkeypatch.setattr(nav_mod, "_servo_base_to_world_pose", _fake_servo)
+    monkeypatch.setattr(nav_mod, "_fine_align_base_cmd_vel", _fake_fine)
+
+    # Robot already arrived at align pose (1.3, 0.6, yaw=+pi/2) after through_poses
+    # Approach pose for slot=[1,0], side=-y, approach_distance=0.54 is (1.3, 0.86, yaw=+pi/2) -> dist=0.26 <= 0.45
+    q_plus_y = (0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4))
+    monkeypatch.setattr(
+        nav_mod,
+        "get_entity_pose_world_service",
+        lambda _p: ((1.3, 0.60, 0.0), q_plus_y),
+    )
+
+    ctx = _make_ctx()
+    nav_mod.skill_navigate_to_pallet(
+        ctx,
+        {
+            "object_key": "pallet_01",
+            "approach_side": "-y",
+            "align_distance": 0.80,
+            "approach_distance": 0.54,
+            "layout": "2x2",
+            "slot": [1, 0],
+            "via_world_waypoints": [[-0.5, 0.2, 1.57], [-0.5, 0.6, 0.0]],
+            "direct_approach_max_dist_m": 0.45,
+            "fine_align_tol_m": 0.025,
+        },
+    )
+
+    assert len(through_calls) == 1
+    assert len(through_calls[0]) == 3  # 2 via waypoints + align pose
+    assert world_nav_calls == []
+    assert len(servo_calls) == 1
+    assert abs(servo_calls[0][0] - 1.3) < 1e-6
+    assert abs(servo_calls[0][1] - 0.86) < 1e-6
+    assert fine_align_calls == []  # skipped redundant fine align
+
+    # When yaw or distance exceeds threshold, falls back to _execute_world_nav + fine_align
+    through_calls.clear()
+    world_nav_calls.clear()
+    servo_calls.clear()
+    fine_align_calls.clear()
+    monkeypatch.setattr(
+        nav_mod,
+        "get_entity_pose_world_service",
+        lambda _p: ((1.3, 0.0, 0.0), q_plus_y),  # dist=0.86 > 0.45
+    )
+    nav_mod.skill_navigate_to_pallet(
+        ctx,
+        {
+            "object_key": "pallet_01",
+            "approach_side": "-y",
+            "align_distance": 0.80,
+            "approach_distance": 0.54,
+            "layout": "2x2",
+            "slot": [1, 0],
+            "direct_approach_max_dist_m": 0.45,
+            "fine_align_tol_m": 0.025,
+        },
+    )
+    assert len(world_nav_calls) == 2  # align + approach
+    assert servo_calls == []
+    assert len(fine_align_calls) == 1
+
+
+def test_navigate_relative_direct_vs_nav2_fallback(monkeypatch) -> None:
+    servo_calls: list[tuple[float, float, float]] = []
+
+    def _fake_servo(_ctx, *, target_x, target_y, target_yaw, **_kw):
+        servo_calls.append((target_x, target_y, target_yaw))
+        return True
+
+    monkeypatch.setattr(nav_mod, "_servo_base_to_world_pose", _fake_servo)
+    monkeypatch.setattr(
+        nav_mod,
+        "get_entity_pose_world_service",
+        lambda _p: ((1.0, 2.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+    )
+
+    ctx = _make_ctx()
+    # mode=direct within 1.0m
+    nav_mod.skill_navigate_relative(
+        ctx,
+        {"relative_position": [-0.6, 0.0, 0.0], "mode": "direct"},
+    )
+    assert len(servo_calls) == 1
+    assert abs(servo_calls[0][0] - 0.4) < 1e-6
+    assert abs(servo_calls[0][1] - 2.0) < 1e-6
+    assert ctx.interface.navigate_to_pose.call_count == 0
+
+    # default mode=nav2 still uses navigate_to_pose
+    servo_calls.clear()
+    nav_mod.skill_navigate_relative(ctx, {"relative_position": [-0.6, 0.0, 0.0]})
+    assert servo_calls == []
+    assert ctx.interface.navigate_to_pose.call_count == 1
+
+    # mode=direct exceeding direct_max_dist_m falls back to navigate_to_pose
+    nav_mod.skill_navigate_relative(
+        ctx,
+        {"relative_position": [-1.5, 0.0, 0.0], "mode": "direct", "direct_max_dist_m": 1.0},
+    )
+    assert servo_calls == []
+    assert ctx.interface.navigate_to_pose.call_count == 2

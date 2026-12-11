@@ -48,6 +48,10 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
         "zh": "\n[info] CLI 选择: 机器人={robot} 任务={task} 场景={scene} 重置环境={reset}",
     },
     "motion.how_to_run": {"en": "\nHow to run?", "zh": "\n如何运行？"},
+    "motion.how_to_run_for_robot": {
+        "en": "\nHow to run? (robot: {robot})",
+        "zh": "\n如何运行？（机器人: {robot}）",
+    },
     "motion.recent_selection_header": {
         "en": "  {index}. Recent selection",
         "zh": "  {index}. 最近选择",
@@ -102,11 +106,57 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
         "en": "No non-streaming tasks available for multi-segment chain",
         "zh": "没有可用于多段链式的非流式任务",
     },
+    "motion.chain_task.badge": {"en": "[chain]", "zh": "[链式方案]"},
+    "motion.chain_task.select_preset": {"en": "Select chain preset", "zh": "选择链式预设"},
+    "motion.chain_task.steps_short": {"en": "{n} segments", "zh": "{n} 段"},
+    "motion.chain_save.prompt": {
+        "en": "Save this chain as a reusable task YAML before running?",
+        "zh": "是否在执行前将当前链式方案保存为可复用的任务 YAML？",
+    },
+    "motion.chain_save.task_key_prompt": {
+        "en": "Chain task_key (Enter = {default}): ",
+        "zh": "链式方案 task_key（回车 = {default}）: ",
+    },
+    "motion.chain_save.task_key_invalid": {
+        "en": "[warn] task_key must match [A-Za-z0-9][A-Za-z0-9_-]*: {value!r}",
+        "zh": "[warn] task_key 须匹配 [A-Za-z0-9][A-Za-z0-9_-]*：{value!r}",
+    },
+    "motion.chain_save.task_key_exists": {
+        "en": "[warn] task_key {value!r} already exists; choose another.",
+        "zh": "[warn] task_key {value!r} 已存在，请更换其他名称。",
+    },
+    "motion.chain_save.file_exists": {
+        "en": "[warn] Config file already exists: {path}; choose another task_key.",
+        "zh": "[warn] 配置文件已存在：{path}，请更换其他 task_key。",
+    },
+    "motion.chain_save.label_prompt": {
+        "en": "Display label (Enter = {default}): ",
+        "zh": "显示名称 label（回车 = {default}）: ",
+    },
+    "motion.chain_save.saved": {
+        "en": "[OK] Saved chain task {task_key!r} -> {path}",
+        "zh": "[OK] 已保存链式方案 {task_key!r} -> {path}",
+    },
+    "motion.chain_save.no_dir": {
+        "en": "[warn] Cannot determine task_configs directory to save chain YAML; continuing without saving.",
+        "zh": "[warn] 无法定位可保存的 task_configs 目录，将直接执行本次链式任务。",
+    },
     "motion.sim.select": {"en": "Select simulation backend", "zh": "选择仿真后端"},
     "motion.sim.motrix": {"en": "Motrix (windowed)", "zh": "Motrix（带窗口）"},
     "motion.sim.motrix_headless": {"en": "Motrix (headless)", "zh": "Motrix（无头模式）"},
-    "motion.sim.isaac": {"en": "Isaac Sim (windowed)", "zh": "Isaac Sim（带窗口）"},
-    "motion.sim.isaac_headless": {"en": "Isaac Sim (headless)", "zh": "Isaac Sim（无头模式）"},
+    "motion.sim.isaac": {"en": "Isaac Sim — PhysX (windowed)", "zh": "Isaac Sim — PhysX（带窗口）"},
+    "motion.sim.isaac_headless": {
+        "en": "Isaac Sim — PhysX (headless)",
+        "zh": "Isaac Sim — PhysX（无头模式）",
+    },
+    "motion.sim.isaac_newton": {
+        "en": "Isaac Sim — Newton (windowed)",
+        "zh": "Isaac Sim — Newton（带窗口）",
+    },
+    "motion.sim.isaac_newton_headless": {
+        "en": "Isaac Sim — Newton (headless)",
+        "zh": "Isaac Sim — Newton（无头模式）",
+    },
     "motion.interactive_single_n": {
         "en": "  {index}. New — single task",
         "zh": "  {index}. 新建 — 单任务",
@@ -123,11 +173,23 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
         "en": "Select [1-{max_n}] (Enter = 1): ",
         "zh": "请选择 [1-{max_n}]（回车=1）: ",
     },
+    "motion.select_mode_n_with_back": {
+        "en": "Select [1-{max_n}] (0/b/back = switch robot, Enter = 1): ",
+        "zh": "请选择 [1-{max_n}]（0/b/back 切换机器人，回车=1）: ",
+    },
     "motion.configure": {"en": "\nConfigure motion generation:", "zh": "\n配置运动生成："},
+    "motion.configure_for_robot": {
+        "en": "\nConfigure motion generation (robot: {robot}):",
+        "zh": "\n配置运动生成（机器人: {robot}）：",
+    },
     "motion.single_task": {"en": "  1. Single task", "zh": "  1. 单任务"},
     "motion.multi_chain": {"en": "  2. Multi-segment chain", "zh": "  2. 多段链式"},
     "motion.language_settings": {"en": "  3. Preferences", "zh": "  3. 偏好设置"},
     "motion.select_config": {"en": "Select [1/2/3] (Enter = 1): ", "zh": "请选择 [1/2/3]（回车=1）: "},
+    "motion.select_config_with_back": {
+        "en": "Select [1/2/3] (0/b/back = switch robot, Enter = 1): ",
+        "zh": "请选择 [1/2/3]（0/b/back 切换机器人，回车=1）: ",
+    },
     "motion.using_last": {
         "en": "\n[info] Using recent selection:",
         "zh": "\n[info] 使用最近选择：",

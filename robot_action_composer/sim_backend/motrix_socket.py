@@ -387,5 +387,42 @@ class MotrixSocketBackend:
             timeout=rpc_timeout + 2.0,
         )
 
+    def query_contacts(
+        self,
+        target_prim: str,
+        *,
+        other_prims: Sequence[str] | None = None,
+        other_substrings: Sequence[str] | None = None,
+        timeout: float = 4.0,
+    ) -> dict[str, Any]:
+        res = self._rpc(
+            {
+                "op": "query_contacts",
+                "prim": str(target_prim),
+                "other_prims": list(other_prims) if other_prims is not None else None,
+                "other_substrings": list(other_substrings) if other_substrings is not None else None,
+            },
+            timeout=timeout,
+        )
+        return {k: v for k, v in res.items() if k != "ok"}
+
+    def get_body_velocities(
+        self,
+        entities: Sequence[str] | None = None,
+        *,
+        substrings: Sequence[str] | None = None,
+        timeout: float = 4.0,
+    ) -> dict[str, dict[str, Any]]:
+        res = self._rpc(
+            {
+                "op": "get_velocities",
+                "prims": list(entities) if entities is not None else None,
+                "substrings": list(substrings) if substrings is not None else None,
+            },
+            timeout=timeout,
+        )
+        raw = res.get("velocities") or {}
+        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
+
     def close(self) -> None:
         return None

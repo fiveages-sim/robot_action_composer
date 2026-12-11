@@ -29,6 +29,13 @@ from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingIm
     SERVICE_RETRY_DELAY,
     get_object_pose_from_service,
 )
+from robot_action_composer.task_runtime.log_utils import (
+    fmt_xyz,
+    log_detail,
+    log_sub,
+    log_warn,
+    short_prim,
+)
 from robot_action_composer.task_runtime.object_binding import (
     resolve_object_prim_path,
     resolve_pick_object_binding,
@@ -111,22 +118,22 @@ def _apply_arm_movel_duration(
     try:
         d = float(duration)
     except (TypeError, ValueError):
-        print(f"[{label}] WARN: arm_movel_duration must be numeric, got {duration!r}")
+        log_warn(f"[{label}] arm_movel_duration must be numeric, got {duration!r}")
         return
     iface = ctx.interface
     node = str(getattr(iface, "arm_controller", "") or "").strip()
     if not node:
-        print(
-            f"[{label}] WARN: arm_movel_duration={d} but arm_controller is empty; "
+        log_warn(
+            f"[{label}] arm_movel_duration={d} but arm_controller is empty; "
             "configure unified_arm_joint_controller_topic / left_arm_joint_controller_topic on ROS2RobotInterface.",
         )
         return
     p = _ROS_ARM_MOVEL_DURATION_PARAM
     ok = iface.set_node_parameters(full_node_name=node, parameters={p: d})
     if ok:
-        print(f"[{label}] Set {node}.{p} = {d}")
+        log_detail(f"[{label}] Set {node}.{p} = {d}")
     else:
-        print(f"[{label}] WARN: failed to set {node}.{p} = {d}")
+        log_warn(f"[{label}] failed to set {node}.{p} = {d}")
 
 
 def _apply_arm_movel_duration_from_carry_cfg(
@@ -724,7 +731,7 @@ def _hold_body_tracking_pose(
     frame = str(getattr(ctx.interface, "body_current_pose_frame_id", "") or "").strip()
     frame = frame or "base_footprint"
     pose = clone_pose(current)
-    print(
+    log_detail(
         f"[{label}] BODY_TRACKING hold "
         f"pos=({pose.position.x:.3f},{pose.position.y:.3f},{pose.position.z:.3f}) "
         f"frame={frame}"
@@ -919,7 +926,7 @@ def _pallet_hand_mid_target(
             bot_y = mid_y + bry
             bot_z = mid_z + brz
             tilt_deg = math.degrees(2.0 * math.acos(max(-1.0, min(1.0, abs(q_level[3])))))
-            print(
+            log_detail(
                 f"[{label}] level_crate pitch={tilt_deg:.1f}deg "
                 f"leveled_bottom=({bot_x:.3f},{bot_y:.3f},{bot_z:.3f})"
             )
@@ -927,12 +934,16 @@ def _pallet_hand_mid_target(
     dy = seat[1] - bot_y
     dz = seat[2] - bot_z
     clearance_log = f" clearance={place_clearance:.3f}" if abs(place_clearance) >= 1e-6 else ""
-    print(
+    log_detail(
         f"[{label}] {layout[0]}x{layout[1]} slot=[{slot[0]}, {slot[1]}] layer={layer} "
         f"top_z={float(top_pose.position.z):.3f}{clearance_log} "
         f"bottom=({bottom_pose.position.x:.3f},{bottom_pose.position.y:.3f},{bottom_pose.position.z:.3f}) "
         f"seat=({seat[0]:.3f},{seat[1]:.3f},{seat[2]:.3f}) "
         f"delta=({dx:.3f},{dy:.3f},{dz:.3f}) frame={motion_frame}"
+    )
+    log_sub(
+        f"place: slot=[{slot[0]}, {slot[1]}] L{layer} "
+        f"seat={fmt_xyz(seat)} delta={fmt_xyz((dx, dy, dz))} ({motion_frame})"
     )
     return mid_x + dx, mid_y + dy, mid_z + dz
 
@@ -1032,7 +1043,7 @@ def _body_tracking_pose_from_params(
         pose.position.y = float(raw[1])
         pose.position.z = float(raw[2])
         frame = requested or "base_footprint"
-    print(
+    log_detail(
         f"[dual_arm.bimanual_align] BODY_TRACKING "
         f"{'upright ' if upright else ''}"
         f"pos=({pose.position.x:.3f},{pose.position.y:.3f},{pose.position.z:.3f}) "
@@ -1146,10 +1157,9 @@ def skill_bimanual_align(
     delta_x = target_mid_x - mid_x
     delta_y = target_mid_y - mid_y
     delta_z = target_mid_z - mid_z
-    print(
-        f"[{label}] mid=({mid_x:.3f},{mid_y:.3f},{mid_z:.3f}) → "
-        f"({target_mid_x:.3f},{target_mid_y:.3f},{target_mid_z:.3f}) "
-        f"delta=({delta_x:.3f},{delta_y:.3f},{delta_z:.3f}) frame={motion_frame}"
+    log_sub(
+        f"align: mid={fmt_xyz((mid_x, mid_y, mid_z))} -> {fmt_xyz((target_mid_x, target_mid_y, target_mid_z))} "
+        f"delta={fmt_xyz((delta_x, delta_y, delta_z))} ({motion_frame})"
     )
 
     dr, dp, dyaw = param_vec3(params, "orientation_delta_rpy", (0.0, 0.0, 0.0))
@@ -1210,7 +1220,7 @@ def skill_bimanual_align(
         q_yaw = quat_normalize(euler_rpy_to_quat_xyzw(0.0, 0.0, yaw_corr))
         set_pose_quat_xyzw(l1, quat_normalize(quat_multiply(q_yaw, pose_quat_xyzw(l1))))
         set_pose_quat_xyzw(r1, quat_normalize(quat_multiply(q_yaw, pose_quat_xyzw(r1))))
-        print(f"[{label}] square_yaw={math.degrees(yaw_corr):+.1f}deg")
+        log_detail(f"[{label}] square_yaw={math.degrees(yaw_corr):+.1f}deg")
     if has_ori:
         qd = quat_normalize(euler_rpy_to_quat_xyzw(dr, dp, dyaw))
         ql = quat_normalize(quat_multiply(qd, pose_quat_xyzw(l1)))
@@ -1362,10 +1372,9 @@ def skill_parallel_pick(
             left_ee_ori_override = tip_q
         else:
             right_ee_ori_override = tip_q
-        print(
-            f"[dual_arm.parallel_pick] ee_tip side={side} src={tip_src} "
-            f"grasp=({float(tip_pose.position.x):.4f},{float(tip_pose.position.y):.4f},"
-            f"{float(tip_pose.position.z):.4f}) frame={tip_exec_f}"
+        log_sub(
+            f"parallel_pick {side}: {short_prim(tip_src)} @ "
+            f"{fmt_xyz((tip_pose.position.x, tip_pose.position.y, tip_pose.position.z))} ({tip_exec_f})"
         )
 
     ctx.parallel_pick_target_poses = dict(target_poses)
@@ -1478,8 +1487,8 @@ def skill_handover_sync(
     ee_command = params.get("ee_command_frame")
     tf_timeout = params.get("tf_lookup_timeout")
     if str(params.get("motion_frame_id") or "").strip() == "":
-        print(
-            f"[dual_arm.handover] WARN: motion_frame_id not set; using "
+        log_warn(
+            f"[dual_arm.handover] motion_frame_id not set; using "
             f"ctx.frame_id={ctx.frame_id!r}. Absolute handover positions are "
             "interpreted in this frame — verify they match the calibration frame."
         )
@@ -1493,10 +1502,9 @@ def skill_handover_sync(
         tf_lookup_timeout=tf_timeout,
         label="dual_arm.handover",
     )
-    print(
-        f"[dual_arm.handover] source={'right' if source_is_right else 'left'} "
-        f"motion_frame_id={motion_frame} pos={hcfg.handover_position} "
-        f"rcv_off={hcfg.receiver_handover_offset}"
+    log_sub(
+        f"handover: src={'right' if source_is_right else 'left'} "
+        f"pos={fmt_xyz(hcfg.handover_position)} ({motion_frame})"
     )
     return stages, ExecutionMeta(
         send_mode=_dual_mode(ctx),

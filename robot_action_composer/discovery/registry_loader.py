@@ -175,9 +175,14 @@ def load_motion_entries(
     (``extends`` / ``robots_root``) — or ``default_robot_key`` when ``robot.yaml``
     is absent — and reads tasks from ``<project>/task_configs``.
     """
-    from robot_action_composer.discovery.workspace_layout import load_workspace_layout
+    from robot_action_composer.discovery.workspace_layout import (
+        discover_project_robot_yamls,
+        load_workspace_layout,
+    )
 
-    has_project_yaml = (Path(workspace_dir).expanduser().resolve() / "robot.yaml").is_file()
+    has_project_yaml = bool(
+        discover_project_robot_yamls(Path(workspace_dir).expanduser().resolve())
+    )
     layout = load_workspace_layout(
         workspace_dir,
         robots_root=robots_root,
@@ -246,28 +251,9 @@ def _load_scene_project_motion_entries(
     from robot_action_composer.task_config_io import TaskConfigDiscovery, discover_task_configs
 
     project = Path(layout.scene_project)
-    yaml_path = layout.project_robot_yaml
-    if yaml_path is None:
-        if default_robot_key:
-            base_dir = resolve_profile_dir_for_key(layout.robots_root, str(default_robot_key))
-            motion_cfg, robot_key, robot_label = _load_motion_profile_from_dir(
-                base_dir, robots_root=layout.robots_root
-            )
-            project_data: dict[str, Any] = {}
-            yaml_path_str: str | None = None
-        else:
-            raise ValueError(
-                f"{project} is a USD project (has env/) but no robot.yaml.\n"
-                "Pass --robot <robot_key>, or add robot.yaml with `extends: <robot_key>` "
-                "and `robots_root: ...` (see robot_action_composer/docs/ROBOT_CONFIG.md)."
-            )
-    else:
-        project_data = read_project_robot_yaml(project)
-        motion_cfg, robot_key, robot_label = motion_profile_from_robot_yaml(
-            Path(yaml_path), robots_root=layout.robots_root
-        )
-        base_dir = resolve_profile_dir_for_key(layout.robots_root, robot_key)
-        yaml_path_str = str(yaml_path)
+    overlay_paths = list(getattr(layout, "project_robot_yamls", ()) or ())
+    if not overlay_paths and layout.project_robot_yaml is not None:
+        overlay_paths = [Path(layout.project_robot_yaml)]
 
     if layout.task_configs_root is not None:
         discovery = discover_task_configs(
@@ -281,8 +267,16 @@ def _load_scene_project_motion_entries(
             f"USD project {project} has no task YAML; expected {layout.task_configs_root or project / 'task_configs'}"
         )
 
-    return {
-        robot_key: {
+    def _entry_for(
+        *,
+        motion_cfg: MotionRobotConfig,
+        robot_key: str,
+        robot_label: str,
+        base_dir: Path,
+        yaml_path_str: str | None,
+        default_env_scene: str | None,
+    ) -> dict[str, Any]:
+        return {
             "label": robot_label,
             "robot_dir_name": base_dir.name,
             "robot_dir_relpath": base_dir.relative_to(layout.robots_root).as_posix(),
@@ -290,7 +284,7 @@ def _load_scene_project_motion_entries(
             "robots_root": str(layout.robots_root),
             "scene_project": str(project),
             "project_robot_yaml": yaml_path_str,
-            "default_env_scene": project_data.get("default_env_scene"),
+            "default_env_scene": default_env_scene,
             "motion_cfg": motion_cfg,
             "robot_cfg": motion_cfg,
             "lerobot_cfg": None,
@@ -298,7 +292,61 @@ def _load_scene_project_motion_entries(
             "task_groups": discovery.task_groups,
             "task_group_dirs": discovery.task_group_dirs,
         }
-    }
+
+    if not overlay_paths:
+        if default_robot_key:
+            base_dir = resolve_profile_dir_for_key(layout.robots_root, str(default_robot_key))
+            motion_cfg, robot_key, robot_label = _load_motion_profile_from_dir(
+                base_dir, robots_root=layout.robots_root
+            )
+            return {
+                robot_key: _entry_for(
+                    motion_cfg=motion_cfg,
+                    robot_key=robot_key,
+                    robot_label=robot_label,
+                    base_dir=base_dir,
+                    yaml_path_str=None,
+                    default_env_scene=None,
+                )
+            }
+        raise ValueError(
+            f"{project} is a USD project (has env/) but no robot.yaml.\n"
+            "Pass --robot <robot_key>, or add robot.yaml with `extends: <robot_key>` "
+            "and `robots_root: ...` (see robot_action_composer/docs/ROBOT_CONFIG.md)."
+        )
+
+    entries: dict[str, dict[str, Any]] = {}
+    project_resolved = project.resolve()
+    for yaml_path in overlay_paths:
+        yaml_file = Path(yaml_path)
+        project_data = read_project_robot_yaml(project, yaml_file)
+        motion_cfg, robot_key, robot_label = motion_profile_from_robot_yaml(
+            yaml_file, robots_root=layout.robots_root
+        )
+        base_dir = resolve_profile_dir_for_key(layout.robots_root, robot_key)
+        raw_env = project_data.get("default_env_scene")
+        default_env_scene = str(raw_env).strip() if raw_env not in (None, "") else None
+        if default_env_scene and not (project_resolved / default_env_scene).is_file():
+            rel_to_yaml = (yaml_file.parent / default_env_scene).resolve()
+            if rel_to_yaml.is_file():
+                try:
+                    default_env_scene = rel_to_yaml.relative_to(project_resolved).as_posix()
+                except ValueError:
+                    pass
+        if robot_key in entries:
+            prev = entries[robot_key].get("project_robot_yaml", "?")
+            raise ValueError(
+                f"Duplicate robot key {robot_key!r} in {yaml_file} and {prev}"
+            )
+        entries[robot_key] = _entry_for(
+            motion_cfg=motion_cfg,
+            robot_key=robot_key,
+            robot_label=robot_label,
+            base_dir=base_dir,
+            yaml_path_str=str(yaml_file),
+            default_env_scene=default_env_scene,
+        )
+    return entries
 
 
 def load_robot_entries(

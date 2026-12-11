@@ -41,6 +41,7 @@ from robot_action_composer.motion_generation.sequence.cartesian_stages import Se
 from robot_action_composer.isaac_sim import get_entity_pose_world_service  # pyright: ignore[reportMissingImports]
 
 from robot_action_composer.task_runtime.context import QueueRuntimeContext  # pyright: ignore[reportMissingImports]
+from robot_action_composer.task_runtime.log_utils import log_detail, log_sub, log_warn  # pyright: ignore[reportMissingImports]
 from robot_action_composer.task_runtime.object_binding import resolve_object_prim_path  # pyright: ignore[reportMissingImports]
 from robot_action_composer.task_runtime.object_resolution_replay import resolve_nav_object_pose_for_task  # pyright: ignore[reportMissingImports]
 from robot_action_composer.task_runtime.pallet_grid import (  # pyright: ignore[reportMissingImports]
@@ -139,7 +140,7 @@ def skill_send_nav_goal(
     frame_id = str(params.get("frame_id", "map"))
 
     ctx.interface.send_nav_goal(x, y, yaw, frame_id=frame_id)
-    print(f"[Nav] Goal sent → x={x:.3f} y={y:.3f} yaw={yaw:.3f} (non-blocking)")
+    log_sub(f"nav goal -> ({x:.3f}, {y:.3f}) yaw={yaw:.2f} (non-blocking)")
     return [], _default_meta(ctx)
 
 
@@ -168,7 +169,7 @@ def skill_wait_nav_arrived(
     if not success:
         raise RuntimeError(f"Navigation timed out or failed (timeout={timeout:.1f}s)")
 
-    print("[Nav] Arrived — refreshing base world pose")
+    log_sub("nav wait -> OK")
     _refresh_base_pose(ctx)
     return [], _default_meta(ctx)
 
@@ -200,7 +201,8 @@ def skill_navigate_to_pose(
     time_now_fn = sim_time.now_seconds if sim_time is not None else None
     sleep_fn = sim_time.sleep if sim_time is not None else None
 
-    print(f"[Nav] Navigating to x={x:.3f} y={y:.3f} yaw={yaw:.3f} (timeout={timeout:.0f}s)")
+    _ensure_nav_action_server_ready(ctx.interface)
+    log_detail(f"[Nav] Navigating to x={x:.3f} y={y:.3f} yaw={yaw:.3f} (timeout={timeout:.0f}s)")
     success = ctx.interface.navigate_to_pose(
         x, y, yaw,
         frame_id=frame_id,
@@ -212,7 +214,7 @@ def skill_navigate_to_pose(
     if not success:
         raise RuntimeError(f"Navigation failed or timed out (x={x:.3f} y={y:.3f})")
 
-    print("[Nav] Arrived — refreshing base world pose")
+    log_sub(f"nav -> ({x:.3f}, {y:.3f}) yaw={yaw:.2f} OK")
     _refresh_base_pose(ctx)
     return [], _default_meta(ctx)
 
@@ -344,10 +346,25 @@ def skill_navigate_relative(
         else:
             time.sleep(sec)
 
-    print(
+    if mode_res := _try_direct_relative_move(
+        ctx,
+        params=params,
+        relative_x=relative_x,
+        relative_y=relative_y,
+        relative_yaw=relative_yaw,
+        gx=gx,
+        gy=gy,
+        yaw=yaw,
+        timeout=timeout,
+    ):
+        return mode_res
+
+    _ensure_nav_action_server_ready(ctx.interface)
+    log_detail(
         f"[Nav] Relative move (dx={relative_x:.3f}, dy={relative_y:.3f}, dyaw={relative_yaw:.3f}) "
         f"from ({bx:.3f},{by:.3f}) → ({gx:.3f},{gy:.3f}) yaw={yaw:.3f}"
     )
+    _ensure_nav_action_server_ready(ctx.interface)
     success = False
     for attempt in range(3):
         t0 = time.monotonic()
@@ -365,7 +382,7 @@ def skill_navigate_relative(
         )
         if success or (time.monotonic() - t0) >= 1.5 or attempt == 2:
             break
-        print("[Nav] Goal rejected quickly (Nav2 may still be activating); retrying in 1.5s...")
+        log_warn("[Nav] Goal rejected quickly (Nav2 may still be activating); retrying in 1.5s...")
         _sleep(1.5)
     if not success:
         raise RuntimeError(
@@ -373,7 +390,7 @@ def skill_navigate_relative(
             f"(target=({gx:.3f}, {gy:.3f}), relative_x={relative_x}, relative_y={relative_y}, "
             f"relative_yaw={relative_yaw})"
         )
-    print("[Nav] Relative move complete — refreshing base world pose")
+    log_sub(f"nav rel: dx={relative_x:+.3f} dy={relative_y:+.3f} -> ({gx:.3f}, {gy:.3f})")
     _refresh_base_pose(ctx)
     return [], _default_meta(ctx)
 
@@ -493,12 +510,13 @@ def skill_navigate_to_pallet(
             layout,
             (float(align_pose.position.x), float(align_pose.position.y)),
         )
-        print(
+        log_detail(
             f"[Nav] Pallet align {align_key} → slot=[{slot[0]}, {slot[1]}] "
             f"of {layout[0]}x{layout[1]}"
         )
 
     yaw_override = float(params["yaw"]) if "yaw" in params else None
+    via_poses: list[tuple[float, float, float]] = []
     via_raw = params.get("via_world_waypoints")
     if isinstance(via_raw, (list, tuple)):
         for vi, wp in enumerate(via_raw):
@@ -508,29 +526,13 @@ def skill_navigate_to_pallet(
                 )
             vx, vy = float(wp[0]), float(wp[1])
             vyaw = float(wp[2]) if len(wp) >= 3 else 0.0
-            print(
-                f"[Nav] Pallet via[{vi}] → ({vx:.3f}, {vy:.3f}) yaw={vyaw:.3f}"
-            )
-            _execute_world_nav(
-                ctx,
-                nav_x=vx,
-                nav_y=vy,
-                yaw=vyaw,
-                frame_id=frame_id,
-                timeout=timeout,
-                poll_period=poll_period,
-                label="nav.navigate_to_pallet",
-                log_context=f"Pallet via[{vi}]",
-            )
+            via_poses.append((vx, vy, vyaw))
 
     distances = [distance]
     if align_distance is not None:
         distances.insert(0, align_distance)
 
-    result: tuple[list[Any], ExecutionMeta] | None = None
-    target_x = 0.0
-    target_y = 0.0
-    yaw = 0.0
+    pallet_targets: list[tuple[str, float, float, float, float]] = []
     for index, edge_distance in enumerate(distances):
         approach = pallet_approach_pose(
             frame,
@@ -539,44 +541,110 @@ def skill_navigate_to_pallet(
             distance_m=edge_distance,
             slot=slot,
         )
-        yaw = approach.yaw if yaw_override is None else yaw_override
-        target_x = float(approach.x) - math.sin(yaw) * lateral_offset_m
-        target_y = float(approach.y) + math.cos(yaw) * lateral_offset_m
+        stage_yaw = approach.yaw if yaw_override is None else yaw_override
+        tx = float(approach.x) - math.sin(stage_yaw) * lateral_offset_m
+        ty = float(approach.y) + math.cos(stage_yaw) * lateral_offset_m
         stage = "align" if index < len(distances) - 1 else "approach"
-        lateral_note = f" lateral={lateral_offset_m:+.3f}" if abs(lateral_offset_m) > 1e-6 else ""
-        print(
-            f"[Nav] Pallet {layout[0]}x{layout[1]} slot=[{approach.col}, {approach.row}] "
-            f"side={approach.side} stage={stage} edge_distance={edge_distance:.3f}"
-            f"{lateral_note} → ({target_x:.3f}, {target_y:.3f}) yaw={yaw:.3f}"
+        pallet_targets.append((stage, edge_distance, tx, ty, stage_yaw))
+
+    result: tuple[list[Any], ExecutionMeta] | None = None
+    start_idx = 0
+    if via_poses and pallet_targets:
+        first_stage, first_dist, first_x, first_y, first_yaw = pallet_targets[0]
+        combined = [*via_poses, (first_x, first_y, first_yaw)]
+        log_detail(
+            f"[Nav] Pallet through {len(via_poses)} via waypoint(s) -> {first_stage} "
+            f"({first_x:.3f}, {first_y:.3f}) yaw={first_yaw:.3f} (edge_dist={first_dist:.3f})"
         )
-        result = _execute_world_nav(
+        result = _execute_world_nav_through_poses(
             ctx,
-            nav_x=target_x,
-            nav_y=target_y,
-            yaw=yaw,
+            waypoints_world=combined,
             frame_id=frame_id,
             timeout=timeout,
             poll_period=poll_period,
             label="nav.navigate_to_pallet",
             log_context=(
-                f"Pallet side={approach.side} stage={stage} "
-                f"slot=[{approach.col}, {approach.row}]"
+                f"Pallet side={side} stage=via+{first_stage} "
+                f"slot=[{slot[0]}, {slot[1]}]"
             ),
         )
-    assert result is not None
+        start_idx = 1
+
+    direct_approach_max_dist = float(params.get("direct_approach_max_dist_m", 0.0) or 0.0)
+    direct_approach_max_yaw = float(
+        params.get("direct_approach_max_yaw_rad", math.radians(35.0))
+    )
     fine_align_raw = params.get("fine_align_tol_m")
-    if fine_align_raw is not None:
-        fine_tol = float(fine_align_raw)
-        if fine_tol > 0.0:
-            _fine_align_base_cmd_vel(
-                ctx,
-                target_x=target_x,
-                target_y=target_y,
-                target_yaw=yaw,
-                pos_tol_m=fine_tol,
-                yaw_tol_rad=float(params.get("fine_align_yaw_tol_rad", 0.035)),
-                timeout_s=float(params.get("fine_align_timeout", 4.0)),
-            )
+    fine_tol = float(fine_align_raw) if fine_align_raw is not None else 0.0
+
+    target_x = pallet_targets[-1][2]
+    target_y = pallet_targets[-1][3]
+    yaw = pallet_targets[-1][4]
+    did_direct_approach = False
+
+    for stage, edge_distance, tx, ty, stage_yaw in pallet_targets[start_idx:]:
+        lateral_note = f" lateral={lateral_offset_m:+.3f}" if abs(lateral_offset_m) > 1e-6 else ""
+        log_context = f"Pallet side={side} stage={stage} slot=[{slot[0]}, {slot[1]}]"
+        if stage == "approach" and direct_approach_max_dist > 0.0:
+            base_path = getattr(ctx, "base_link_entity_path", None) or ""
+            if base_path:
+                (bx, by, _bz), bq = get_entity_pose_world_service(base_path)
+                cur_yaw = _yaw_from_quat_xyzw(bq)
+                dist_err = math.hypot(tx - float(bx), ty - float(by))
+                yaw_err = abs(
+                    math.atan2(math.sin(stage_yaw - cur_yaw), math.cos(stage_yaw - cur_yaw))
+                )
+                if dist_err <= direct_approach_max_dist and yaw_err <= direct_approach_max_yaw:
+                    log_detail(
+                        f"[Nav] Pallet {layout[0]}x{layout[1]} slot=[{slot[0]}, {slot[1]}] "
+                        f"side={side} stage={stage} (direct {dist_err:.3f}m, "
+                        f"dyaw={math.degrees(yaw_err):.1f}deg) → ({tx:.3f}, {ty:.3f})"
+                    )
+                    servo_ok = _servo_base_to_world_pose(
+                        ctx,
+                        target_x=tx,
+                        target_y=ty,
+                        target_yaw=stage_yaw,
+                        pos_tol_m=fine_tol if fine_tol > 0.0 else 0.025,
+                        yaw_tol_rad=float(params.get("fine_align_yaw_tol_rad", 0.035)),
+                        timeout_s=float(params.get("direct_approach_timeout", 8.0)),
+                        max_v_xy=float(params.get("direct_approach_max_v_xy", 0.35)),
+                        max_w_z=float(params.get("direct_approach_max_w_z", 0.55)),
+                        max_initial_err_m=direct_approach_max_dist + 0.05,
+                        log_label="Direct approach",
+                        sub_prefix=f"nav {log_context} (direct)",
+                    )
+                    if servo_ok:
+                        did_direct_approach = True
+                        result = ([], _default_meta(ctx))
+                        continue
+        log_detail(
+            f"[Nav] Pallet {layout[0]}x{layout[1]} slot=[{slot[0]}, {slot[1]}] "
+            f"side={side} stage={stage} edge_distance={edge_distance:.3f}"
+            f"{lateral_note} → ({tx:.3f}, {ty:.3f}) yaw={stage_yaw:.3f}"
+        )
+        result = _execute_world_nav(
+            ctx,
+            nav_x=tx,
+            nav_y=ty,
+            yaw=stage_yaw,
+            frame_id=frame_id,
+            timeout=timeout,
+            poll_period=poll_period,
+            label="nav.navigate_to_pallet",
+            log_context=log_context,
+        )
+    assert result is not None
+    if fine_tol > 0.0 and not did_direct_approach:
+        _fine_align_base_cmd_vel(
+            ctx,
+            target_x=target_x,
+            target_y=target_y,
+            target_yaw=yaw,
+            pos_tol_m=fine_tol,
+            yaw_tol_rad=float(params.get("fine_align_yaw_tol_rad", 0.035)),
+            timeout_s=float(params.get("fine_align_timeout", 4.0)),
+        )
     return result
 
 
@@ -584,7 +652,81 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(value)))
 
 
-def _fine_align_base_cmd_vel(
+def _slew_toward(current: float, target: float, max_delta: float) -> float:
+    if max_delta <= 0.0:
+        return float(target)
+    err = float(target) - float(current)
+    if abs(err) <= max_delta:
+        return float(target)
+    return float(current) + math.copysign(max_delta, err)
+
+
+def _select_cmd_vel_publisher(iface: Any, node: Any):
+    """Prefer ``cmd_vel_nav`` (through velocity_smoother/collision_monitor) when subscribed."""
+    count_fn = getattr(node, "count_subscribers", None)
+    use_nav_topic = False
+    if callable(count_fn):
+        try:
+            use_nav_topic = bool(
+                int(count_fn("cmd_vel_nav") or 0) > 0
+                or int(count_fn("/cmd_vel_nav") or 0) > 0
+            )
+        except Exception:
+            use_nav_topic = False
+    from geometry_msgs.msg import Twist
+
+    if use_nav_topic:
+        pub = getattr(iface, "_rac_cmd_vel_nav_pub", None)
+        if pub is None:
+            pub = node.create_publisher(Twist, "cmd_vel_nav", 10)
+            setattr(iface, "_rac_cmd_vel_nav_pub", pub)
+        return pub
+    pub = getattr(iface, "_rac_cmd_vel_pub", None)
+    if pub is None:
+        pub = node.create_publisher(Twist, "cmd_vel", 10)
+        setattr(iface, "_rac_cmd_vel_pub", pub)
+    return pub
+
+
+def _try_direct_relative_move(
+    ctx: _NavContext,
+    *,
+    params: Mapping[str, Any],
+    relative_x: float,
+    relative_y: float,
+    relative_yaw: float,
+    gx: float,
+    gy: float,
+    yaw: float,
+    timeout: float,
+) -> tuple[list[Any], ExecutionMeta] | None:
+    mode = str(params.get("mode", "nav2")).strip().lower() or "nav2"
+    if mode != "direct":
+        return None
+    direct_max_dist = float(params.get("direct_max_dist_m", 1.0))
+    direct_max_yaw = float(params.get("direct_max_yaw_rad", math.radians(45.0)))
+    if math.hypot(relative_x, relative_y) > direct_max_dist or abs(relative_yaw) > direct_max_yaw:
+        return None
+    ok = _servo_base_to_world_pose(
+        ctx,
+        target_x=gx,
+        target_y=gy,
+        target_yaw=yaw,
+        pos_tol_m=float(params.get("pos_tol_m", 0.03)),
+        yaw_tol_rad=float(params.get("yaw_tol_rad", 0.05)),
+        timeout_s=float(params.get("direct_timeout", min(timeout, 10.0))),
+        max_v_xy=float(params.get("max_v_xy", 0.42)),
+        max_w_z=float(params.get("max_w_z", 0.60)),
+        max_initial_err_m=direct_max_dist + 0.10,
+        log_label="Direct relative move",
+        sub_prefix=f"nav rel (direct): dx={relative_x:+.3f} dy={relative_y:+.3f}",
+    )
+    if not ok:
+        return None
+    return [], _default_meta(ctx)
+
+
+def _servo_base_to_world_pose(
     ctx: _NavContext,
     *,
     target_x: float,
@@ -597,20 +739,24 @@ def _fine_align_base_cmd_vel(
     max_w_z: float = 0.35,
     max_initial_err_m: float = 0.30,
     settle_timeout_s: float = 1.5,
-) -> None:
-    """Closed-loop holonomic ``cmd_vel`` micro-trim after Nav2 pallet approach."""
+    linear_gain: float = 1.5,
+    angular_gain: float = 1.8,
+    min_creep_v: float = 0.035,
+    max_accel_xy: float = 1.6,
+    max_accel_w: float = 2.2,
+    log_label: str = "Fine align",
+    sub_prefix: str = "nav pallet: fine align",
+) -> bool:
+    """Closed-loop holonomic ``cmd_vel`` servo to a nearby world pose."""
     base_path = getattr(ctx, "base_link_entity_path", None) or ""
     iface = getattr(ctx, "interface", None)
     node = (getattr(iface, "robot_node", None) or getattr(iface, "node", None)) if iface is not None else None
     if not base_path or node is None:
-        return
+        return False
 
     from geometry_msgs.msg import Twist
 
-    pub = getattr(iface, "_rac_cmd_vel_pub", None)
-    if pub is None:
-        pub = node.create_publisher(Twist, "cmd_vel", 10)
-        setattr(iface, "_rac_cmd_vel_pub", pub)
+    pub = _select_cmd_vel_publisher(iface, node)
 
     sim_time = getattr(ctx, "sim_time", None)
     now_fn = getattr(sim_time, "now_seconds", None)
@@ -630,12 +776,13 @@ def _fine_align_base_cmd_vel(
 
     bx, by, cur_yaw, ex, ey, dist, eyaw = _read_err()
     if dist <= pos_tol_m and abs(eyaw) <= yaw_tol_rad:
-        return
+        _refresh_base_pose(ctx)
+        return True
     if dist > max_initial_err_m:
-        print(
-            f"[Nav] Fine align skipped: initial error {dist:.3f}m > {max_initial_err_m:.3f}m"
+        log_warn(
+            f"[Nav] {log_label} skipped: initial error {dist:.3f}m > {max_initial_err_m:.3f}m"
         )
-        return
+        return False
 
     def _publish_twist(vx: float, vy: float, wz: float) -> None:
         msg = Twist()
@@ -645,29 +792,47 @@ def _fine_align_base_cmd_vel(
         pub.publish(msg)
 
     t0 = float(now_fn())
+    dt_step = 0.05
+    prev_vx, prev_vy, prev_wz = 0.0, 0.0, 0.0
     try:
         while True:
             bx, by, cur_yaw, ex, ey, dist, eyaw = _read_err()
-            if dist <= pos_tol_m and abs(eyaw) <= yaw_tol_rad:
+            if (
+                dist <= pos_tol_m
+                and abs(eyaw) <= yaw_tol_rad
+                and math.hypot(prev_vx, prev_vy) <= 0.12
+            ):
                 break
             if float(now_fn()) - t0 >= float(timeout_s):
                 break
             c, s = math.cos(cur_yaw), math.sin(cur_yaw)
             dx_b = c * ex + s * ey
             dy_b = -s * ex + c * ey
-            vx = _clamp(1.5 * dx_b, -max_v_xy, max_v_xy)
-            vy = _clamp(1.5 * dy_b, -max_v_xy, max_v_xy)
+            vx_des = float(linear_gain) * dx_b
+            vy_des = float(linear_gain) * dy_b
+            spd_des = math.hypot(vx_des, vy_des)
+            if spd_des > max_v_xy and spd_des > 1e-6:
+                scale = max_v_xy / spd_des
+                vx_des *= scale
+                vy_des *= scale
             if dist > pos_tol_m:
-                spd = math.hypot(vx, vy)
-                if 1e-6 < spd < 0.035:
-                    scale = 0.035 / spd
-                    vx *= scale
-                    vy *= scale
+                if 1e-6 < spd_des < min_creep_v:
+                    scale = min_creep_v / spd_des
+                    vx_des *= scale
+                    vy_des *= scale
             else:
-                vx, vy = 0.0, 0.0
-            wz = 0.0 if abs(eyaw) <= yaw_tol_rad * 0.5 else _clamp(1.8 * eyaw, -max_w_z, max_w_z)
+                vx_des, vy_des = 0.0, 0.0
+            wz_des = (
+                0.0
+                if abs(eyaw) <= yaw_tol_rad * 0.5
+                else _clamp(float(angular_gain) * eyaw, -max_w_z, max_w_z)
+            )
+            vx = _slew_toward(prev_vx, vx_des, max_accel_xy * dt_step)
+            vy = _slew_toward(prev_vy, vy_des, max_accel_xy * dt_step)
+            wz = _slew_toward(prev_wz, wz_des, max_accel_w * dt_step)
+            prev_vx, prev_vy, prev_wz = vx, vy, wz
             _publish_twist(vx, vy, wz)
-            sleep_fn(0.05)
+            sleep_fn(dt_step)
     finally:
         _publish_twist(0.0, 0.0, 0.0)
         if settle_timeout_s > 0.0:
@@ -675,7 +840,7 @@ def _fine_align_base_cmd_vel(
             prev_x, prev_y, prev_yaw, *_ = _read_err()
             settled_ticks = 0
             while True:
-                sleep_fn(0.05)
+                sleep_fn(dt_step)
                 _publish_twist(0.0, 0.0, 0.0)
                 bx, by, cur_yaw, *_ = _read_err()
                 step_xy = math.hypot(bx - prev_x, by - prev_y)
@@ -697,10 +862,284 @@ def _fine_align_base_cmd_vel(
                     break
         _refresh_base_pose(ctx)
         bx, by, _cy, _ex, _ey, dist, eyaw = _read_err()
-        print(
-            f"[Nav] Fine align complete: err_xy={dist:.3f}m err_yaw={eyaw:.3f}rad "
+        log_detail(
+            f"[Nav] {log_label} complete: err_xy={dist:.3f}m err_yaw={eyaw:.3f}rad "
             f"-> base=({bx:.3f}, {by:.3f})"
         )
+        log_sub(f"{sub_prefix} -> ({bx:.3f}, {by:.3f}) err={dist * 1000.0:.0f}mm")
+    return True
+
+
+def _fine_align_base_cmd_vel(
+    ctx: _NavContext,
+    *,
+    target_x: float,
+    target_y: float,
+    target_yaw: float,
+    pos_tol_m: float = 0.025,
+    yaw_tol_rad: float = 0.035,
+    timeout_s: float = 4.0,
+    max_v_xy: float = 0.16,
+    max_w_z: float = 0.35,
+    max_initial_err_m: float = 0.30,
+    settle_timeout_s: float = 1.5,
+) -> None:
+    """Closed-loop holonomic ``cmd_vel`` micro-trim after Nav2 pallet approach."""
+    _servo_base_to_world_pose(
+        ctx,
+        target_x=target_x,
+        target_y=target_y,
+        target_yaw=target_yaw,
+        pos_tol_m=pos_tol_m,
+        yaw_tol_rad=yaw_tol_rad,
+        timeout_s=timeout_s,
+        max_v_xy=max_v_xy,
+        max_w_z=max_w_z,
+        max_initial_err_m=max_initial_err_m,
+        settle_timeout_s=settle_timeout_s,
+        log_label="Fine align",
+        sub_prefix="nav pallet: fine align",
+    )
+
+
+def _resolve_map_goal_poses(
+    ctx: _NavContext,
+    *,
+    waypoints_world: list[tuple[float, float, float]],
+    frame_id: str,
+    label: str,
+    log_context: str,
+) -> tuple[str, list[tuple[float, float, float]]]:
+    """Convert world-frame approach poses into Nav2 goal poses (usually ``map``)."""
+    if frame_id not in ("base_footprint", "base_link", "odom_relative"):
+        out = [(float(x), float(y), float(yw)) for x, y, yw in waypoints_world]
+        last = out[-1]
+        log_detail(
+            f"[Nav] {log_context} → nav target: ({last[0]:.3f}, {last[1]:.3f}) "
+            f"yaw={last[2]:.3f} frame={frame_id}"
+        )
+        return frame_id, out
+
+    base_path = getattr(ctx, "base_link_entity_path", None) or ""
+    if not base_path:
+        raise ValueError(
+            f"{label} odom_relative/base_footprint requires base_link_entity_path on context"
+        )
+    (bx, by, _bz), bq = get_entity_pose_world_service(base_path)
+
+    mx = my = myaw = 0.0
+    tf = None
+    lookup = getattr(ctx.interface, "lookup_transform", None)
+    if callable(lookup):
+        tf_deadline = time.monotonic() + 6.0
+        while time.monotonic() < tf_deadline and tf is None:
+            for base_frame in ("base_footprint", "base_link"):
+                try:
+                    tf = lookup("map", base_frame, timeout=1.0)
+                except Exception:
+                    tf = None
+                if tf is not None:
+                    break
+            if tf is None:
+                sim = getattr(ctx, "sim_time", None)
+                if sim is not None and hasattr(sim, "sleep"):
+                    sim.sleep(0.25)
+                else:
+                    time.sleep(0.25)
+    if tf is not None:
+        t = tf.transform.translation
+        r = tf.transform.rotation
+        mx, my = float(t.x), float(t.y)
+        myaw = _yaw_from_quat_xyzw((float(r.x), float(r.y), float(r.z), float(r.w)))
+    else:
+        log_warn(
+            "[Nav] map←base TF unavailable; "
+            "using body delta as map goal (ok if odom still at Play origin)"
+        )
+
+    c, s = math.cos(myaw), math.sin(myaw)
+    out: list[tuple[float, float, float]] = []
+    for nav_x, nav_y, yaw in waypoints_world:
+        dx_b, dy_b, dyaw_b = _world_xy_yaw_to_base_footprint(
+            target_x=nav_x,
+            target_y=nav_y,
+            target_yaw=yaw,
+            base_xy=(bx, by),
+            base_quat_xyzw=bq,
+        )
+        if tf is not None:
+            gx = mx + c * dx_b - s * dy_b
+            gy = my + s * dx_b + c * dy_b
+            gyaw = math.atan2(math.sin(myaw + dyaw_b), math.cos(myaw + dyaw_b))
+        else:
+            gx, gy, gyaw = dx_b, dy_b, dyaw_b
+        out.append((gx, gy, gyaw))
+
+    last_w = waypoints_world[-1]
+    last_g = out[-1]
+    log_detail(
+        f"[Nav] {log_context} ({len(out)} pose(s)) approach_world=({last_w[0]:.3f}, {last_w[1]:.3f}) | "
+        f"base_world=({bx:.3f}, {by:.3f}) map_base=({mx:.3f},{my:.3f},{myaw:.3f}) → "
+        f"map goal ({last_g[0]:.3f}, {last_g[1]:.3f}) yaw={last_g[2]:.3f}"
+    )
+    return "map", out
+
+
+def _execute_world_nav_through_poses(
+    ctx: _NavContext,
+    *,
+    waypoints_world: list[tuple[float, float, float]],
+    frame_id: str,
+    timeout: float,
+    poll_period: float,
+    label: str,
+    log_context: str,
+) -> tuple[list[Any], ExecutionMeta]:
+    """Execute multi-waypoint transit smoothly via Nav2 ``NavigateThroughPoses``."""
+    if not waypoints_world:
+        raise ValueError(f"{label} requires at least one waypoint")
+    if len(waypoints_world) == 1:
+        x, y, yaw = waypoints_world[0]
+        return _execute_world_nav(
+            ctx,
+            nav_x=x,
+            nav_y=y,
+            yaw=yaw,
+            frame_id=frame_id,
+            timeout=timeout,
+            poll_period=poll_period,
+            label=label,
+            log_context=log_context,
+        )
+
+    iface = getattr(ctx, "interface", None)
+    node = (getattr(iface, "robot_node", None) or getattr(iface, "node", None)) if iface is not None else None
+    client = None
+    nav_through_cls = None
+    goal_status_cls = None
+    pose_stamped_cls = None
+    time_msg_cls = None
+    if node is not None:
+        try:
+            from action_msgs.msg import GoalStatus as _GoalStatus
+            from builtin_interfaces.msg import Time as _TimeMsg
+            from geometry_msgs.msg import PoseStamped as _PoseStamped
+            from nav2_msgs.action import NavigateThroughPoses as _NavigateThroughPoses
+            from rclpy.action import ActionClient as _ActionClient
+
+            nav_through_cls = _NavigateThroughPoses
+            goal_status_cls = _GoalStatus
+            pose_stamped_cls = _PoseStamped
+            time_msg_cls = _TimeMsg
+            client = getattr(iface, "_rac_nav_through_poses_client", None)
+            if client is None:
+                client = _ActionClient(node, _NavigateThroughPoses, "navigate_through_poses")
+                setattr(iface, "_rac_nav_through_poses_client", client)
+            if not client.wait_for_server(timeout_sec=5.0):
+                client = None
+        except Exception:
+            client = None
+
+    if client is None or nav_through_cls is None:
+        log_detail(f"[Nav] {log_context}: navigate_through_poses unavailable; falling back to sequential waypoints")
+        last_res: tuple[list[Any], ExecutionMeta] | None = None
+        for idx, (wx, wy, wyaw) in enumerate(waypoints_world):
+            last_res = _execute_world_nav(
+                ctx,
+                nav_x=wx,
+                nav_y=wy,
+                yaw=wyaw,
+                frame_id=frame_id,
+                timeout=timeout,
+                poll_period=poll_period,
+                label=label,
+                log_context=f"{log_context}[{idx}]",
+            )
+        assert last_res is not None
+        return last_res
+
+    send_frame, map_goals = _resolve_map_goal_poses(
+        ctx,
+        waypoints_world=waypoints_world,
+        frame_id=frame_id,
+        label=label,
+        log_context=log_context,
+    )
+    assert pose_stamped_cls is not None and time_msg_cls is not None and goal_status_cls is not None
+
+    poses = []
+    for gx, gy, gyaw in map_goals:
+        ps = pose_stamped_cls()
+        ps.header.frame_id = send_frame
+        ps.header.stamp = time_msg_cls(sec=0, nanosec=0)
+        ps.pose.position.x = float(gx)
+        ps.pose.position.y = float(gy)
+        ps.pose.position.z = 0.0
+        half = float(gyaw) * 0.5
+        ps.pose.orientation.z = math.sin(half)
+        ps.pose.orientation.w = math.cos(half)
+        poses.append(ps)
+
+    sim_time = getattr(ctx, "sim_time", None)
+    now_fn = getattr(sim_time, "now_seconds", None) or time.monotonic
+    sleep_fn = getattr(sim_time, "sleep", None) or time.sleep
+
+    def _run_once() -> bool:
+        nav_goal = nav_through_cls.Goal()
+        nav_goal.poses = poses
+        goal_future = client.send_goal_async(nav_goal)
+        goal_handle = None
+        result_future = None
+        start = float(now_fn())
+        while (float(now_fn()) - start) <= float(timeout):
+            if goal_handle is None and goal_future.done():
+                goal_handle = goal_future.result()
+                if goal_handle is None or not goal_handle.accepted:
+                    return False
+                result_future = goal_handle.get_result_async()
+            if result_future is not None and result_future.done():
+                res = result_future.result()
+                return bool(res is not None and res.status == goal_status_cls.STATUS_SUCCEEDED)
+            sleep_fn(max(0.0, float(poll_period)))
+        return False
+
+    _ensure_nav_action_server_ready(ctx.interface)
+    success = False
+    for attempt in range(3):
+        t0 = time.monotonic()
+        success = _run_once()
+        if success or (time.monotonic() - t0) >= 1.5 or attempt == 2:
+            break
+        log_warn("[Nav] NavigateThroughPoses rejected quickly; retrying in 1.5s...")
+        sleep_fn(1.5)
+
+    if not success:
+        last_w = waypoints_world[-1]
+        last_g = map_goals[-1]
+        raise RuntimeError(
+            f"{label} NavigateThroughPoses failed "
+            f"(frame={send_frame} goal=({last_g[0]:.3f}, {last_g[1]:.3f}) "
+            f"approach_world=({last_w[0]:.3f}, {last_w[1]:.3f}))"
+        )
+
+    last_w = waypoints_world[-1]
+    log_detail("[Nav] Arrived at through-poses approach position — refreshing base world pose")
+    log_sub(
+        f"nav {log_context} ({len(waypoints_world)} poses): -> ({last_w[0]:.3f}, {last_w[1]:.3f}) yaw={last_w[2]:.2f}"
+    )
+    _refresh_base_pose(ctx)
+    return [], _default_meta(ctx)
+
+
+def _ensure_nav_action_server_ready(iface: Any, timeout_s: float = 10.0) -> None:
+    """Wait briefly for ``_nav_action_client`` DDS discovery before sending a goal."""
+    client = getattr(iface, "_nav_action_client", None)
+    wait_fn = getattr(client, "wait_for_server", None) if client is not None else None
+    if callable(wait_fn):
+        try:
+            wait_fn(timeout_sec=float(timeout_s))
+        except Exception:
+            pass
 
 
 def _execute_world_nav(
@@ -720,72 +1159,14 @@ def _execute_world_nav(
     ``base_footprint`` / ``base_link`` / ``odom_relative`` 会先换成相对当前底盘的位移，
     再叠到 map←base 上，仍以 ``frame_id=map`` 发送。
     """
-    goal_x, goal_y, goal_yaw = nav_x, nav_y, yaw
-    send_frame = frame_id
-    if frame_id in ("base_footprint", "base_link", "odom_relative"):
-        base_path = getattr(ctx, "base_link_entity_path", None) or ""
-        if not base_path:
-            raise ValueError(
-                f"{label} odom_relative/base_footprint requires "
-                "base_link_entity_path on context"
-            )
-        (bx, by, _bz), bq = get_entity_pose_world_service(base_path)
-        dx_b, dy_b, dyaw_b = _world_xy_yaw_to_base_footprint(
-            target_x=nav_x,
-            target_y=nav_y,
-            target_yaw=yaw,
-            base_xy=(bx, by),
-            base_quat_xyzw=bq,
-        )
-        send_frame = "map"
-        mx = my = 0.0
-        myaw = 0.0
-        tf = None
-        lookup = getattr(ctx.interface, "lookup_transform", None)
-        if callable(lookup):
-            tf_deadline = time.monotonic() + 6.0
-            while time.monotonic() < tf_deadline and tf is None:
-                for base_frame in ("base_footprint", "base_link"):
-                    try:
-                        tf = lookup("map", base_frame, timeout=1.0)
-                    except Exception:
-                        tf = None
-                    if tf is not None:
-                        break
-                if tf is None:
-                    sim = getattr(ctx, "sim_time", None)
-                    if sim is not None and hasattr(sim, "sleep"):
-                        sim.sleep(0.25)
-                    else:
-                        time.sleep(0.25)
-        if tf is not None:
-            t = tf.transform.translation
-            r = tf.transform.rotation
-            mx, my = float(t.x), float(t.y)
-            myaw = _yaw_from_quat_xyzw((float(r.x), float(r.y), float(r.z), float(r.w)))
-            c, s = math.cos(myaw), math.sin(myaw)
-            goal_x = mx + c * dx_b - s * dy_b
-            goal_y = my + s * dx_b + c * dy_b
-            goal_yaw = math.atan2(
-                math.sin(myaw + dyaw_b), math.cos(myaw + dyaw_b)
-            )
-        else:
-            goal_x, goal_y, goal_yaw = dx_b, dy_b, dyaw_b
-            print(
-                "[Nav] WARN: map←base TF unavailable; "
-                "using body delta as map goal (ok if odom still at Play origin)"
-            )
-        print(
-            f"[Nav] {log_context} approach_world=({nav_x:.3f}, {nav_y:.3f}) | "
-            f"base_world=({bx:.3f}, {by:.3f}) body=({dx_b:.3f},{dy_b:.3f},{dyaw_b:.3f}) | "
-            f"map_base=({mx:.3f},{my:.3f},{myaw:.3f}) → map goal "
-            f"({goal_x:.3f}, {goal_y:.3f}) yaw={goal_yaw:.3f}"
-        )
-    else:
-        print(
-            f"[Nav] {log_context} → nav target: ({goal_x:.3f}, {goal_y:.3f}) "
-            f"yaw={goal_yaw:.3f} frame={send_frame}"
-        )
+    send_frame, resolved = _resolve_map_goal_poses(
+        ctx,
+        waypoints_world=[(nav_x, nav_y, yaw)],
+        frame_id=frame_id,
+        label=label,
+        log_context=log_context,
+    )
+    goal_x, goal_y, goal_yaw = resolved[0]
 
     sim_time = getattr(ctx, "sim_time", None)
     time_now_fn = sim_time.now_seconds if sim_time is not None else None
@@ -797,6 +1178,7 @@ def _execute_world_nav(
         else:
             time.sleep(sec)
 
+    _ensure_nav_action_server_ready(ctx.interface)
     success = False
     for attempt in range(3):
         t0 = time.monotonic()
@@ -812,7 +1194,7 @@ def _execute_world_nav(
         )
         if success or (time.monotonic() - t0) >= 1.5 or attempt == 2:
             break
-        print("[Nav] Goal rejected quickly (Nav2 may still be activating); retrying in 1.5s...")
+        log_warn("[Nav] Goal rejected quickly (Nav2 may still be activating); retrying in 1.5s...")
         _sleep(1.5)
     if not success:
         raise RuntimeError(
@@ -821,7 +1203,8 @@ def _execute_world_nav(
             f"approach_world=({nav_x:.3f}, {nav_y:.3f}))"
         )
 
-    print("[Nav] Arrived at approach position — refreshing base world pose")
+    log_detail("[Nav] Arrived at approach position — refreshing base world pose")
+    log_sub(f"nav {log_context}: -> ({nav_x:.3f}, {nav_y:.3f}) yaw={yaw:.2f}")
     _refresh_base_pose(ctx)
     return [], _default_meta(ctx)
 

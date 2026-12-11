@@ -47,6 +47,8 @@ class StreamRunSummary:
     replenished_sources: int
     stop_reason: str
     judge_report: RunJudgeReport | None = None
+    last_failure_category: str | None = None
+    last_route_action: str | None = None
 
 
 def _resolve_judge_policy(base: JudgePolicySpec) -> JudgePolicySpec:
@@ -65,12 +67,20 @@ def _resolve_judge_policy(base: JudgePolicySpec) -> JudgePolicySpec:
     elif raw_ff in ("0", "false", "no", "off"):
         fail_fast = False
 
+    raw_sc = os.environ.get("RAC_JUDGE_SHORT_CIRCUIT_ARTIFACT", "").strip().lower()
+    short_circuit = base.short_circuit_sim_artifact
+    if raw_sc in ("1", "true", "yes", "on"):
+        short_circuit = True
+    elif raw_sc in ("0", "false", "no", "off"):
+        short_circuit = False
+
     raw_rep = os.environ.get("RAC_JUDGE_REPORT", "").strip()
     report_path = raw_rep or base.report_path
     return replace(
         base,
         enabled=enabled,
         fail_fast_on_phase_fail=fail_fast,
+        short_circuit_sim_artifact=short_circuit,
         report_path=report_path,
     )
 
@@ -177,6 +187,7 @@ def run_stream_task(
     reset_env: bool = True,
     use_stamped: bool = True,
     task_key: str = "",
+    robot_key: str = "",
     max_jobs_override: int | None = None,
     interface: Any | None = None,
     sim_time: Any | None = None,
@@ -278,7 +289,7 @@ def run_stream_task(
             base_link_entity_path=base_path,
         )
         flow_ctrl = world_flow or WorldFlowController(config)
-        scheduler = StreamScheduler(config)
+        scheduler = StreamScheduler(config, robot_key=robot_key)
         grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
         if job_executor is not None:
             execute_fn = job_executor
@@ -296,6 +307,8 @@ def run_stream_task(
         judge_policy = _resolve_judge_policy(config.judge)
         judge_reports: list[JobJudgeReport] = []
         run_judge_report: RunJudgeReport | None = None
+        last_failure_category: str | None = None
+        last_route_action: str | None = None
         idle_started_at: float | None = None
         while not stop_requested:
             if config.policy.max_jobs is not None and completed_jobs >= config.policy.max_jobs:
@@ -512,7 +525,7 @@ def run_stream_task(
                         _left_res: Any,
                         _right_res: Any,
                     ) -> None:
-                        if not str(stage_name).startswith("PlaceRel"):
+                        if not (str(stage_name).startswith("PlaceRel") or "ParallelPick" in str(stage_name)):
                             return
                         try:
                             poses = obs._sim().get_entity_poses_world([trace_item.prim_path])
@@ -569,9 +582,13 @@ def run_stream_task(
                 ok = False
                 reason = str(exc)
                 judge_aborted = True
+                abort_cat = exc.failure_category
+                abort_route = exc.route_action
             except Exception as exc:
                 ok = False
                 reason = str(exc)
+                abort_cat = None
+                abort_route = None
 
             if job_judge is not None:
                 j_rep = job_judge.finalize(
@@ -580,7 +597,13 @@ def run_stream_task(
                     execution_reason=reason,
                 )
                 judge_reports.append(j_rep)
+                if not ok:
+                    last_failure_category = j_rep.primary_failure_category or abort_cat
+                    last_route_action = j_rep.recommended_route or abort_route
                 print(format_job_report(j_rep))
+            elif not ok:
+                last_failure_category = abort_cat
+                last_route_action = abort_route
 
             if ok:
                 completed_jobs += 1
@@ -593,8 +616,10 @@ def run_stream_task(
                 scheduler.mark_failed(job.item.key, attempt_counter)
                 print(f"[Stream] Job #{job.job_index} FAILED: {reason}")
                 if judge_aborted:
+                    cat_s = last_failure_category or "UNKNOWN"
+                    route_s = last_route_action or "RETRY_OR_REPLAN"
                     print(
-                        "[Stream] Fast-aborted by Judge (fail_fast_on_phase_fail=True) "
+                        f"[Stream] Fast-aborted by Judge (category={cat_s}, route={route_s}) "
                         "— see [Next-Round Advice] above."
                     )
                     stop_reason = "judge_abort"
@@ -607,13 +632,7 @@ def run_stream_task(
         if stop_requested:
             stop_reason = "sigint"
         if judge_policy.enabled:
-            run_judge_report = RunJudgeReport(
-                total_jobs=len(judge_reports),
-                passed_jobs=sum(1 for r in judge_reports if r.status == "PASS"),
-                warned_jobs=sum(1 for r in judge_reports if r.status == "WARN"),
-                failed_jobs=sum(1 for r in judge_reports if r.status == "FAIL"),
-                jobs=tuple(judge_reports),
-            )
+            run_judge_report = RunJudgeReport.from_jobs(judge_reports)
         return StreamRunSummary(
             completed_jobs=completed_jobs,
             failed_jobs=failed_jobs,
@@ -621,6 +640,8 @@ def run_stream_task(
             replenished_sources=replenished_sources_total,
             stop_reason=stop_reason,
             judge_report=run_judge_report,
+            last_failure_category=last_failure_category,
+            last_route_action=last_route_action,
         )
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
@@ -632,13 +653,7 @@ def run_stream_task(
         except Exception:
             pass
         if judge_policy.enabled:
-            final_judge_rep = run_judge_report or RunJudgeReport(
-                total_jobs=len(judge_reports),
-                passed_jobs=sum(1 for r in judge_reports if r.status == "PASS"),
-                warned_jobs=sum(1 for r in judge_reports if r.status == "WARN"),
-                failed_jobs=sum(1 for r in judge_reports if r.status == "FAIL"),
-                jobs=tuple(judge_reports),
-            )
+            final_judge_rep = run_judge_report or RunJudgeReport.from_jobs(judge_reports)
             print(final_judge_rep.format_summary())
             if judge_policy.report_path:
                 try:

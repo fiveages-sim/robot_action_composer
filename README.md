@@ -1,13 +1,13 @@
 # robot-action-composer
 
-在 ROS 2 上编排机器人任务。任务写成 YAML，程序按队列调用技能，再通过 `ROS2RobotInterface` 把运动发给机器人。
+在 ROS 2 上编排机器人任务。任务写成 YAML，支持原子队列（`task_queue`）、声明式/交互式多段链（`chain`）与状态驱动连续搬运（`stream`），通过 `ROS2RobotInterface` 与仿真后端接口驱动机器人执行。
 
 这个包有三条命令，可以分开用：
 
 | 命令 | 做什么 |
 |------|--------|
 | `ros2-stack` | 按机器人配置启动运控和导航。不负责任务内容 |
-| `motion-generation` | 选择机器人、任务和场景，按 `task_queue` 执行 |
+| `motion-generation` | 选择机器人、任务（`task_queue` / `chain` / `stream`）和场景，支持直连或自动拉起 Motrix / Isaac Sim 执行 |
 | `grasp-generation` | 可选。头相机灵巧手抓取的调试界面。没装也不影响前面两条 |
 
 底层控制器、Nav2 服务器和仿真场景不在这个包里。这里只调用已经起来的 ROS 2 接口和 Isaac 的实体服务。
@@ -66,8 +66,10 @@ cd examples/IsaacSim
 # 交互选择机器人、任务、场景
 motion-generation
 
-# 指定任务
+# 指定原子任务 / 声明式 chain / 流式任务（可按需传 --sim 与 --max-jobs）
 motion-generation --robot fiveages_w2 --task-key navigate_and_dex_grasp --scene apple
+motion-generation --robot fiveages_w2 --task-key poc_full_demo --sim motrix
+motion-generation --robot fiveages_w2 --task-key stream_pallet_transfer --scene finite_layer --max-jobs 4 --sim motrix
 
 # 先拉起运控和导航
 ros2-stack launch --robot fiveages_w2 --group dex_hand
@@ -99,6 +101,7 @@ check-robot-status --robot fiveages_w2 --workspace .
 |------|------|
 | [docs/SKILLS_REFERENCE.md](docs/SKILLS_REFERENCE.md) | 每个技能的参数 |
 | [docs/TASK_CONFIG_YAML.md](docs/TASK_CONFIG_YAML.md) | 任务 YAML 怎么写、怎么合并 |
+| [docs/CHAIN_AND_STREAM.md](docs/CHAIN_AND_STREAM.md) | 链式（`chain`）与流式（`stream`）编排机制、YAML 规范与模块说明 |
 | [docs/ROBOT_CONFIG.md](docs/ROBOT_CONFIG.md) | `robot.yaml` 和机器人目录 |
 | [docs/ROS2_STACK.md](docs/ROS2_STACK.md) | `ros2-stack` 读哪些配置、导航 profile 是什么 |
 | [docs/GRASP_GENERATION.md](docs/GRASP_GENERATION.md) | 抓取命令行、Viser、和任务队列的关系 |
@@ -106,18 +109,17 @@ check-robot-status --robot fiveages_w2 --workspace .
 
 ## 代码怎么分工
 
-运动和编排是两层：
-
-- `motion_generation` 负责一段运动怎么生成、怎么发给机器人。
-- `task_runtime` 负责按队列选技能、合并配置、把上下文传下去。
+运动和编排分为几层：`motion_generation` 负责笛卡尔阶段与跟踪执行，`task_runtime` 负责队列运行（`runner`）与流式调度（`stream`），`task_chain.py` 负责声明式 `chain` 展开与交互保存：
 
 ```mermaid
 flowchart TB
-  subgraph entry [入口]
-    CLI[motion-generation / ros2-stack / grasp-generation]
+  subgraph entry [入口与配置发现]
+    CLI["motion-generation / ros2-stack / grasp-generation"]
+    CHAIN["task_chain.py (chain 展开与保存)"]
   end
   subgraph tr [task_runtime]
     R[run_task_queue]
+    STR["stream (Observe -> Flow -> Schedule -> Judge)"]
     REG[技能注册表]
     SK[skills]
   end
@@ -125,23 +127,28 @@ flowchart TB
     SEQ[笛卡尔阶段]
     EX[execute_stage_sequence]
   end
-  subgraph ext [外部]
+  subgraph ext [外部接口与仿真后端]
     RI[ROS2RobotInterface]
-    ISA[Isaac 实体服务]
+    SIM["sim_backend (Motrix / Isaac)"]
   end
-  CLI --> R
+  CLI --> CHAIN --> R
+  CLI --> STR --> R
   R --> REG --> SK
   SK --> SEQ --> EX --> RI
-  SK --> ISA
+  STR --> SIM
+  SK --> SIM
 ```
 
 | 路径 | 作用 |
 |------|------|
 | `motion_generation/sequence/` | `StageTarget` 和按段执行 |
 | `motion_generation/tasks/` | 抓取放置、双臂、抽屉等任务几何 |
-| `task_runtime/runner.py` | 连接机器人、可选复位仿真、按队列执行 |
+| `task_runtime/runner.py` | 连接机器人、可选复位仿真、按队列执行（单任务与 `chain` 分段共用） |
+| `task_runtime/stream/` | 状态驱动流式调度（`world_state` / `world_flow` / `scheduler` / `template` / `judge` / `runner`） |
 | `task_runtime/skills/` | 技能实现。导入时注册，未知名字会报已注册列表 |
-| `task_config_io.py` | 扫描 `task_configs/**/*.yaml` |
+| `task_config_io.py` | 扫描 `task_configs/**/*.yaml`，校验普通队列、`stream` 与 `chain` |
+| `task_chain.py` | 声明式 `chain` 任务的展开、循环检测与交互保存导出 |
+| `sim_backend/` | 统一仿真抽象与进程拉起（`MotrixSocketBackend` / `IsaacSimBackend`） |
 | `isaac_sim/` | 仿真复位、实体位姿、仿真时间 |
 | `ros2_stack/` | 按 `robot.yaml` 和场景 `.meta/ros2_stack.yaml` 启动运控、导航 |
 | `grasp_generation/` | 可选抓取库。HUG、重定向、合手 |

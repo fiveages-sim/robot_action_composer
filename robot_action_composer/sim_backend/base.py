@@ -156,6 +156,23 @@ class SimBackend(Protocol):
         timeout: float = 15.0,
     ) -> dict[str, Any]: ...
 
+    def query_contacts(
+        self,
+        target_prim: str,
+        *,
+        other_prims: Sequence[str] | None = None,
+        other_substrings: Sequence[str] | None = None,
+        timeout: float = 4.0,
+    ) -> dict[str, Any]: ...
+
+    def get_body_velocities(
+        self,
+        entities: Sequence[str] | None = None,
+        *,
+        substrings: Sequence[str] | None = None,
+        timeout: float = 4.0,
+    ) -> dict[str, dict[str, Any]]: ...
+
     def close(self) -> None: ...
 
 

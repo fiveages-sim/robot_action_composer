@@ -39,6 +39,13 @@ from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingIm
     get_entity_pose_world_service,
     get_object_pose_from_service,
 )
+from robot_action_composer.task_runtime.log_utils import (
+    fmt_xyz,
+    log_detail,
+    log_sub,
+    log_warn,
+    short_prim,
+)
 from robot_action_composer.task_runtime.object_binding import (
     resolve_grasp_prim_path,
     resolve_object_local_orient_from_grasp_prim,
@@ -131,9 +138,9 @@ def _apply_arm_movel_duration(ctx: QueueRuntimeContext, *, duration: Any, label:
         return
     ok = iface.set_node_parameters(full_node_name=node, parameters={_ROS_ARM_MOVEL_DURATION_PARAM: d})
     if ok:
-        print(f"[{label}] Set {node}.{_ROS_ARM_MOVEL_DURATION_PARAM} = {d}")
+        log_detail(f"[{label}] Set {node}.{_ROS_ARM_MOVEL_DURATION_PARAM} = {d}")
     else:
-        print(f"[{label}] WARN: failed to set {node}.{_ROS_ARM_MOVEL_DURATION_PARAM} = {d}")
+        log_warn(f"[{label}] failed to set {node}.{_ROS_ARM_MOVEL_DURATION_PARAM} = {d}")
 
 
 def _pick_execution_frame_id(ctx: QueueRuntimeContext, motion_frame_id: Any) -> str:
@@ -343,7 +350,7 @@ def _resolve_ee_tip_handle_target(
         handle_q = quat_normalize(quat_multiply(handle_q, q_local))
     tip_q = quat_normalize(quat_multiply(handle_q, quat_normalize(ee_base_orientation)))
     set_pose_quat_xyzw(tip_pose, tip_q)
-    print(
+    log_detail(
         f"[{label}] ee_tip src={src_label} rigid={object_prim_path} "
         f"offset=({object_position_offset[0]:.4f},{object_position_offset[1]:.4f},"
         f"{object_position_offset[2]:.4f}) frame={exec_f} "
@@ -404,10 +411,9 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
             ee_base_orientation=ee_base_orientation,
             label="single_arm.pick",
         )
-        print(
-            f"[single_arm.pick] ee_tip src={tip_src} "
-            f"grasp=({float(target.position.x):.4f},{float(target.position.y):.4f},"
-            f"{float(target.position.z):.4f}) frame={exec_f}"
+        log_sub(
+            f"pick {arm_side.value}: {short_prim(tip_src)} @ "
+            f"{fmt_xyz((target.position.x, target.position.y, target.position.z))} ({exec_f})"
         )
     else:
         target, object_orient, exec_f = _resolve_object_target_pose_from_pick_like_params(
@@ -418,10 +424,9 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
             tf_lookup_timeout=tf_lookup_timeout,
             label="single_arm.pick",
         )
-        print(
-            f"[single_arm.pick] {path} offset={object_position_offset} "
-            f"grasp=({float(target.position.x):.4f},{float(target.position.y):.4f},"
-            f"{float(target.position.z):.4f}) frame={exec_f}"
+        log_sub(
+            f"pick {arm_side.value}: {short_prim(path)} @ "
+            f"{fmt_xyz((target.position.x, target.position.y, target.position.z))} ({exec_f})"
         )
         ee_orientation = compose_aligned_ee_orientation(
             ee_base_orientation,
@@ -1375,11 +1380,8 @@ def skill_move_to_pose(
         tf_lookup_timeout=params.get("tf_lookup_timeout"),
         label="single_arm.move_to_pose",
     )
-    print(
-        f"[MoveToPose] arm={arm} motion_frame_id={motion_frame_id} "
-        f"pos=({pose.position.x:.3f},{pose.position.y:.3f},{pose.position.z:.3f}) "
-        f"ori=({pose.orientation.x:.3f},{pose.orientation.y:.3f},"
-        f"{pose.orientation.z:.3f},{pose.orientation.w:.3f})"
+    log_sub(
+        f"move_to {arm}: {fmt_xyz((pose.position.x, pose.position.y, pose.position.z))} ({motion_frame_id})"
     )
     return stages, ExecutionMeta(
         send_mode=_stamped_mode(ctx),
@@ -1462,10 +1464,9 @@ def skill_move_relative(
     if ctx.use_stamped:
         for st in stages:
             st.frame_id = motion_frame
-    print(
-        f"[MoveRelative] arm={arm} motion_frame_id={motion_frame} "
-        f"delta_pos=({dx:.3f},{dy:.3f},{dz:.3f}) delta_rpy=({dr:.3f},{dp:.3f},{dyaw:.3f}) "
-        f"target=({p1.position.x:.3f},{p1.position.y:.3f},{p1.position.z:.3f})"
+    log_sub(
+        f"move_rel {arm}: delta={fmt_xyz((dx, dy, dz))} -> "
+        f"{fmt_xyz((p1.position.x, p1.position.y, p1.position.z))} ({motion_frame})"
     )
     return stages, ExecutionMeta(
         send_mode=_stamped_mode(ctx),

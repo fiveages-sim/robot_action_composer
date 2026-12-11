@@ -622,3 +622,518 @@ def test_stream_guards_reject_all_scenes_and_real_replay(
             scene="default",
             sim="auto",
         )
+
+
+def test_interactive_isaac_physx_and_newton_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = _make_registry(include_regular=True, include_stream=False)
+    set_language("zh")
+
+    # _LAUNCHABLE_SIM_MODES:
+    # 1=motrix, 2=motrix-headless, 3=isaac (PhysX), 4=isaac-headless (PhysX),
+    # 5=isaac-newton (Newton), 6=isaac-newton-headless (Newton)
+    expected_cases = [
+        ("3", False, "physx"),
+        ("4", True, "physx"),
+        ("5", False, "newton"),
+        ("6", True, "newton"),
+    ]
+    for idx, (choice_num, exp_headless, exp_physics) in enumerate(expected_cases):
+        recorded = _patch_common_runtime(
+            monkeypatch,
+            tmp_path,
+            registry,
+            motrix_running=False,
+            isaac_running=False,
+        )
+        if idx == 0:
+            # First run: 1=Single task, ""=robot, "1"=carry_crate, "1"=default scene, "1"=1 run, ""=reset yes
+            _fake_inputs(monkeypatch, ["1", "", "1", "1", "1", "", choice_num])
+        else:
+            # Subsequent runs: replay recent selection (Enter), then pick sim backend index
+            _fake_inputs(monkeypatch, ["", choice_num])
+
+        motion_main.run_motion_generation(workspace_dir=tmp_path)
+        out = capsys.readouterr().out
+        assert "PhysX" in out
+        assert "Newton" in out
+        assert len(recorded["managed_launched"]) == 1
+        kind, kwargs = recorded["managed_launched"][0]
+        assert kind == "isaac"
+        assert kwargs["headless"] is exp_headless
+        assert kwargs["physics"] == exp_physics
+        assert recorded["backend_created"][-1][0] == "isaac"
+
+    raw_last = json.loads((tmp_path / ".motion_last.json").read_text(encoding="utf-8"))
+    saved = raw_last["history_by_robot"]["fiveages_w2"][0]
+    assert "sim" not in saved
+
+
+def test_cli_sim_isaac_newton_and_physics_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    registry = _make_registry(include_regular=True, include_stream=False)
+    recorded = _patch_common_runtime(
+        monkeypatch,
+        tmp_path,
+        registry,
+        motrix_running=False,
+        isaac_running=False,
+    )
+
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="carry_crate",
+        scene="default",
+        sim="isaac-newton-headless",
+    )
+    assert recorded["managed_launched"][-1] == (
+        "isaac",
+        {
+            "usd_path": tmp_path / "env" / "default.usda",
+            "headless": True,
+            "physics": "newton",
+            "keep_alive": False,
+        },
+    )
+
+    # Explicit --isaac-physics overrides the mode default
+    recorded["managed_launched"].clear()
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="carry_crate",
+        scene="default",
+        sim="isaac-headless",
+        isaac_physics="newton",
+    )
+    assert recorded["managed_launched"][-1][1]["physics"] == "newton"
+
+
+def _make_multi_robot_scene_registry(tmp_path: Path) -> dict[str, dict[str, Any]]:
+    tasks = {
+        "carry_crate": _make_regular_task_entry(),
+        "stream_transfer": _make_stream_task_entry(),
+    }
+    task_groups = {"": ["carry_crate", "stream_transfer"]}
+    return {
+        "fiveages_w2": {
+            "label": "FiveAges W2",
+            "robot_dir_relpath": "FiveAges_W2",
+            "scene_project": str(tmp_path),
+            "robot_cfg": {"robot": {"name": "fiveages_w2"}},
+            "tasks": tasks,
+            "task_groups": task_groups,
+            "task_group_dirs": {},
+        },
+        "agibot_g2": {
+            "label": "Agibot G2",
+            "robot_dir_relpath": "Agibot_G2",
+            "scene_project": str(tmp_path),
+            "robot_cfg": {"robot": {"name": "agibot_g2"}},
+            "tasks": tasks,
+            "task_groups": task_groups,
+            "task_group_dirs": {},
+        },
+    }
+
+
+def test_multi_robot_scene_project_selects_robot_first_and_shows_per_robot_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = _make_multi_robot_scene_registry(tmp_path)
+    recorded = _patch_common_runtime(monkeypatch, tmp_path, registry, motrix_running=True)
+    set_language("zh")
+
+    # Save 4 distinct runs for fiveages_w2 -> keeps 3 most recent; then 2 runs for agibot_g2 -> last_robot_key="agibot_g2"
+    for sc, mj in [("default", 1), ("fast_cycle", 2), ("finite_layer", 3), ("default", 4)]:
+        motion_main._save_motion_last(
+            workspace_dir=tmp_path,
+            robot_key="fiveages_w2",
+            task_key="stream_transfer",
+            scene=sc,
+            num_runs=1,
+            reset_env=True,
+            mode="single",
+            max_jobs=mj,
+        )
+    for mj in (10, 11):
+        motion_main._save_motion_last(
+            workspace_dir=tmp_path,
+            robot_key="agibot_g2",
+            task_key="stream_transfer",
+            scene="fast_cycle",
+            num_runs=1,
+            reset_env=True,
+            mode="single",
+            max_jobs=mj,
+        )
+
+    assert len(motion_main._recent_robot_history(workspace_dir=tmp_path, registry=registry, robot_key="fiveages_w2")) == 3
+    assert [
+        e["max_jobs"]
+        for e in motion_main._recent_robot_history(workspace_dir=tmp_path, registry=registry, robot_key="fiveages_w2")
+    ] == [4, 3, 2]
+    assert [
+        e["max_jobs"]
+        for e in motion_main._recent_robot_history(workspace_dir=tmp_path, registry=registry, robot_key="agibot_g2")
+    ] == [11, 10]
+
+    # 1. Interactive start in multi-robot scene project prompts robot FIRST (default = agibot_g2);
+    #    pick fiveages_w2 ("2"), see only fiveages_w2's 3 entries, replay entry "2" (finite_layer, max_jobs=3).
+    prompts1 = _fake_inputs(monkeypatch, ["2", "2"])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out1 = capsys.readouterr().out
+    assert "选择机器人" in out1
+    assert "如何运行？（机器人: fiveages_w2）" in out1
+    assert "0. « 返回上一级" in out1
+    # Verify displayed recent history belongs solely to fiveages_w2 (not agibot_g2's max_jobs=11/10)
+    assert "最大任务数: 11" not in out1
+    assert "最大任务数: 4" in out1
+    assert "最大任务数: 3" in out1
+    assert "最大任务数: 2" in out1
+    assert len(prompts1) == 2
+    assert recorded["stream_calls"][-1]["robot_key"] == "fiveages_w2"
+    assert recorded["stream_calls"][-1]["scene"] == "finite_layer"
+    assert recorded["stream_calls"][-1]["max_jobs_override"] == 3
+
+    # 2. Switch robot with "0" from history menu, pick agibot_g2 ("1"), choose "3" (New - single task):
+    #    should NOT prompt for robot a second time before asking task.
+    recorded["stream_calls"].clear()
+    recorded["regular_calls"].clear()
+    # Prompts:
+    # - pick robot: "2" (fiveages_w2)
+    # - how_to_run: "0" (back to robot picker)
+    # - pick robot: "1" (agibot_g2)
+    # - how_to_run (agibot_g2 has 2 history items -> 1..2 recent, 3=New single): "3"
+    # - select task: "1" (carry_crate)
+    # - select scene: "1" (default)
+    # - num runs: "1"
+    # - reset env: "" (yes)
+    prompts2 = _fake_inputs(monkeypatch, ["2", "0", "1", "3", "1", "1", "1", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out2 = capsys.readouterr().out
+    assert out2.count("选择机器人") == 2  # initial + after "0" back; NOT repeated after choosing "New - single task"
+    assert "如何运行？（机器人: agibot_g2）" in out2
+    assert "最大任务数: 11" in out2
+    assert len(prompts2) == 8
+    assert len(recorded["regular_calls"]) == 1
+    assert recorded["regular_calls"][0]["robot_cfg"] == registry["agibot_g2"]["robot_cfg"]
+
+
+def test_cli_robot_only_preselects_robot_and_filters_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = _make_multi_robot_scene_registry(tmp_path)
+    recorded = _patch_common_runtime(monkeypatch, tmp_path, registry, motrix_running=True)
+    set_language("zh")
+
+    motion_main._save_motion_last(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="stream_transfer",
+        scene="finite_layer",
+        num_runs=1,
+        reset_env=True,
+        mode="single",
+        max_jobs=6,
+    )
+    motion_main._save_motion_last(
+        workspace_dir=tmp_path,
+        robot_key="agibot_g2",
+        task_key="stream_transfer",
+        scene="default",
+        num_runs=1,
+        reset_env=True,
+        mode="single",
+        max_jobs=9,
+    )
+
+    # Even though last_robot_key == "agibot_g2", passing robot_key="fiveages_w2" skips robot picker
+    # and displays fiveages_w2's history directly.
+    prompts = _fake_inputs(monkeypatch, [""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path, robot_key="fiveages_w2")
+    out = capsys.readouterr().out
+    assert "选择机器人" not in out
+    assert "如何运行？（机器人: fiveages_w2）" in out
+    assert "最大任务数: 6" in out
+    assert "最大任务数: 9" not in out
+    assert len(prompts) == 1
+    assert recorded["stream_calls"][-1]["robot_key"] == "fiveages_w2"
+    assert recorded["stream_calls"][-1]["max_jobs_override"] == 6
+
+    with pytest.raises(ValueError, match="Unknown robot key"):
+        motion_main.run_motion_generation(workspace_dir=tmp_path, robot_key="nonexistent_robot")
+
+
+def _patch_connected_chain_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registry: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    recorded = _patch_common_runtime(monkeypatch, tmp_path, registry, motrix_running=True)
+    recorded["chain_segment_calls"] = []
+    recorded["runtime_build_calls"] = []
+
+    from robot_action_composer import ros_interface_utils, isaac_sim
+    from robot_action_composer.task_runtime import runner as runner_pkg
+
+    class _FakeInterface:
+        def connect(self) -> None:
+            pass
+
+        def disconnect(self) -> None:
+            pass
+
+    class _FakeSimTime:
+        def shutdown(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        ros_interface_utils,
+        "build_ros2_interface_from_robot_cfg",
+        lambda _cfg: _FakeInterface(),
+    )
+    monkeypatch.setattr(isaac_sim, "SimTimeHelper", _FakeSimTime)
+    monkeypatch.setattr(motion_main, "_merged_queue_allowed_keys", lambda: frozenset())
+    monkeypatch.setattr(
+        motion_main,
+        "_build_runtime_for_scene",
+        lambda *, task_entry, scene, allowed: (
+            recorded["runtime_build_calls"].append((task_entry.get("task_key"), scene))
+            or ({"scene": scene}, list(task_entry.get("task_queue") or []))
+        ),
+    )
+
+    from robot_action_composer.task_runtime.config import merged as merged_pkg
+
+    monkeypatch.setattr(merged_pkg, "format_merged_queue_summary", lambda scene, _rt: f"[summary {scene}]")
+
+    def _fake_run_chain_seg(**kwargs: Any) -> None:
+        recorded["chain_segment_calls"].append(kwargs)
+
+    monkeypatch.setattr(runner_pkg, "run_task_queue_on_connected_interface", _fake_run_chain_seg)
+    return recorded
+
+
+def _make_chain_test_registry(tmp_path: Path) -> dict[str, dict[str, Any]]:
+    cfg_dir = tmp_path / "task_configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "fiveages_w2": {
+            "robot_cfg": {"robot": {"name": "fiveages_w2"}},
+            "robot_dir": str(tmp_path),
+            "scene_project": str(tmp_path),
+            "tasks": {
+                "task_a": {
+                    "task_key": "task_a",
+                    "label": "Task A",
+                    "env_scene": "env/default.usda",
+                    "default_scene": "s1",
+                    "runtime_defaults": {},
+                    "skill_defaults": {},
+                    "scene_presets": {"s1": {}, "s2": {}},
+                    "task_queue": [{"skill": "dual_arm.carry"}],
+                    "_config_dir": str(cfg_dir),
+                },
+                "task_b": {
+                    "task_key": "task_b",
+                    "label": "Task B",
+                    "env_scene": "env/default.usda",
+                    "default_scene": "b1",
+                    "runtime_defaults": {},
+                    "skill_defaults": {},
+                    "scene_presets": {"b1": {}},
+                    "task_queue": [{"skill": "nav.navigate_to_object"}],
+                    "_config_dir": str(cfg_dir),
+                },
+                "stream_transfer": _make_stream_task_entry(),
+            },
+            "task_groups": {"": ["stream_transfer", "task_a", "task_b"]},
+            "task_group_dirs": {"": str(cfg_dir)},
+        }
+    }
+
+
+def test_interactive_chain_save_before_run_writes_yaml_and_executes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    set_language("zh")
+    registry = _make_chain_test_registry(tmp_path)
+    recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
+
+    # Flow (no history, motrix already running):
+    # - config mode: "2" (Multi-segment chain)
+    # - robot: "" (default fiveages_w2)
+    # - segment 1: task "1" (task_a), scene "1" (s1), add another? "y"
+    # - segment 2: task "2" (task_b), scene "1" (b1), add another? "n"
+    # - save before run?: "1" (是 / yes)
+    # - task_key: "poc_combo"
+    # - label: "" (default)
+    # - num runs: "1"
+    # - reset first segment?: "" (yes)
+    _fake_inputs(monkeypatch, ["2", "", "1", "1", "y", "2", "1", "n", "1", "poc_combo", "", "1", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out = capsys.readouterr().out
+
+    saved_path = tmp_path / "task_configs" / "poc_combo.yaml"
+    assert saved_path.is_file()
+    import yaml
+
+    saved_yaml = yaml.safe_load(saved_path.read_text(encoding="utf-8"))
+    assert saved_yaml["task_key"] == "poc_combo"
+    assert saved_yaml["env_scene"] == "env/default.usda"
+    assert saved_yaml["chain"]["steps"] == [
+        {"task_key": "task_a", "scene": "s1"},
+        {"task_key": "task_b", "scene": "b1"},
+    ]
+    assert "poc_combo" in out
+    assert [(c["task_key"], c["scene"], c["reset_env"]) for c in recorded["chain_segment_calls"]] == [
+        ("task_a", "s1", True),
+        ("task_b", "b1", False),
+    ]
+
+    raw_last = json.loads((tmp_path / ".motion_last.json").read_text(encoding="utf-8"))
+    latest = raw_last["history_by_robot"]["fiveages_w2"][0]
+    assert latest["mode"] == "single"
+    assert latest["task_key"] == "poc_combo"
+    assert latest["scene"] == "default"
+
+
+def test_interactive_chain_decline_save_runs_without_creating_yaml(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    set_language("zh")
+    registry = _make_chain_test_registry(tmp_path)
+    recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
+
+    # - config mode: "2"
+    # - robot: "" (default fiveages_w2)
+    # - segment 1: task_a ("1"), s2 ("2"), more "n"
+    # - save before run?: "" (default = No)
+    # - num runs: "1"
+    # - reset first segment?: "" (Yes)
+    _fake_inputs(monkeypatch, ["2", "", "1", "2", "n", "", "1", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+
+    assert list((tmp_path / "task_configs").glob("*.yaml")) == []
+    assert [(c["task_key"], c["scene"], c["reset_env"]) for c in recorded["chain_segment_calls"]] == [
+        ("task_a", "s2", True),
+    ]
+    raw_last = json.loads((tmp_path / ".motion_last.json").read_text(encoding="utf-8"))
+    latest = raw_last["history_by_robot"]["fiveages_w2"][0]
+    assert latest["mode"] == "chain"
+
+
+def test_cli_declarative_chain_task_executes_segments_and_excludes_from_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    set_language("zh")
+    registry = _make_chain_test_registry(tmp_path)
+    registry["fiveages_w2"]["tasks"]["demo_chain"] = {
+        "task_key": "demo_chain",
+        "label": "Demo Chain",
+        "env_scene": "env/default.usda",
+        "default_scene": "full",
+        "chain": {
+            "steps": [
+                {"task_key": "task_a", "scenes": "__all__"},
+                {"task_key": "task_b", "scene": "b1"},
+            ]
+        },
+        "scene_presets": {"full": {}},
+    }
+    registry["fiveages_w2"]["task_groups"][""].append("demo_chain")
+
+    recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="demo_chain",
+        scene="full",
+        sim="motrix",
+    )
+
+    assert [
+        (c["task_key"], c["scene"], c["reset_env"], c["consecutive_same_task_in_chain"])
+        for c in recorded["chain_segment_calls"]
+    ] == [
+        ("task_a", "s1", True, False),
+        ("task_a", "s2", False, True),
+        ("task_b", "b1", False, False),
+    ]
+
+    # __all__ on declarative chain is rejected
+    with pytest.raises(ValueError, match="does not support scene '__all__'"):
+        motion_main.run_motion_generation(
+            workspace_dir=tmp_path,
+            robot_key="fiveages_w2",
+            task_key="demo_chain",
+            scene="__all__",
+            sim="motrix",
+        )
+
+    # _prompt_chain_segments excludes declarative chain & stream tasks (only task_a=1, task_b=2 remain)
+    _fake_inputs(monkeypatch, ["2", "1", "n"])
+    picked = motion_main._prompt_chain_segments(robot_entry=registry["fiveages_w2"])
+    assert picked == [{"task_key": "task_b", "scene": "b1"}]
+
+
+def test_declarative_chain_ros2_stack_ensure_sees_nav_in_later_segment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    set_language("zh")
+    registry = _make_chain_test_registry(tmp_path)
+    registry["fiveages_w2"]["tasks"]["demo_chain"] = {
+        "task_key": "demo_chain",
+        "label": "Demo Chain",
+        "env_scene": "env/default.usda",
+        "default_scene": "full",
+        "chain": {
+            "steps": [
+                {"task_key": "task_a", "scene": "s1"},
+                {"task_key": "task_b", "scene": "b1"},
+            ]
+        },
+        "scene_presets": {"full": {}},
+    }
+    recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
+    # Trigger _maybe_ensure_ros2_stack via auto mode with no motrix socket and isaac ROS backend
+    from robot_action_composer import sim_backend, hardware_detection
+    from robot_action_composer.ros2_stack import ensure as ensure_mod
+
+    monkeypatch.setattr(sim_backend, "probe_motrix_socket", lambda _p: None)
+    monkeypatch.setattr(hardware_detection, "detect_sim_backend_from_ros", lambda: "isaac")
+    captured_ensure: list[dict[str, Any]] = []
+    monkeypatch.setattr(ensure_mod, "ensure_ros2_stack_for_motion", lambda **kw: captured_ensure.append(kw))
+    monkeypatch.setattr(motion_main, "_load_ensure_ros2_stack_pref", lambda _w: True)
+
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="demo_chain",
+        sim="auto",
+        ensure_ros2_stack=True,
+    )
+    assert len(captured_ensure) == 1
+    assert captured_ensure[0]["task_key"] == "task_a"
+    from robot_action_composer.ros2_stack.config import task_queue_needs_navigation
+
+    assert task_queue_needs_navigation(captured_ensure[0]["task_cfg"]["task_queue"]) is True
+    assert len(recorded["chain_segment_calls"]) == 2
+
+
