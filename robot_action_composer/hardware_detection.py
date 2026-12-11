@@ -6,12 +6,17 @@ import xml.etree.ElementTree as ET
 from typing import Literal
 
 MotionEnvironment = Literal["sim", "real"]
+SimBackendKind = Literal["isaac", "motrix", "real"]
+
+MOTRIX_ROS2_CONTROL_PLUGIN = "motrix_ros2_control/MotrixSystem"
 
 SIMULATION_ROS2_CONTROL_PLUGINS = {
     "topic_based_ros2_control/TopicBasedSystem",
     "gz_ros2_control/GazeboSimSystem",
     # In-process Controller Manager (FaSim ROS2ControlLaunch / Isaac Sim 6.2).
     "isaacsim_ros2_control/IsaacSimSystem",
+    # In-process Motrix Controller Manager (fasim-motrix / motrix_ros2_control).
+    MOTRIX_ROS2_CONTROL_PLUGIN,
     # "mock_components/GenericSystem",
 }
 
@@ -36,6 +41,14 @@ def extract_ros2_control_plugins(robot_description: str) -> list[str]:
 def classify_motion_environment_from_plugins(plugins: list[str]) -> MotionEnvironment:
     if any(plugin in SIMULATION_ROS2_CONTROL_PLUGINS for plugin in plugins):
         return "sim"
+    return "real"
+
+
+def classify_sim_backend_from_plugins(plugins: list[str]) -> SimBackendKind:
+    if any(plugin == MOTRIX_ROS2_CONTROL_PLUGIN for plugin in plugins):
+        return "motrix"
+    if any(plugin in SIMULATION_ROS2_CONTROL_PLUGINS for plugin in plugins):
+        return "isaac"
     return "real"
 
 
@@ -104,6 +117,16 @@ def read_robot_description_from_ros(*, timeout_sec: float = 5.0) -> str:
         )
     finally:
         node.destroy_node()
+
+
+def detect_sim_backend_from_ros(*, timeout_sec: float = 5.0) -> SimBackendKind:
+    robot_description = read_robot_description_from_ros(timeout_sec=timeout_sec)
+    plugins = extract_ros2_control_plugins(robot_description)
+    if not plugins:
+        raise RuntimeError("robot_description contains no ros2_control hardware plugins")
+    backend = classify_sim_backend_from_plugins(plugins)
+    print(f"[Hardware] ros2_control plugins={plugins} -> sim_backend={backend}")
+    return backend
 
 
 def detect_motion_environment_from_ros(*, timeout_sec: float = 5.0) -> MotionEnvironment:

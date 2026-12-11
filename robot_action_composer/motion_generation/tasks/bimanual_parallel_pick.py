@@ -12,6 +12,8 @@ from geometry_msgs.msg import Pose
 from ros2_robot_interface.utils.quat_pose import rotate_vector_by_quat  # pyright: ignore[reportMissingImports]
 
 from robot_action_composer.motion_generation.sequence.cartesian_stages import (  # pyright: ignore[reportMissingImports]
+    ArmStage,
+    ArmTarget,
     StageTarget,
     build_single_arm_pick_sequence,
     compose_bimanual_synchronized_sequence,
@@ -162,6 +164,9 @@ def build_bimanual_parallel_pick_record_sequence(
     right_object_pose: Pose | None = None,
     left_object_prim: str = "",
     right_object_prim: str = "",
+    left_ee_orientation_override: tuple[float, float, float, float] | None = None,
+    right_ee_orientation_override: tuple[float, float, float, float] | None = None,
+    stagger_gripper_close: bool = False,
 ) -> list[StageTarget]:
     left = task_cfg.left_pick
     right = task_cfg.right_pick
@@ -170,23 +175,31 @@ def build_bimanual_parallel_pick_record_sequence(
     # Orientation alignment uses object_prim_path pose only (not grasp-offset target).
     left_orient = left_object_pose if left_object_pose is not None else left_target_pose
     right_orient = right_object_pose if right_object_pose is not None else right_target_pose
-    left_ee = compose_aligned_ee_orientation(
-        left.ee_base_orientation,
-        left_orient,
-        ee_orientation_frame=l_frame,
-        object_orientation_mode=l_mode,
-        aligned_object_yaw=l_yaw0,
-        aligned_object_roll=l_roll0,
-        object_prim_path=left_object_prim or left.object_prim_path,
+    left_ee = (
+        left_ee_orientation_override
+        if left_ee_orientation_override is not None
+        else compose_aligned_ee_orientation(
+            left.ee_base_orientation,
+            left_orient,
+            ee_orientation_frame=l_frame,
+            object_orientation_mode=l_mode,
+            aligned_object_yaw=l_yaw0,
+            aligned_object_roll=l_roll0,
+            object_prim_path=left_object_prim or left.object_prim_path,
+        )
     )
-    right_ee = compose_aligned_ee_orientation(
-        right.ee_base_orientation,
-        right_orient,
-        ee_orientation_frame=r_frame,
-        object_orientation_mode=r_mode,
-        aligned_object_yaw=r_yaw0,
-        aligned_object_roll=r_roll0,
-        object_prim_path=right_object_prim or right.object_prim_path,
+    right_ee = (
+        right_ee_orientation_override
+        if right_ee_orientation_override is not None
+        else compose_aligned_ee_orientation(
+            right.ee_base_orientation,
+            right_orient,
+            ee_orientation_frame=r_frame,
+            object_orientation_mode=r_mode,
+            aligned_object_yaw=r_yaw0,
+            aligned_object_roll=r_roll0,
+            object_prim_path=right_object_prim or right.object_prim_path,
+        )
     )
     lo, lz = _pick_retreat_world_vectors(left, left_ee)
     ro, rz = _pick_retreat_world_vectors(right, right_ee)
@@ -214,4 +227,59 @@ def build_bimanual_parallel_pick_record_sequence(
         gripper_closed=gripper_closed,
         stage_prefix="ParallelPickR",
     )
+    if stagger_gripper_close:
+        grasp_idx = next(
+            (
+                i
+                for i, (ls, rs) in enumerate(zip(left_seq, right_seq))
+                if ls.wait_gripper_settle
+                and rs.wait_gripper_settle
+                and abs(float(ls.target.gripper) - float(gripper_closed)) < 1e-6
+                and abs(float(rs.target.gripper) - float(gripper_closed)) < 1e-6
+            ),
+            None,
+        )
+        if grasp_idx is not None:
+            lg = left_seq[grasp_idx]
+            rg = right_seq[grasp_idx]
+            left_seq = (
+                left_seq[:grasp_idx]
+                + [
+                    ArmStage(
+                        f"{lg.name}A",
+                        ArmTarget(pose=lg.target.pose, gripper=gripper_closed),
+                        wait_gripper_settle=True,
+                        hold_current_pose=True,
+                        skip_arrival_check=True,
+                    ),
+                    ArmStage(
+                        f"{lg.name}B",
+                        ArmTarget(pose=lg.target.pose, gripper=gripper_closed),
+                        wait_gripper_settle=True,
+                        hold_current_pose=True,
+                        skip_arrival_check=True,
+                    ),
+                ]
+                + left_seq[grasp_idx + 1 :]
+            )
+            right_seq = (
+                right_seq[:grasp_idx]
+                + [
+                    ArmStage(
+                        f"{rg.name}A",
+                        ArmTarget(pose=rg.target.pose, gripper=gripper_open),
+                        wait_gripper_settle=True,
+                        hold_current_pose=True,
+                        skip_arrival_check=True,
+                    ),
+                    ArmStage(
+                        f"{rg.name}B",
+                        ArmTarget(pose=rg.target.pose, gripper=gripper_closed),
+                        wait_gripper_settle=True,
+                        hold_current_pose=True,
+                        skip_arrival_check=True,
+                    ),
+                ]
+                + right_seq[grasp_idx + 1 :]
+            )
     return compose_bimanual_synchronized_sequence(left_seq, right_seq)

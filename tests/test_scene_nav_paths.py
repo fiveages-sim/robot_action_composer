@@ -111,3 +111,68 @@ def test_project_root_placeholder_expands(tmp_path: Path) -> None:
     assert Path(merged["navigation"]["args"]["map"]) == (
         project / "maps" / "german_poc" / "map.yaml"
     ).resolve()
+
+
+def test_fine_align_waits_for_base_settle_before_refresh(monkeypatch) -> None:
+    import math
+    from types import SimpleNamespace
+    import robot_action_composer.task_runtime.skills.navigation as nav_mod
+
+    # Simulate: 2 control ticks reaching tolerance, then 3 coasting ticks before settling.
+    trajectory = [
+        ((0.0, 0.05, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        # Loop exits on tick above (dist=0.01 <= 0.025). Initial prev read, then coasting ticks:
+        ((0.0, 0.01, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ((0.0, 0.014, 0.0), (0.0, 0.0, math.sin(0.004), math.cos(0.004))),
+        ((0.0, 0.018, 0.0), (0.0, 0.0, math.sin(0.008), math.cos(0.008))),
+        # Settled at 0.018, yaw=0.016 across 3+ consecutive reads:
+        ((0.0, 0.018, 0.0), (0.0, 0.0, math.sin(0.008), math.cos(0.008))),
+        ((0.0, 0.018, 0.0), (0.0, 0.0, math.sin(0.008), math.cos(0.008))),
+        ((0.0, 0.018, 0.0), (0.0, 0.0, math.sin(0.008), math.cos(0.008))),
+        ((0.0, 0.018, 0.0), (0.0, 0.0, math.sin(0.008), math.cos(0.008))),
+    ]
+    idx = {"i": 0}
+    published: list[tuple[float, float, float]] = []
+
+    def _fake_pose(_path: str):
+        i = min(idx["i"], len(trajectory) - 1)
+        idx["i"] += 1
+        return trajectory[i]
+
+    monkeypatch.setattr(nav_mod, "get_entity_pose_world_service", _fake_pose)
+
+    clock = {"t": 0.0}
+
+    class _FakePub:
+        def publish(self, msg) -> None:
+            published.append((msg.linear.x, msg.linear.y, msg.angular.z))
+
+    class _FakeNode:
+        def create_publisher(self, *_args):
+            return _FakePub()
+
+    ctx = SimpleNamespace(
+        base_link_entity_path="/World/FiveAges_W2/Linkhou_S2/base_footprint",
+        base_world_pos=None,
+        base_world_quat=None,
+        interface=SimpleNamespace(robot_node=_FakeNode()),
+        sim_time=SimpleNamespace(
+            now_seconds=lambda: clock["t"],
+            sleep=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+        ),
+    )
+
+    nav_mod._fine_align_base_cmd_vel(
+        ctx,
+        target_x=0.0,
+        target_y=0.0,
+        target_yaw=0.0,
+        pos_tol_m=0.025,
+        yaw_tol_rad=0.035,
+    )
+
+    assert ctx.base_world_pos[1] == 0.018
+    assert ctx.base_world_quat[2] == math.sin(0.008)
+    assert len(published) >= 6
+    assert published[-1] == (0.0, 0.0, 0.0)

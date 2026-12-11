@@ -385,6 +385,135 @@ def skill_send_mode_command(
     return [], _session_meta(ctx)
 
 
+def skill_head_recenter(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any]
+) -> tuple[list[Any], ExecutionMeta]:
+    """切 ``HEAD_TRACKING`` 并向 ``/head_target`` 发单位姿态目标以回正头部，保持当前位置。
+
+    params:
+        frame_id (str, 可选): 目标坐标系；默认沿用 ``/head_current_target`` 帧名，
+            均缺失时回落为 ``base_footprint``。
+        orientation_xyzw (list[float], 可选): 4 元数 ``[x, y, z, w]``，默认 ``[0, 0, 0, 1]``。
+        position (list[float], 可选): 显式 ``[x, y, z]`` 位置；省略时读取 ``head_current_target_pose``。
+        wait_for_state (bool, 可选): 是否等待 ``HEAD_TRACKING`` 生效，默认 True。
+        require_confirmed (bool, 可选): 模式未确认时是否抛错，默认 False。
+        wait_timeout (float, 可选): 模式确认及当前位姿等待超时（秒），默认 5.0。
+        settle_time (float, 可选): 下发目标后额外等待（秒），默认 0.0。
+    """
+    import time
+    from geometry_msgs.msg import Pose
+
+    requested_frame = str(params.get("frame_id") or "").strip()
+    quat = params.get("orientation_xyzw", (0.0, 0.0, 0.0, 1.0))
+    if not isinstance(quat, (list, tuple)) or len(quat) != 4:
+        raise ValueError("robot.head_recenter: orientation_xyzw must be [x, y, z, w]")
+    qx, qy, qz, qw = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+
+    explicit_pos = params.get("position")
+    if explicit_pos is not None:
+        if not isinstance(explicit_pos, (list, tuple)) or len(explicit_pos) != 3:
+            raise ValueError("robot.head_recenter: position must be [x, y, z]")
+        px, py, pz = (float(explicit_pos[0]), float(explicit_pos[1]), float(explicit_pos[2]))
+
+    wait_for_state = bool(params.get("wait_for_state", True))
+    require_confirmed = bool(params.get("require_confirmed", False))
+    wait_timeout = float(params.get("wait_timeout", 5.0))
+    if wait_timeout < 0.0:
+        raise ValueError("robot.head_recenter: wait_timeout must be >= 0")
+    settle_time = float(params.get("settle_time", 0.0))
+    if settle_time < 0.0:
+        raise ValueError("robot.head_recenter: settle_time must be >= 0")
+
+    iface = ctx.interface
+    if not hasattr(iface, "send_mode_command"):
+        raise RuntimeError("robot.head_recenter: interface has no send_mode_command")
+    if not (hasattr(iface, "send_head_target_stamped") or hasattr(iface, "send_head_target")):
+        raise RuntimeError("robot.head_recenter: interface has no send_head_target[_stamped]")
+
+    sim_time = getattr(ctx, "sim_time", None)
+    sleep_fn = sim_time.sleep if sim_time else time.sleep
+    mode_now_fn = sim_time.now_seconds if sim_time else None
+    poll_now_fn = sim_time.now_seconds if sim_time else time.monotonic
+
+    iface.send_mode_command("HEAD_TRACKING")
+    print("[Session] robot.head_recenter command='HEAD_TRACKING'")
+
+    if wait_for_state:
+        ok = True
+        if hasattr(iface, "wait_until_mode_commands_applied"):
+            ok = bool(
+                iface.wait_until_mode_commands_applied(
+                    ["HEAD_TRACKING"],
+                    timeout=wait_timeout,
+                    time_now_fn=mode_now_fn,
+                    sleep_fn=sleep_fn,
+                )
+            )
+        elif hasattr(iface, "wait_until_mode_command_applied"):
+            ok = bool(
+                iface.wait_until_mode_command_applied(
+                    "HEAD_TRACKING",
+                    timeout=wait_timeout,
+                    time_now_fn=mode_now_fn,
+                    sleep_fn=sleep_fn,
+                )
+            )
+        if not ok:
+            message = (
+                "robot.head_recenter: mode 'HEAD_TRACKING' not confirmed on "
+                f"/ocs2_wbc_controller/current_state within {wait_timeout:.1f}s"
+            )
+            if require_confirmed:
+                raise RuntimeError(message)
+            print(f"[Session] WARN: {message}")
+
+    reported_frame = ""
+    if explicit_pos is None:
+        current = None
+        t0 = poll_now_fn()
+        while True:
+            getter = getattr(iface, "get_head_current_target_pose", None)
+            current = getter() if callable(getter) else getattr(iface, "head_current_target_pose", None)
+            if current is not None:
+                break
+            if poll_now_fn() - t0 >= wait_timeout:
+                break
+            sleep_fn(0.05)
+        if current is None:
+            raise RuntimeError(
+                "robot.head_recenter: head pose unavailable (/head_current_target)"
+            )
+        px = float(current.position.x)
+        py = float(current.position.y)
+        pz = float(current.position.z)
+        reported_frame = str(getattr(iface, "head_current_target_pose_frame_id", "") or "").strip()
+
+    frame = requested_frame or reported_frame or "base_footprint"
+    pose = Pose()
+    pose.position.x = px
+    pose.position.y = py
+    pose.position.z = pz
+    pose.orientation.x = qx
+    pose.orientation.y = qy
+    pose.orientation.z = qz
+    pose.orientation.w = qw
+
+    if hasattr(iface, "send_head_target_stamped") and frame:
+        iface.send_head_target_stamped(frame_id=frame, pose=pose)
+    else:
+        iface.send_head_target(pose)
+    print(
+        f"[Session] robot.head_recenter head target "
+        f"pos=({px:.3f},{py:.3f},{pz:.3f}) "
+        f"quat_xyzw=({qx:.3f},{qy:.3f},{qz:.3f},{qw:.3f}) "
+        f"frame={frame}"
+    )
+
+    if settle_time > 0.0:
+        sleep_fn(settle_time)
+    return [], _session_meta(ctx)
+
+
 
 def skill_fsm_command(
     ctx: QueueRuntimeContext, params: Mapping[str, Any]
@@ -507,3 +636,4 @@ register_skill("robot.cache_joint_state", skill_cache_joint_state)
 register_skill("robot.snapshot_state", skill_robot_snapshot_state)
 register_skill("robot.fsm_command", skill_fsm_command)
 register_skill("robot.send_mode_command", skill_send_mode_command)
+register_skill("robot.head_recenter", skill_head_recenter)

@@ -153,3 +153,46 @@ def test_resolve_object_prim_path_no_active_fallback() -> None:
         use_active_object=False,
     )
     assert prim is None
+
+
+def test_refresh_live_base_pose_updates_ctx_when_not_replaying(monkeypatch) -> None:
+    from types import SimpleNamespace
+    import robot_action_composer.task_runtime.skills.single_arm as sa_mod
+
+    calls: list[str] = []
+
+    def _fake_world_pose(path: str):
+        calls.append(path)
+        return (1.23, 4.56, 0.0), (0.0, 0.0, 0.5, 0.8660254)
+
+    monkeypatch.setattr(sa_mod, "get_entity_pose_world_service", _fake_world_pose)
+
+    ctx_replay = SimpleNamespace(
+        base_link_entity_path="/World/Bot/base_footprint",
+        base_world_pos=(0.0, 0.0, 0.0),
+        base_world_quat=(0.0, 0.0, 0.0, 1.0),
+        object_resolution=SimpleNamespace(mode="replay"),
+    )
+    sa_mod._refresh_live_base_pose_if_available(ctx_replay)
+    assert calls == []
+    assert ctx_replay.base_world_pos == (0.0, 0.0, 0.0)
+
+    ctx_empty = SimpleNamespace(
+        base_link_entity_path="",
+        base_world_pos=(0.0, 0.0, 0.0),
+        base_world_quat=(0.0, 0.0, 0.0, 1.0),
+        object_resolution=None,
+    )
+    sa_mod._refresh_live_base_pose_if_available(ctx_empty)
+    assert calls == []
+
+    ctx_live = SimpleNamespace(
+        base_link_entity_path="/World/Bot/base_footprint",
+        base_world_pos=(0.0, 0.0, 0.0),
+        base_world_quat=(0.0, 0.0, 0.0, 1.0),
+        object_resolution=None,
+    )
+    sa_mod._refresh_live_base_pose_if_available(ctx_live)
+    assert calls == ["/World/Bot/base_footprint"]
+    assert ctx_live.base_world_pos == (1.23, 4.56, 0.0)
+    assert ctx_live.base_world_quat == (0.0, 0.0, 0.5, 0.8660254)

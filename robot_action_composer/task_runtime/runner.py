@@ -8,7 +8,7 @@ import sys
 import termios
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Sequence, TextIO
 
 from ros2_robot_interface import FSM_HOLD  # pyright: ignore[reportMissingImports]
@@ -102,6 +102,7 @@ def _execute_block(
     scene: str = "",
     block_index: int = 0,
     parallel_index: int | None = None,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     if task_key:
         _set_current_block(
@@ -169,11 +170,24 @@ def _execute_block(
                     pass
             exec_kw["pose_tol_pos"] = common.pose_tol_pos
             exec_kw["pose_tol_ori"] = common.pose_tol_ori
+        if spec.params.get("max_stage_duration") is not None:
+            exec_kw["arrival_timeout"] = float(spec.params["max_stage_duration"])
+        if spec.params.get("pose_tol_pos") is not None:
+            exec_kw["pose_tol_pos"] = float(spec.params["pose_tol_pos"])
         if execute_stage_kwargs:
             exec_kw.update(dict(execute_stage_kwargs))
         execute_stage_sequence(**exec_kw)
 
     execute_skill_plan(plan, _run_stages)
+    if post_block_hook is not None:
+        from robot_action_composer.task_runtime.stream.judge import JudgeAbortError
+
+        try:
+            post_block_hook(ctx, spec)
+        except JudgeAbortError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{runner_prefix}] WARN: post_block_hook failed on {label}: {exc}")
 
 
 def execute_skill_plan(plan: SkillPlan, run_stages: Any, *, max_phases: int = 128) -> None:
@@ -197,6 +211,7 @@ def _execute_parallel(
     task_key: str = "",
     scene: str = "",
     block_index: int = 0,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     active: list[tuple[int, BlockSpec]] = [
         (i, sub) for i, sub in enumerate(par_spec.skills) if not _should_skip_repeat_block(ctx, sub)
@@ -223,6 +238,7 @@ def _execute_parallel(
         task_key=task_key,
         scene=scene,
         block_index=block_index,
+        post_block_hook=post_block_hook,
     )
 
 
@@ -237,6 +253,7 @@ def _execute_parallel_active_subset(
     task_key: str = "",
     scene: str = "",
     block_index: int = 0,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     if not active_specs:
         print(f"[{runner_prefix}] {idx_label} parallel({len(par_spec.skills)}) -> all sub-steps skipped")
@@ -259,6 +276,7 @@ def _execute_parallel_active_subset(
                 scene=scene,
                 block_index=block_index,
                 parallel_index=parallel_index,
+                post_block_hook=post_block_hook,
             )
         except Exception as exc:  # noqa: BLE001
             with lock:
@@ -619,6 +637,9 @@ def run_task_queue(
         interface.send_fsm_command(FSM_HOLD)
         print("[OK] Task queue completed")
     except Exception as err:
+        import traceback
+
+        traceback.print_exc()
         print(f"[ERROR] Task queue failed: {err}")
         raise
     finally:
@@ -646,6 +667,8 @@ def run_task_queue_on_connected_interface(
     scene: str = "",
     object_resolution: Any | None = None,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
+    hold_on_finish: bool = True,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     """Execute one task_queue on an already-connected interface (no connect/disconnect)."""
     specs: list[QueueBlock] = [b if isinstance(b, BlockSpec) else block_spec_from_mapping(b) for b in blocks]
@@ -683,6 +706,7 @@ def run_task_queue_on_connected_interface(
                 task_key=task_key,
                 scene=scene,
                 block_index=idx,
+                post_block_hook=post_block_hook,
             )
         else:
             _execute_block(
@@ -694,9 +718,11 @@ def run_task_queue_on_connected_interface(
                 task_key=task_key,
                 scene=scene,
                 block_index=idx,
+                post_block_hook=post_block_hook,
             )
 
-    interface.send_fsm_command(FSM_HOLD)
+    if hold_on_finish:
+        interface.send_fsm_command(FSM_HOLD)
     print("[OK] Task queue completed")
 
 
@@ -788,6 +814,8 @@ def run_task_queue_interactive_on_connected_interface(
     scene: str = "",
     object_resolution: Any | None = None,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
+    hold_on_finish: bool = True,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     """逐 block 等待 Enter 后执行；输入 ``q`` 则 ``FSM_HOLD`` 并提前退出。"""
     specs: list[QueueBlock] = [b if isinstance(b, BlockSpec) else block_spec_from_mapping(b) for b in blocks]

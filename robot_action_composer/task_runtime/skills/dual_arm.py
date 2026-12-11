@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+import math
 from typing import Any
 
 from geometry_msgs.msg import Pose
@@ -59,12 +60,24 @@ from robot_action_composer.task_runtime.ee_motion_frame import (
     param_vec3,
     pose_quat_xyzw,
     set_pose_quat_xyzw,
+    tf_lookup_timeout_from_params,
 )
+from robot_action_composer.task_runtime.pallet_grid import (
+    cell_center,
+    edge_prim_path,
+    pallet_frame_from_edges,
+    parent_xy,
+    parse_layout,
+    parse_slot,
+)
+from robot_action_composer.task_runtime.placement.frames import resolve_ee_tip_pair
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.skills.single_arm import (
     _is_bimanual_ee_cache,
     _pick_execution_frame_id,
     _pick_tf_timeout,
+    _refresh_live_base_pose_if_available,
+    _resolve_ee_tip_handle_target,
     _scratch_pose_entry_to_geometry_pose,
     _stages_in_command_ee_frame,
 )
@@ -407,6 +420,10 @@ def _parallel_pick_full_stages(
     ctx: QueueRuntimeContext,
     cfg: BimanualParallelPickTaskConfig,
     target_poses: Mapping[str, Any],
+    *,
+    left_ee_orientation_override: tuple[float, float, float, float] | None = None,
+    right_ee_orientation_override: tuple[float, float, float, float] | None = None,
+    stagger_gripper_close: bool = False,
 ) -> list[StageTarget]:
     left_pose = target_poses.get("left")
     right_pose = target_poses.get("right")
@@ -424,59 +441,45 @@ def _parallel_pick_full_stages(
         right_object_prim=str(target_poses.get("right_prim") or ""),
         gripper_open=ctx.gripper_open,
         gripper_closed=ctx.gripper_closed,
+        left_ee_orientation_override=left_ee_orientation_override,
+        right_ee_orientation_override=right_ee_orientation_override,
+        stagger_gripper_close=stagger_gripper_close,
     )
 
 
-def skill_place(
-    ctx: QueueRuntimeContext, params: Mapping[str, Any],
+def _bimanual_place_stages(
+    ctx: QueueRuntimeContext,
+    params: Mapping[str, Any],
+    *,
+    label: str,
+    resolve_target: Callable[[str, Pose, Pose], tuple[float, float, float]] | None = None,
+    warn_prefix: str = "TaskQ dual_arm place timeout",
+    body_pose: Pose | None = None,
+    body_frame_id: str | None = None,
 ) -> tuple[list[StageTarget], ExecutionMeta]:
-    """双臂相对放置：读当前左右末端位姿 → 同向平移(持箱) → 松爪 → 沿双手连线外张 → 后撤。
+    """读当前左右末端，平移到目标后松爪、外张、后撤。
 
-    不依赖货架 prim 与 ``MergedQueueConfig.place``。可选从 ``ctx.carry_task_cfg`` 取
-    ``spread_half`` / ``retreat_xyz`` 的默认（与搬运几何一致）。
-
-    params:
-        translation_xyz: 平移 [x,y,z]（米），在 **motion 坐标系** 下同加；默认 [0,0,0]。
-        post_release_lower_xyz: 可选。在松爪后、外张前对左右同加的位移 [x,y,z]（motion 系）。
-            未显式给出时，若 ``carry.ee_pregrasp_lift_offset`` 存在，则默认取其相反数（用于先抬后抓的对称放置下降）。
-            且在 place 未显式配置下降分段时，若 ``carry.ee_lift_offset`` 存在，闭爪段优先映射为其相反数，
-            开爪段自动改为“到目标平移的剩余量”（保证两段合计仍到参考 offset）。
-        orientation_delta_rpy: 可选。松爪前，对左右末端同时左乘的姿态增量 [roll,pitch,yaw]（rad）。
-        post_release_right_delta_xyz: 可选。松爪后、外张前，只对右臂同加的位移 [x,y,z]（motion 系）。
-        post_release_right_orientation_delta_rpy: 可选。松爪后、外张前，只对右臂左乘的姿态增量 [roll,pitch,yaw]（rad）。
-        spread_half: 单侧沿「右→左」在 motion 系 XY 平面的外张距离（米）；
-            默认取前序 ``dual_arm.carry.arm_merge_distance_y``；无 carry 时为 ``0``（不外张、不生成该段）。
-        retreat_xyz: 外张后左右再同加的位移 [x,y,z]（motion 系）；默认取 carry 的 ``ee_retreat_offset`` 或 [-0.2,0,0]。
-        reference_object_prim_path: 可选。若提供，则以该 prim 在 ``motion_frame_id`` 下的位置作为放置参考点。
-        reference_object_key / object_key: 可选。从任务 ``objects`` / ``.meta/objects`` 解析
-            ``object_prim_path``（显式 ``reference_object_prim_path`` 优先）。
-        object_position_offset: 可选。与参考物体联用，按参考物体自身坐标系
-            的偏移（米）补偿，再转换到 motion 系叠加到参考点（即偏移方向随参考物体姿态变化）。
-            最终会自动换算为本次的 ``translation_xyz``（即参考点目标 - 当前双手中点）。
-        motion_frame_id / relative_frame_id: 可选。当前末端数值的**源系**优先取左右臂订阅到的 ``frame_id``，
-            若无则退回 ``ctx.frame_id``（Isaac 下常为 base prim 名如 ``base_link``）。与 ``motion_frame_id`` 不同时
-            用 ``ROS2RobotInterface.transform_pose`` 变到 motion 系再算几何；``ExecutionMeta.frame_id`` 为 motion 系。
-        tf_lookup_timeout: TF 查询超时（秒），默认 2.0。
-        arm_movel_duration: 可选；本块优先，否则沿用 ``dual_arm.carry`` 的 ``arm_movel_duration``。
+    ``resolve_target(motion_frame, left, right)`` 若给出，返回双手中点目标，不再读参考物体。
+    ``body_pose`` 写入每一段，发送时切到 ``BODY_TRACKING``。
     """
     carry = ctx.carry_task_cfg
     _apply_arm_movel_duration(
         ctx,
         duration=params.get("arm_movel_duration", getattr(carry, "arm_movel_duration", None) if carry else None),
-        label="dual_arm.place",
+        label=label,
     )
     iface = ctx.interface
     lh, rh = iface.left_arm_handler, iface.right_arm_handler
     if lh is None or rh is None:
-        raise TypeError("dual_arm.place requires left and right arm handlers")
+        raise TypeError(f"{label} requires left and right arm handlers")
     l0_raw = lh.get_pose()
     r0_raw = rh.get_pose()
     if l0_raw is None or r0_raw is None:
-        raise RuntimeError("dual_arm.place: could not read current left/right EE poses")
+        raise RuntimeError(f"{label}: could not read current left/right EE poses")
 
-    pose_frame = bimanual_pose_source_frame(lh, rh, ctx.frame_id, label="dual_arm.place")
+    pose_frame = bimanual_pose_source_frame(lh, rh, ctx.frame_id, label=label)
     l0, r0, motion_frame = bimanual_poses_in_motion_frame(
-        iface, l0_raw, r0_raw, pose_frame, params, label="dual_arm.place",
+        iface, l0_raw, r0_raw, pose_frame, params, label=label,
     )
 
     default_spread = 0.0
@@ -490,18 +493,23 @@ def skill_place(
             default_retreat = (-0.2, 0.0, 0.0)
 
     tr = param_vec3(params, "translation_xyz", (0.0, 0.0, 0.0))
-    ref_target = _reference_target_xyz_from_params(
-        ctx,
-        params,
-        motion_frame=motion_frame,
-        label="dual_arm.place",
-        object_role="place_reference",
-    )
-    if ref_target is not None:
+    if resolve_target is not None:
+        l0 = clone_pose(l0)
+        r0 = clone_pose(r0)
+        target_xyz = resolve_target(motion_frame, l0, r0)
+    else:
+        target_xyz = _reference_target_xyz_from_params(
+            ctx,
+            params,
+            motion_frame=motion_frame,
+            label=label,
+            object_role="place_reference",
+        )
+    if target_xyz is not None:
         mid_x = (l0.position.x + r0.position.x) * 0.5
         mid_y = (l0.position.y + r0.position.y) * 0.5
         mid_z = (l0.position.z + r0.position.z) * 0.5
-        tx, ty, tz = ref_target
+        tx, ty, tz = target_xyz
         tr = (tx - mid_x, ty - mid_y, tz - mid_z)
 
     spread_half = float(params.get("spread_half", params.get("spread_y_half", default_spread)))
@@ -564,6 +572,22 @@ def skill_place(
         ) < 1e-12:
             post_release_right_orientation_delta = None
 
+    prepare_offset = None
+    if "prepare_offset" in params and params.get("prepare_offset") is not None:
+        prepare_offset = param_vec3(params, "prepare_offset", (0.0, 0.0, 0.0))
+        if max(abs(prepare_offset[0]), abs(prepare_offset[1]), abs(prepare_offset[2])) < 1e-12:
+            prepare_offset = None
+    release_unclamp_half = float(params.get("release_unclamp_half", 0.0))
+    release_unhook_drop_z = float(params.get("release_unhook_drop_z", 0.0) or 0.0)
+    raw_slide_arm = params.get("slide_in_arm")
+    slide_in_arm = str(raw_slide_arm).strip().lower() if raw_slide_arm else None
+    slide_in_offset = float(params.get("slide_in_offset", 0.0) or 0.0)
+    slide_in_margin = float(params.get("slide_in_margin", 0.01))
+    slide_in_inner_clear = float(params.get("slide_in_inner_clear", 0.055))
+    slide_in_bumper_z_drop = float(params.get("slide_in_bumper_z_drop", 0.05))
+    if slide_in_arm and abs(slide_in_offset) >= 1e-6 and slide_in_arm not in ("left", "right"):
+        raise ValueError(f"{label}: slide_in_arm must be 'left' or 'right', got {raw_slide_arm!r}")
+
     stages = build_bimanual_place_relative_sequence(
         left_current=l0,
         right_current=r0,
@@ -576,14 +600,445 @@ def skill_place(
         orientation_delta_rpy=orientation_delta,
         post_release_right_delta_xyz=post_release_right_delta,
         post_release_right_orientation_delta_rpy=post_release_right_orientation_delta,
+        prepare_offset_xyz=prepare_offset,
+        release_unclamp_half=release_unclamp_half,
+        release_unhook_drop_z=release_unhook_drop_z,
+        slide_in_arm=slide_in_arm,
+        slide_in_offset=slide_in_offset,
+        slide_in_margin=slide_in_margin,
+        slide_in_inner_clear=slide_in_inner_clear,
+        slide_in_bumper_z_drop=slide_in_bumper_z_drop,
         stage_prefix="PlaceRel",
         output_frame_id=motion_frame,
+        body_pose=body_pose,
+        body_frame_id=body_frame_id,
     )
     return stages, ExecutionMeta(
         send_mode=_dual_mode(ctx),
         frame_id=motion_frame,
-        warn_prefix="TaskQ dual_arm place timeout",
+        warn_prefix=warn_prefix,
     )
+
+
+def skill_place(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any],
+) -> tuple[list[StageTarget], ExecutionMeta]:
+    """双臂相对放置：读当前左右末端位姿 → 同向平移(持箱) → 松爪 → 沿双手连线外张 → 后撤。
+
+    不依赖货架 prim 与 ``MergedQueueConfig.place``。可选从 ``ctx.carry_task_cfg`` 取
+    ``spread_half`` / ``retreat_xyz`` 的默认（与搬运几何一致）。
+
+    params:
+        translation_xyz: 平移 [x,y,z]（米），在 **motion 坐标系** 下同加；默认 [0,0,0]。
+        post_release_lower_xyz: 可选。在松爪后、外张前对左右同加的位移 [x,y,z]（motion 系）。
+            未显式给出时，若 ``carry.ee_pregrasp_lift_offset`` 存在，则默认取其相反数（用于先抬后抓的对称放置下降）。
+            且在 place 未显式配置下降分段时，若 ``carry.ee_lift_offset`` 存在，闭爪段优先映射为其相反数，
+            开爪段自动改为“到目标平移的剩余量”（保证两段合计仍到参考 offset）。
+        orientation_delta_rpy: 可选。松爪前，对左右末端同时左乘的姿态增量 [roll,pitch,yaw]（rad）。
+        post_release_right_delta_xyz: 可选。松爪后、外张前，只对右臂同加的位移 [x,y,z]（motion 系）。
+        post_release_right_orientation_delta_rpy: 可选。松爪后、外张前，只对右臂左乘的姿态增量 [roll,pitch,yaw]（rad）。
+        spread_half: 单侧沿「右→左」在 motion 系 XY 平面的外张距离（米）；
+            默认取前序 ``dual_arm.carry.arm_merge_distance_y``；无 carry 时为 ``0``（不外张、不生成该段）。
+        retreat_xyz: 外张后左右再同加的位移 [x,y,z]（motion 系）；默认取 carry 的 ``ee_retreat_offset`` 或 [-0.2,0,0]。
+        reference_object_prim_path: 可选。若提供，则以该 prim 在 ``motion_frame_id`` 下的位置作为放置参考点。
+        reference_object_key / object_key: 可选。从任务 ``objects`` / ``.meta/objects`` 解析
+            ``object_prim_path``（显式 ``reference_object_prim_path`` 优先）。
+        object_position_offset: 可选。与参考物体联用，按参考物体自身坐标系
+            的偏移（米）补偿，再转换到 motion 系叠加到参考点（即偏移方向随参考物体姿态变化）。
+            最终会自动换算为本次的 ``translation_xyz``（即参考点目标 - 当前双手中点）。
+        motion_frame_id / relative_frame_id: 可选。当前末端数值的**源系**优先取左右臂订阅到的 ``frame_id``，
+            若无则退回 ``ctx.frame_id``（Isaac 下常为 base prim 名如 ``base_link``）。与 ``motion_frame_id`` 不同时
+            用 ``ROS2RobotInterface.transform_pose`` 变到 motion 系再算几何；``ExecutionMeta.frame_id`` 为 motion 系。
+        tf_lookup_timeout: TF 查询超时（秒），默认 2.0。
+        arm_movel_duration: 可选；本块优先，否则沿用 ``dual_arm.carry`` 的 ``arm_movel_duration``。
+    """
+    return _bimanual_place_stages(ctx, params, label="dual_arm.place")
+
+
+_PLACE_EDGE_ROLE = {
+    "+x": "place_edge_pos_x",
+    "-x": "place_edge_neg_x",
+    "+y": "place_edge_pos_y",
+    "-y": "place_edge_neg_y",
+}
+
+
+def _pose_in_motion_frame(
+    ctx: QueueRuntimeContext,
+    *,
+    prim_path: str,
+    motion_frame: str,
+    object_role: str,
+    label: str,
+    params: Mapping[str, Any],
+) -> Pose:
+    """物体位姿转到 ``motion_frame``。无录制会话时直接查 Isaac，与放置参考点同一路径。"""
+    source_frame = str(ctx.frame_id).strip() or "base_link"
+    if ctx.object_resolution is not None:
+        pose = resolve_object_pose_for_task(
+            ctx,
+            object_prim_path=prim_path,
+            include_orientation=True,
+            arm_side="none",
+            object_role=object_role,
+            entity_state_timeout=SERVICE_CALL_TIMEOUT,
+            retries=SERVICE_CALL_RETRIES,
+            retry_delay=SERVICE_RETRY_DELAY,
+        )
+    else:
+        pose = get_object_pose_from_service(
+            ctx.base_world_pos,
+            ctx.base_world_quat,
+            prim_path,
+            include_orientation=True,
+        )
+    if motion_frame == source_frame:
+        return pose
+    iface = ctx.interface
+    if not hasattr(iface, "transform_pose"):
+        raise TypeError(
+            f"{label}: motion_frame_id requires ROS2RobotInterface.transform_pose",
+        )
+    timeout = tf_lookup_timeout_from_params(params)
+    moved = iface.transform_pose(pose, source_frame, motion_frame, timeout=timeout)
+    if moved is None:
+        raise RuntimeError(
+            f"{label}: TF {source_frame!r} -> {motion_frame!r} failed for prim={prim_path!r}",
+        )
+    return moved
+
+
+def _surface_child(prim_path: str, child: str) -> str:
+    return f"{str(prim_path).strip().rstrip('/')}/{child}"
+
+
+def _hold_body_tracking_pose(
+    ctx: QueueRuntimeContext, *, label: str,
+) -> tuple[Pose, str]:
+    """当前身体位姿，用于切 ``BODY_TRACKING`` 并保持收腰高度。"""
+    current = ctx.interface.get_body_current_pose()
+    if current is None:
+        raise RuntimeError(
+            f"{label}: body_tracking requires the current body pose (/body_current_pose)"
+        )
+    frame = str(getattr(ctx.interface, "body_current_pose_frame_id", "") or "").strip()
+    frame = frame or "base_footprint"
+    pose = clone_pose(current)
+    print(
+        f"[{label}] BODY_TRACKING hold "
+        f"pos=({pose.position.x:.3f},{pose.position.y:.3f},{pose.position.z:.3f}) "
+        f"frame={frame}"
+    )
+    return pose, frame
+
+
+def _level_pitch_quaternion_around_axis(
+    n_from: tuple[float, float, float],
+    n_to: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    *,
+    min_angle_rad: float = 0.008,
+    max_angle_rad: float = 0.52,
+) -> tuple[float, float, float, float] | None:
+    """Return pitch-only quaternion around ``axis`` aligning projected normals."""
+    u_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]
+    if u_sq < 1e-18:
+        return None
+    inv_u = 1.0 / math.sqrt(u_sq)
+    u = (axis[0] * inv_u, axis[1] * inv_u, axis[2] * inv_u)
+
+    def _project(v: tuple[float, float, float]) -> tuple[float, float, float] | None:
+        d = v[0] * u[0] + v[1] * u[1] + v[2] * u[2]
+        p = (v[0] - d * u[0], v[1] - d * u[1], v[2] - d * u[2])
+        p_sq = p[0] * p[0] + p[1] * p[1] + p[2] * p[2]
+        if p_sq < 1e-12:
+            return None
+        inv_p = 1.0 / math.sqrt(p_sq)
+        return (p[0] * inv_p, p[1] * inv_p, p[2] * inv_p)
+
+    a = _project(n_from)
+    b = _project(n_to)
+    if a is None or b is None:
+        return None
+    cos_t = max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+    cr = (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+    sin_t = u[0] * cr[0] + u[1] * cr[1] + u[2] * cr[2]
+    angle = math.atan2(sin_t, cos_t)
+    if abs(angle) <= min_angle_rad or abs(angle) >= max_angle_rad:
+        return None
+    half = 0.5 * angle
+    s = math.sin(half)
+    c = math.cos(half)
+    return quat_normalize((u[0] * s, u[1] * s, u[2] * s, c))
+
+
+def _pallet_hand_mid_target(
+    ctx: QueueRuntimeContext,
+    params: Mapping[str, Any],
+    motion_frame: str,
+    left: Pose,
+    right: Pose,
+) -> tuple[float, float, float]:
+    """把料箱 ``bottom`` 贴到托盘 ``top`` 上该格的落点，双手中点跟随同一位移。"""
+    label = "dual_arm.place_on_pallet"
+    pallet_path = resolve_object_prim_path(
+        params,
+        objects=ctx.objects,
+        prim_param="object_prim_path",
+        key_params=("object_key", "reference_object_key"),
+        required=True,
+        label=label,
+    )
+    assert pallet_path
+    if "layout" not in params:
+        raise ValueError(f"{label} requires layout, e.g. 2x2 or 3x3")
+    layout = parse_layout(str(params["layout"]))
+    slot = parse_slot(params.get("slot"))
+    if slot is None:
+        raise ValueError(f"{label} requires slot: [col, row] (col 0 is -X, row 0 is -Y)")
+    try:
+        layer = int(params.get("layer", 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}: layer must be an int, got {params.get('layer')!r}") from exc
+    if layer < 0:
+        raise ValueError(f"{label}: layer must be >= 0, got {layer}")
+    crate_height = float(params.get("crate_height", 0.23))
+    place_clearance = float(params.get("place_clearance", 0.0))
+
+    _refresh_live_base_pose_if_available(ctx)
+    edge_pose: dict[str, Pose] = {}
+    for side, role in _PLACE_EDGE_ROLE.items():
+        edge_pose[side] = _pose_in_motion_frame(
+            ctx,
+            prim_path=edge_prim_path(pallet_path, side),
+            motion_frame=motion_frame,
+            object_role=role,
+            label=label,
+            params=params,
+        )
+    frame = pallet_frame_from_edges(
+        (float(edge_pose["+x"].position.x), float(edge_pose["+x"].position.y)),
+        (float(edge_pose["-x"].position.x), float(edge_pose["-x"].position.y)),
+        (float(edge_pose["+y"].position.x), float(edge_pose["+y"].position.y)),
+        (float(edge_pose["-y"].position.x), float(edge_pose["-y"].position.y)),
+    )
+    local = cell_center(frame, layout, slot)
+    cx, cy = parent_xy(frame, local)
+    top_pose = _pose_in_motion_frame(
+        ctx,
+        prim_path=_surface_child(pallet_path, "top"),
+        motion_frame=motion_frame,
+        object_role="place_pallet_top",
+        label=label,
+        params=params,
+    )
+    top_q = quat_normalize(
+        (
+            float(top_pose.orientation.x),
+            float(top_pose.orientation.y),
+            float(top_pose.orientation.z),
+            float(top_pose.orientation.w),
+        ),
+    )
+    lift = rotate_vector_by_quat((0.0, 0.0, layer * crate_height + place_clearance), top_q)
+    seat = (
+        cx + lift[0],
+        cy + lift[1],
+        float(top_pose.position.z) + lift[2],
+    )
+    crate_key = str(params.get("crate_object_key") or "").strip()
+    if not crate_key:
+        crate_key = str(getattr(ctx, "active_object", "") or "").strip()
+    if not crate_key and not str(params.get("crate_object_prim_path") or "").strip():
+        raise ValueError(
+            f"{label} requires crate_object_key or crate_object_prim_path "
+            "(the held crate, whose bottom frame is mated to the pallet top)"
+        )
+    crate_params: dict[str, Any] = {}
+    if params.get("crate_object_prim_path"):
+        crate_params["object_prim_path"] = params.get("crate_object_prim_path")
+    if crate_key:
+        crate_params["object_key"] = crate_key
+    crate_path = resolve_object_prim_path(
+        crate_params,
+        objects=ctx.objects,
+        prim_param="object_prim_path",
+        key_params="object_key",
+        required=True,
+        label=f"{label} crate",
+    )
+    assert crate_path
+    bottom_pose = _pose_in_motion_frame(
+        ctx,
+        prim_path=_surface_child(crate_path, "bottom"),
+        motion_frame=motion_frame,
+        object_role="place_crate_bottom",
+        label=label,
+        params=params,
+    )
+    mid_x = (left.position.x + right.position.x) * 0.5
+    mid_y = (left.position.y + right.position.y) * 0.5
+    mid_z = (left.position.z + right.position.z) * 0.5
+    bot_x = float(bottom_pose.position.x)
+    bot_y = float(bottom_pose.position.y)
+    bot_z = float(bottom_pose.position.z)
+    max_held_dist = params.get("max_held_crate_distance")
+    if max_held_dist is not None:
+        limit = float(max_held_dist)
+        held_dist = math.hypot(mid_x - bot_x, mid_y - bot_y)
+        if held_dist > limit:
+            raise RuntimeError(
+                f"{label}: held crate {crate_path!r} is {held_dist:.2f}m from hand midpoint "
+                f"(>{limit:.2f}m); aborting place"
+            )
+    if bool(params.get("level_crate", False)):
+        n_target = rotate_vector_by_quat((0.0, 0.0, 1.0), top_q)
+        bot_q = pose_quat_xyzw(bottom_pose)
+        n_crate = rotate_vector_by_quat((0.0, 0.0, 1.0), bot_q)
+        hand_axis = (left.position.x - right.position.x, left.position.y - right.position.y, 0.0)
+        q_level = _level_pitch_quaternion_around_axis(n_crate, n_target, hand_axis)
+        if q_level is not None:
+            for p in (left, right):
+                rx, ry, rz = rotate_vector_by_quat(
+                    (p.position.x - mid_x, p.position.y - mid_y, p.position.z - mid_z),
+                    q_level,
+                )
+                p.position.x = mid_x + rx
+                p.position.y = mid_y + ry
+                p.position.z = mid_z + rz
+                set_pose_quat_xyzw(p, quat_normalize(quat_multiply(q_level, pose_quat_xyzw(p))))
+            brx, bry, brz = rotate_vector_by_quat(
+                (bot_x - mid_x, bot_y - mid_y, bot_z - mid_z),
+                q_level,
+            )
+            bot_x = mid_x + brx
+            bot_y = mid_y + bry
+            bot_z = mid_z + brz
+            tilt_deg = math.degrees(2.0 * math.acos(max(-1.0, min(1.0, abs(q_level[3])))))
+            print(
+                f"[{label}] level_crate pitch={tilt_deg:.1f}deg "
+                f"leveled_bottom=({bot_x:.3f},{bot_y:.3f},{bot_z:.3f})"
+            )
+    dx = seat[0] - bot_x
+    dy = seat[1] - bot_y
+    dz = seat[2] - bot_z
+    clearance_log = f" clearance={place_clearance:.3f}" if abs(place_clearance) >= 1e-6 else ""
+    print(
+        f"[{label}] {layout[0]}x{layout[1]} slot=[{slot[0]}, {slot[1]}] layer={layer} "
+        f"top_z={float(top_pose.position.z):.3f}{clearance_log} "
+        f"bottom=({bottom_pose.position.x:.3f},{bottom_pose.position.y:.3f},{bottom_pose.position.z:.3f}) "
+        f"seat=({seat[0]:.3f},{seat[1]:.3f},{seat[2]:.3f}) "
+        f"delta=({dx:.3f},{dy:.3f},{dz:.3f}) frame={motion_frame}"
+    )
+    return mid_x + dx, mid_y + dy, mid_z + dz
+
+
+def skill_place_on_pallet(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any],
+) -> tuple[list[StageTarget], ExecutionMeta]:
+    """把料箱底面贴到托盘顶面的一格上，再松爪、外张、后撤。
+
+    格子与 ``nav.navigate_to_pallet`` 相同：四条 ``edge_mid_*`` 等分，列 0 在 -X，行 0 在 -Y。
+    高度不再用固定抓点：托盘 ``top``（顶面中心）加 ``layer * crate_height`` 是落点，
+    料箱 ``bottom``（底面中心）平移到该点，双手跟随当前抓持偏移。
+
+    默认 ``body_tracking``：每一段带上当前身体位姿，发送时切 ``BODY_TRACKING``，腰保持现状。
+
+    params:
+        object_prim_path / object_key: 托盘根 prim（其下要有 ``top`` 与四条边中线）。
+        crate_object_prim_path / crate_object_key: 正在抱的料箱（其下要有 ``bottom``）。
+            缺省用任务 ``active_object``。
+        layout / slot: 与导航相同，``slot`` 必填 ``[col, row]``。
+        layer: 从 0 起的层号，默认 0。沿 ``top`` 的 +Z 堆叠。
+        crate_height: 一层高度（米），默认 0.23。
+        place_clearance: 落点在 ``top + layer * crate_height`` 之上的释放余量（米），默认 0.0。
+        prepare_offset: 可选 ``[x, y, z]``（米，``motion_frame_id`` 系）。给出时先闭爪平移到
+            落点叠加该偏移的预放置点，再垂直下放到最终落点。
+        body_tracking: 默认 true。为 false 时不发身体目标。
+        spread_half / retreat_xyz / motion_frame_id / arm_movel_duration: 同 ``dual_arm.place``。
+    """
+    label = "dual_arm.place_on_pallet"
+    body_pose: Pose | None = None
+    body_frame_id: str | None = None
+    if bool(params.get("body_tracking", True)):
+        body_pose, body_frame_id = _hold_body_tracking_pose(ctx, label=label)
+    return _bimanual_place_stages(
+        ctx,
+        params,
+        label=label,
+        resolve_target=lambda motion_frame, left, right: _pallet_hand_mid_target(
+            ctx, params, motion_frame, left, right,
+        ),
+        warn_prefix="TaskQ dual_arm place_on_pallet timeout",
+        body_pose=body_pose,
+        body_frame_id=body_frame_id,
+    )
+
+
+def _body_tracking_pose_from_params(
+    params: Mapping[str, Any],
+    ctx: QueueRuntimeContext,
+) -> tuple[Pose | None, str | None]:
+    """身体目标。``body_upright`` 保留当前 xyz，只把朝向收回竖直朝前。"""
+    upright = bool(params.get("body_upright", False))
+    raw = params.get("body_position")
+    if not upright and raw is None:
+        return None, None
+    if upright and raw is not None:
+        raise ValueError(
+            "dual_arm.bimanual_align body_upright keeps the current body position; "
+            "do not also set body_position"
+        )
+
+    quat = params.get("body_orientation_xyzw", (0.0, 0.0, 0.0, 1.0))
+    if not isinstance(quat, (list, tuple)) or len(quat) != 4:
+        raise ValueError(
+            "dual_arm.bimanual_align body_orientation_xyzw must be [x, y, z, w]"
+        )
+    pose = Pose()
+    pose.orientation.x = float(quat[0])
+    pose.orientation.y = float(quat[1])
+    pose.orientation.z = float(quat[2])
+    pose.orientation.w = float(quat[3])
+
+    requested = str(params.get("body_frame_id") or "").strip()
+    if upright:
+        current = ctx.interface.get_body_current_pose()
+        if current is None:
+            raise RuntimeError(
+                "dual_arm.bimanual_align body_upright requires the current body pose "
+                "(/body_current_pose)"
+            )
+        reported = str(getattr(ctx.interface, "body_current_pose_frame_id", "") or "").strip()
+        if requested and reported and requested != reported:
+            raise ValueError(
+                "dual_arm.bimanual_align body_frame_id "
+                f"{requested!r} does not match current body pose frame {reported!r}"
+            )
+        pose.position.x = float(current.position.x)
+        pose.position.y = float(current.position.y)
+        pose.position.z = float(current.position.z)
+        frame = requested or reported or "base_footprint"
+    else:
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            raise ValueError(
+                "dual_arm.bimanual_align body_position must be [x, y, z] in body_frame_id"
+            )
+        pose.position.x = float(raw[0])
+        pose.position.y = float(raw[1])
+        pose.position.z = float(raw[2])
+        frame = requested or "base_footprint"
+    print(
+        f"[dual_arm.bimanual_align] BODY_TRACKING "
+        f"{'upright ' if upright else ''}"
+        f"pos=({pose.position.x:.3f},{pose.position.y:.3f},{pose.position.z:.3f}) "
+        f"frame={frame}"
+    )
+    return pose, frame
 
 
 def _optional_mid_axis(raw: Any, *, mid: float, delta: float, axis: str) -> float:
@@ -621,6 +1076,13 @@ def skill_bimanual_align(
         object_position_offset: 可选。与参考物体联用，按参考物体自身坐标系偏移。
         orientation_delta_rpy, min_abs_orientation_rpy, motion_frame_id,
         min_abs_delta_y / min_abs_delta_x / min_abs_delta_z, arm_movel_duration: 同前。
+        body_position: 可选 ``[x, y, z]``（米）。给出后与双臂目标同一条消息发送，
+            并切到 ``BODY_TRACKING``。
+        body_upright: 可选。为真时位置用当前身体位姿，朝向改成竖直、+X 朝前，
+            不把躯干拉到全零关节的固定点。
+        body_orientation_xyzw: 可选四元数。``body_position`` 缺省为单位姿态；
+            ``body_upright`` 默认也是单位姿态。
+        body_frame_id: 身体位姿坐标系。``body_upright`` 缺省沿用当前位姿的 frame。
     """
     label = "dual_arm.bimanual_align"
     iface = ctx.interface
@@ -663,9 +1125,10 @@ def skill_bimanual_align(
                 "(null 元素 = 当前中点+position_delta)，"
                 "unless reference_object_* or position_delta alone is provided",
             )
-        target_mid_x = _optional_mid_axis(ap[0], mid=mid_x, delta=ddx, axis="x")
-        target_mid_y = _optional_mid_axis(ap[1], mid=mid_y, delta=ddy, axis="y")
-        target_mid_z = _optional_mid_axis(ap[2], mid=mid_z, delta=ddz, axis="z")
+        else:
+            target_mid_x = _optional_mid_axis(ap[0], mid=mid_x, delta=ddx, axis="x")
+            target_mid_y = _optional_mid_axis(ap[1], mid=mid_y, delta=ddy, axis="y")
+            target_mid_z = _optional_mid_axis(ap[2], mid=mid_z, delta=ddz, axis="z")
 
     try:
         min_abs = float(params.get("min_abs_delta_y", 1e-4))
@@ -695,10 +1158,21 @@ def skill_bimanual_align(
     except (TypeError, ValueError):
         min_abs_ori = 1e-4
     has_ori = max(abs(dr), abs(dp), abs(dyaw)) >= min_abs_ori
+    square_yaw = bool(params.get("square_yaw", False))
+    yaw_corr = 0.0
+    if square_yaw:
+        vx = float(l0.position.x) - float(r0.position.x)
+        vy = float(l0.position.y) - float(r0.position.y)
+        if vy > 0.2:
+            cur_yaw = math.atan2(-vx, vy)
+            raw_corr = max(-0.35, min(0.35, -cur_yaw))
+            if abs(raw_corr) >= 0.015:
+                yaw_corr = raw_corr
     move_x = abs(delta_x) >= min_abs_x
     move_y = abs(delta_y) >= min_abs
     move_z = abs(delta_z) >= min_abs_z
-    if not (move_y or move_x or move_z or has_ori):
+    body_pose, body_frame_id = _body_tracking_pose_from_params(params, ctx)
+    if not (move_y or move_x or move_z or has_ori or abs(yaw_corr) >= 1e-6 or body_pose is not None):
         return [], ExecutionMeta(
             send_mode=_dual_mode(ctx),
             frame_id=motion_frame,
@@ -723,6 +1197,20 @@ def skill_bimanual_align(
     if move_z:
         l1.position.z += delta_z
         r1.position.z += delta_z
+    if abs(yaw_corr) >= 1e-6:
+        c = math.cos(yaw_corr)
+        s = math.sin(yaw_corr)
+        mx = (l1.position.x + r1.position.x) * 0.5
+        my = (l1.position.y + r1.position.y) * 0.5
+        for p in (l1, r1):
+            rx = p.position.x - mx
+            ry = p.position.y - my
+            p.position.x = mx + c * rx - s * ry
+            p.position.y = my + s * rx + c * ry
+        q_yaw = quat_normalize(euler_rpy_to_quat_xyzw(0.0, 0.0, yaw_corr))
+        set_pose_quat_xyzw(l1, quat_normalize(quat_multiply(q_yaw, pose_quat_xyzw(l1))))
+        set_pose_quat_xyzw(r1, quat_normalize(quat_multiply(q_yaw, pose_quat_xyzw(r1))))
+        print(f"[{label}] square_yaw={math.degrees(yaw_corr):+.1f}deg")
     if has_ori:
         qd = quat_normalize(euler_rpy_to_quat_xyzw(dr, dp, dyaw))
         ql = quat_normalize(quat_multiply(qd, pose_quat_xyzw(l1)))
@@ -740,6 +1228,8 @@ def skill_bimanual_align(
             right=ArmTarget(pose=r1, gripper=g_cmd),
             frame_id=fid,
             skip_gripper_command=True,
+            body_pose=body_pose,
+            body_frame_id=body_frame_id,
         ),
     ]
     return stages, ExecutionMeta(
@@ -783,6 +1273,22 @@ def skill_carry(ctx: QueueRuntimeContext, _params: Mapping[str, Any]) -> tuple[l
     )
 
 
+def _prepare_parallel_pick_binding(
+    raw: Mapping[str, Any],
+    ctx: QueueRuntimeContext,
+) -> tuple[dict[str, Any], str, tuple[float, float, float]]:
+    binding = dict(raw)
+    if not str(binding.get("object_key") or "").strip() and ctx.active_object:
+        binding["object_key"] = str(ctx.active_object).strip()
+    prim, off = resolve_pick_object_binding(
+        binding,
+        objects=ctx.objects,
+        active_object=ctx.active_object,
+        cache=ctx.grasp_offset_cache,
+    )
+    return binding, prim, off
+
+
 def skill_parallel_pick(
     ctx: QueueRuntimeContext, params: Mapping[str, Any]
 ) -> tuple[list[StageTarget], ExecutionMeta]:
@@ -791,18 +1297,8 @@ def skill_parallel_pick(
     right_raw = params.get("right_pick")
     if not isinstance(left_raw, Mapping) or not isinstance(right_raw, Mapping):
         raise ValueError("dual_arm.parallel_pick requires left_pick and right_pick mappings")
-    left_prim, left_off = resolve_pick_object_binding(
-        left_raw,
-        objects=ctx.objects,
-        active_object=ctx.active_object,
-        cache=ctx.grasp_offset_cache,
-    )
-    right_prim, right_off = resolve_pick_object_binding(
-        right_raw,
-        objects=ctx.objects,
-        active_object=ctx.active_object,
-        cache=ctx.grasp_offset_cache,
-    )
+    left_binding, left_prim, left_off = _prepare_parallel_pick_binding(left_raw, ctx)
+    right_binding, right_prim, right_off = _prepare_parallel_pick_binding(right_raw, ctx)
     exec_l = _pick_execution_frame_id(ctx, cfg.left_pick.motion_frame_id)
     exec_r = _pick_execution_frame_id(ctx, cfg.right_pick.motion_frame_id)
     if exec_l != exec_r:
@@ -819,18 +1315,84 @@ def skill_parallel_pick(
     if movel is None:
         movel = cfg.right_pick.arm_movel_duration
     _apply_arm_movel_duration(ctx, duration=movel, label="dual_arm.parallel_pick")
-    target_poses = _resolve_parallel_pick_target_poses(
+
+    use_left_tip = resolve_ee_tip_pair(ctx, "left") is not None
+    use_right_tip = resolve_ee_tip_pair(ctx, "right") is not None
+    left_ee_ori_override: tuple[float, float, float, float] | None = None
+    right_ee_ori_override: tuple[float, float, float, float] | None = None
+
+    if use_left_tip and use_right_tip:
+        target_poses: dict[str, Any] = {"left_prim": left_prim, "right_prim": right_prim}
+    else:
+        target_poses = _resolve_parallel_pick_target_poses(
+            ctx,
+            cfg,
+            execution_frame_id=exec_f,
+            tf_timeout=tf_timeout,
+            left_prim=left_prim,
+            left_offset=left_off,
+            right_prim=right_prim,
+            right_offset=right_off,
+        )
+
+    for side, use_tip, raw, arm_cfg, binding, prim, off in (
+        ("left", use_left_tip, left_raw, cfg.left_pick, left_binding, left_prim, left_off),
+        ("right", use_right_tip, right_raw, cfg.right_pick, right_binding, right_prim, right_off),
+    ):
+        if not use_tip:
+            continue
+        ee_base = (
+            arm_cfg.ee_base_orientation
+            if "ee_base_orientation" in raw
+            else (0.0, 0.0, 0.0, 1.0)
+        )
+        tip_pose, tip_q, tip_exec_f, tip_src = _resolve_ee_tip_handle_target(
+            ctx=ctx,
+            binding_params=binding,
+            object_prim_path=prim,
+            object_position_offset=off,
+            motion_frame_id=arm_cfg.motion_frame_id,
+            tf_lookup_timeout=tf_timeout,
+            ee_base_orientation=ee_base,
+            label="dual_arm.parallel_pick",
+        )
+        target_poses[side] = tip_pose
+        target_poses[f"{side}_orient"] = tip_pose
+        if side == "left":
+            left_ee_ori_override = tip_q
+        else:
+            right_ee_ori_override = tip_q
+        print(
+            f"[dual_arm.parallel_pick] ee_tip side={side} src={tip_src} "
+            f"grasp=({float(tip_pose.position.x):.4f},{float(tip_pose.position.y):.4f},"
+            f"{float(tip_pose.position.z):.4f}) frame={tip_exec_f}"
+        )
+
+    ctx.parallel_pick_target_poses = dict(target_poses)
+    stages = _parallel_pick_full_stages(
         ctx,
         cfg,
-        execution_frame_id=exec_f,
-        tf_timeout=tf_timeout,
-        left_prim=left_prim,
-        left_offset=left_off,
-        right_prim=right_prim,
-        right_offset=right_off,
+        target_poses,
+        left_ee_orientation_override=left_ee_ori_override,
+        right_ee_orientation_override=right_ee_ori_override,
+        stagger_gripper_close=bool(params.get("stagger_gripper_close", False)),
     )
-    ctx.parallel_pick_target_poses = dict(target_poses)
-    stages = _parallel_pick_full_stages(ctx, cfg, target_poses)
+    if use_left_tip or use_right_tip:
+        stages = _stages_in_command_ee_frame(
+            ctx,
+            stages,
+            arm_side=ArmSide.LEFT,
+            arm_sides=(ArmSide.LEFT, ArmSide.RIGHT),
+            ee_target_frame=None,
+            ee_command_frame=None,
+            tf_lookup_timeout=tf_timeout,
+            label="dual_arm.parallel_pick",
+        )
+        if ctx.use_stamped:
+            for st in stages:
+                if st.frame_id is None:
+                    st.frame_id = exec_f
+
     ctx.gripper_for_return_home = ctx.gripper_closed
     return stages, ExecutionMeta(
         send_mode=_dual_mode(ctx),
@@ -949,6 +1511,7 @@ def register_dual_arm_skills() -> None:
     register_skill("dual_arm.parallel_pick", skill_parallel_pick)
     register_skill("dual_arm.bimanual_align", skill_bimanual_align)
     register_skill("dual_arm.place", skill_place)
+    register_skill("dual_arm.place_on_pallet", skill_place_on_pallet)
     register_skill("dual_arm.handover", skill_handover_sync)
     register_skill("dual_arm.goto_cache_pose", skill_goto_cache_pose)
 

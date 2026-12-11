@@ -1,0 +1,380 @@
+"""Kinematic bindings and multi-pallet routing scheduler for crate streams."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from robot_action_composer.task_runtime.stream.models import (
+    ItemState,
+    PalletOccupancy,
+    PalletZoneSpec,
+    StreamConfig,
+    StreamJob,
+    WorldSnapshot,
+)
+
+# Verified W2 torso postures indexed by target crate layer (0 = pallet top, 3 = 4th layer).
+_LAYER_BODY_POSITIONS: dict[int, list[float]] = {
+    0: [-1.3, -2.6, -1.3, 0.0],
+    1: [-1.0, -2.0, -1.0, 0.0],
+    2: [-0.65, -1.3, -0.65, 0.0],
+    3: [-0.3, -0.6, -0.35, 0.0],
+}
+
+_RETRACT_LEFT_ARM: list[float] = [-0.638, 1.528, 1.562, -1.680, 0.0, -0.787, 0.0]
+_RETRACT_RIGHT_ARM: list[float] = [0.638, 1.528, -1.562, -1.680, 0.0, -0.787, 0.0]
+
+# Exact Y-mirror verified in Motrix FK (link7 = [0.1597, ±0.5398, 1.2807]).
+_PRE_PICK_RIGHT_ARM: list[float] = [0.55, 1.0266, -0.8165, -1.8487, 0.9908, -0.5437, 0.4515]
+_PRE_PICK_LEFT_ARM: list[float] = [-0.55, 1.0266, 0.8165, -1.8487, -0.9908, -0.5437, -0.4515]
+
+
+def _body_positions_for_layer(layer: int) -> list[float]:
+    clamped = max(0, min(int(layer), 3))
+    return list(_LAYER_BODY_POSITIONS[clamped])
+
+
+def compute_bimanual_crate_pick_binding(
+    *,
+    pick_side: str,
+    pick_slot: tuple[int, int],
+    source_layout: tuple[int, int],
+    pick_layer: int,
+    place_side: str,
+    place_slot: tuple[int, int],
+    place_layer: int,
+    item_key: str,
+    source_object_key: str,
+    sink_object_key: str,
+    source_layout_str: str,
+    sink_layout_str: str,
+    item_height: float,
+    adjacent_occupied: bool = True,
+    sink_layout: tuple[int, int] = (2, 2),
+    place_adjacent_occupied: bool = False,
+    place_via_waypoints: list[list[float]] | tuple[tuple[float, ...], ...] | None = None,
+) -> dict[str, Any]:
+    """Compute side- and slot-aware kinematic parameters for a single crate transfer job."""
+    cols, _rows = source_layout
+    col, _row = pick_slot
+    needs_lateral_pull = bool(adjacent_occupied)
+    can_bimanual_pick = not needs_lateral_pull
+    pull_mag = 0.16 if needs_lateral_pull else 0.0
+
+    if pick_side == "+y":
+        pick_ee_ori = [0.0, 0.0, 0.0, 1.0]
+        # Facing -Y: world -X is robot right (-Y_b, handle_02); world +X is robot left (+Y_b, handle_01).
+        arm_spec = {
+            "right": {
+                "grasp_id": "handle_02",
+                "offset": [-0.011, 0.0, 0.0],
+                "prepare": [-0.10, 0.0, 0.08],
+                "pull_delta": [0.0, -pull_mag, 0.0],
+            },
+            "left": {
+                "grasp_id": "handle_01",
+                "offset": [0.011, 0.0, 0.0],
+                "prepare": [0.10, 0.0, 0.08],
+                "pull_delta": [0.0, pull_mag, 0.0],
+            },
+        }
+        first_arm = "left" if col >= max(1, cols - 1) and cols > 1 else "right"
+    elif pick_side == "-y":
+        # Facing +Y: rotated 180 deg in Z; handle_01 sits on robot right (-Y_b), handle_02 on left (+Y_b).
+        pick_ee_ori = [0.0, 0.0, 1.0, 0.0]
+        arm_spec = {
+            "right": {
+                "grasp_id": "handle_01",
+                "offset": [0.011, 0.0, 0.0],
+                "prepare": [-0.10, 0.0, 0.08],
+                "pull_delta": [0.0, -pull_mag, 0.0],
+            },
+            "left": {
+                "grasp_id": "handle_02",
+                "offset": [-0.011, 0.0, 0.0],
+                "prepare": [0.10, 0.0, 0.08],
+                "pull_delta": [0.0, pull_mag, 0.0],
+            },
+        }
+        first_arm = "right" if col >= max(1, cols - 1) and cols > 1 else "left"
+    else:
+        raise ValueError(f"Unsupported crate pick_side={pick_side!r}; expected '+y' or '-y'")
+
+    second_arm = "left" if first_arm == "right" else "right"
+    first = arm_spec[first_arm]
+    second = arm_spec[second_arm]
+
+    sink_cols = int(sink_layout[0])
+    place_col = int(place_slot[0])
+    if place_side == "-y":
+        place_outer = "right" if place_col >= max(1, sink_cols - 1) and sink_cols > 1 else "left"
+    elif place_side == "+y":
+        place_outer = "left" if place_col >= max(1, sink_cols - 1) and sink_cols > 1 else "right"
+    else:
+        place_outer = ""
+    place_slide_active = bool(place_adjacent_occupied and place_outer)
+
+    return {
+        "item_key": item_key,
+        "source_object_key": source_object_key,
+        "sink_object_key": sink_object_key,
+        "source_layout": source_layout_str,
+        "sink_layout": sink_layout_str,
+        "crate_height": float(item_height),
+        "pick_side": pick_side,
+        "pick_slot": [int(pick_slot[0]), int(pick_slot[1])],
+        "pick_layer": int(pick_layer),
+        "place_side": place_side,
+        "place_slot": [int(place_slot[0]), int(place_slot[1])],
+        "place_layer": int(place_layer),
+        "place_adjacent_occupied": place_slide_active,
+        "place_slide_in_arm": place_outer if place_slide_active else "",
+        "place_slide_in_offset": 0.14 if place_slide_active else 0.0,
+        "place_lateral_offset": (0.10 if place_outer == "left" else -0.10) if place_slide_active else 0.0,
+        "pre_pick_body_positions": _body_positions_for_layer(pick_layer),
+        "pre_pick_left_arm_positions": (
+            list(_PRE_PICK_LEFT_ARM) if (can_bimanual_pick or first_arm == "left") else list(_RETRACT_LEFT_ARM)
+        ),
+        "pre_pick_right_arm_positions": (
+            list(_PRE_PICK_RIGHT_ARM) if (can_bimanual_pick or first_arm == "right") else list(_RETRACT_RIGHT_ARM)
+        ),
+        "pick_approach_distance": 0.45 if int(pick_layer) == 0 else 0.52,
+        "can_bimanual_pick": can_bimanual_pick,
+        "left_grasp_id": arm_spec["left"]["grasp_id"],
+        "left_object_offset": [math.copysign(0.0125, float(arm_spec["left"]["offset"][0])), 0.0, 0.0],
+        "left_prepare_offset": list(arm_spec["left"]["prepare"]),
+        "right_grasp_id": arm_spec["right"]["grasp_id"],
+        "right_object_offset": [math.copysign(0.0125, float(arm_spec["right"]["offset"][0])), 0.0, 0.0],
+        "right_prepare_offset": list(arm_spec["right"]["prepare"]),
+        "first_arm": first_arm,
+        "first_grasp_id": first["grasp_id"],
+        "first_object_offset": list(first["offset"]),
+        "first_prepare_offset": list(first["prepare"]),
+        "first_pull_delta": list(first["pull_delta"]),
+        "needs_lateral_pull": needs_lateral_pull,
+        "pick_ee_base_orientation": list(pick_ee_ori),
+        "enable_second_arm_commands": ["LEFT_ARM_ENABLE"] if first_arm == "right" else ["RIGHT_ARM_ENABLE"],
+        "second_arm": second_arm,
+        "second_grasp_id": second["grasp_id"],
+        "second_object_offset": list(second["offset"]),
+        "second_prepare_offset": [math.copysign(0.12, float(second["prepare"][0])), 0.0, 0.14],
+        "place_fold_waist_positions": _body_positions_for_layer(place_layer),
+        "place_via_waypoints": [list(float(v) for v in wp) for wp in (place_via_waypoints or ())],
+    }
+
+
+def _choose_approach_side(zone: PalletZoneSpec, slot: tuple[int, int]) -> str:
+    cols, rows = zone.layout
+    col, row = slot
+    preferred = "+y" if row >= rows - 1 else "-y"
+    if rows == 1:
+        preferred = zone.approach_sides[0]
+    if preferred in zone.approach_sides:
+        return preferred
+    # Fallback order: +y / -y matching configured sides.
+    for candidate in zone.approach_sides:
+        if candidate in ("+y", "-y"):
+            return candidate
+    del cols, col
+    return zone.approach_sides[0]
+
+
+class StreamScheduler:
+    """Stateless-per-tick scheduler choosing the next `(item, sink_slot)` job from live state."""
+
+    def __init__(self, config: StreamConfig) -> None:
+        self._config = config
+        self._rr_cursor = 0
+        self._cooldown_until: dict[str, int] = {}
+
+    def mark_failed(self, item_key: str, current_attempt_count: int) -> None:
+        cd = self._config.policy.failed_item_cooldown_jobs
+        if cd > 0:
+            self._cooldown_until[item_key] = current_attempt_count + cd
+
+    def clear_cooldown(self, item_key: str) -> None:
+        self._cooldown_until.pop(item_key, None)
+
+    def _eligible_sinks(
+        self,
+        snapshot: WorldSnapshot,
+        item: ItemState,
+    ) -> list[tuple[PalletOccupancy, tuple[int, int], int]]:
+        out: list[tuple[PalletOccupancy, tuple[int, int], int]] = []
+        for zone in self._config.sinks:
+            if zone.accept_categories is not None and item.category not in zone.accept_categories:
+                continue
+            occ = snapshot.pallets.get(zone.zone_id)
+            if occ is None:
+                continue
+            if self._config.world_flow.enabled and occ.count >= zone.effective_recycle_at:
+                continue
+            free = occ.next_free_slot_and_layer()
+            if free is not None:
+                out.append((occ, free[0], free[1]))
+        return out
+
+    def _select_sink(
+        self,
+        snapshot: WorldSnapshot,
+        item: ItemState,
+    ) -> tuple[PalletOccupancy, tuple[int, int], int] | None:
+        eligible = self._eligible_sinks(snapshot, item)
+        if not eligible:
+            return None
+        pol = self._config.policy
+        if pol.routing == "by_category":
+            mapped_zone = pol.category_map.get(item.category)
+            if mapped_zone:
+                for cand in eligible:
+                    if cand[0].geometry.zone.zone_id == mapped_zone:
+                        return cand
+        if pol.routing == "round_robin":
+            idx = self._rr_cursor % len(eligible)
+            self._rr_cursor += 1
+            return eligible[idx]
+        return eligible[0]
+
+    def _source_candidates(
+        self,
+        snapshot: WorldSnapshot,
+        attempt_counter: int,
+    ) -> list[tuple[PalletZoneSpec, PalletOccupancy, ItemState]]:
+        pol = self._config.policy
+        settled_max = self._config.items.settled_speed_max
+        candidates: list[tuple[PalletZoneSpec, PalletOccupancy, ItemState]] = []
+        for zone in self._config.sources:
+            occ = snapshot.pallets.get(zone.zone_id)
+            if occ is None:
+                continue
+            for item in occ.top_items():
+                if not item.upright or item.linear_speed > settled_max:
+                    continue
+                if self._cooldown_until.get(item.key, 0) > attempt_counter:
+                    continue
+                if item.slot is None or item.layer is None:
+                    continue
+                candidates.append((zone, occ, item))
+
+        def _sort_key(entry: tuple[PalletZoneSpec, PalletOccupancy, ItemState]) -> tuple[Any, ...]:
+            zone, _occ, item = entry
+            assert item.slot is not None and item.layer is not None
+            cols, rows = zone.layout
+            col, row = item.slot
+            if pol.pick_order == "nearest_top_layer":
+                dist = math.hypot(
+                    float(item.position[0]) - snapshot.robot_xy[0],
+                    float(item.position[1]) - snapshot.robot_xy[1],
+                )
+                return (-int(item.layer), dist, item.key)
+            # Default: top_layer_first -> higher layer first, +Y row before -Y row, -X col first.
+            row_pri = 0 if row == rows - 1 else 1
+            return (-int(item.layer), row_pri, col, item.key)
+
+        return sorted(candidates, key=_sort_key)
+
+    def next_job(
+        self,
+        snapshot: WorldSnapshot,
+        job_index: int,
+        *,
+        attempt_counter: int = 0,
+    ) -> StreamJob | None:
+        """Choose the next feasible `(item, destination)` job, or ``None`` if blocked/empty."""
+        for src_zone, src_occ, item in self._source_candidates(snapshot, attempt_counter):
+            sink_choice = self._select_sink(snapshot, item)
+            if sink_choice is None:
+                continue
+            sink_occ, place_slot, place_layer = sink_choice
+            sink_zone = sink_occ.geometry.zone
+            assert item.slot is not None and item.layer is not None
+            pick_slot = item.slot
+            pick_layer = item.layer
+            pick_side = _choose_approach_side(src_zone, pick_slot)
+            place_side = _choose_approach_side(sink_zone, place_slot)
+            if src_zone.layout[0] == 2:
+                adj_slot = (1 - pick_slot[0], pick_slot[1])
+                adjacent_occupied = len(src_occ.stacks.get(adj_slot) or []) > pick_layer
+            else:
+                adjacent_occupied = True
+
+            if sink_zone.layout[0] == 2:
+                place_adj_slot = (1 - place_slot[0], place_slot[1])
+                place_adjacent_occupied = len(sink_occ.stacks.get(place_adj_slot) or []) > place_layer
+            else:
+                place_adjacent_occupied = False
+
+            src_cx, src_cy = src_occ.geometry.frame.center
+            sink_cx, sink_cy = sink_occ.geometry.frame.center
+            aisle_x = min(float(src_cx), float(sink_cx)) - 1.65
+            if sink_cy > src_cy + 0.5:
+                if pick_side == "-y" and place_side == "-y":
+                    place_via_waypoints = [
+                        [aisle_x, float(src_cy) - 1.35, math.pi * 0.5],
+                        [aisle_x, float(src_cy) + 1.45, 0.0],
+                    ]
+                elif pick_side == "+y" and place_side == "+y":
+                    place_via_waypoints = [
+                        [aisle_x, float(sink_cy) - 1.35, math.pi * 0.5],
+                        [aisle_x, float(sink_cy) + 1.25, 0.0],
+                    ]
+                elif pick_side == "-y" and place_side == "+y":
+                    place_via_waypoints = [
+                        [aisle_x, float(src_cy) - 1.35, math.pi * 0.5],
+                        [aisle_x, float(sink_cy) + 1.25, 0.0],
+                    ]
+                else:
+                    place_via_waypoints = []
+            elif sink_cy < src_cy - 0.5:
+                if pick_side == "+y" and place_side == "+y":
+                    place_via_waypoints = [
+                        [aisle_x, float(src_cy) + 1.35, -math.pi * 0.5],
+                        [aisle_x, float(src_cy) - 1.45, 0.0],
+                    ]
+                elif pick_side == "-y" and place_side == "-y":
+                    place_via_waypoints = [
+                        [aisle_x, float(sink_cy) + 1.35, -math.pi * 0.5],
+                        [aisle_x, float(sink_cy) - 1.25, 0.0],
+                    ]
+                elif pick_side == "+y" and place_side == "-y":
+                    place_via_waypoints = [
+                        [aisle_x, float(src_cy) + 1.35, -math.pi * 0.5],
+                        [aisle_x, float(sink_cy) - 1.25, 0.0],
+                    ]
+                else:
+                    place_via_waypoints = []
+            else:
+                place_via_waypoints = []
+
+            bindings = compute_bimanual_crate_pick_binding(
+                pick_side=pick_side,
+                pick_slot=pick_slot,
+                source_layout=src_zone.layout,
+                pick_layer=pick_layer,
+                place_side=place_side,
+                place_slot=place_slot,
+                place_layer=place_layer,
+                item_key=item.key,
+                source_object_key=src_zone.object_key,
+                sink_object_key=sink_zone.object_key,
+                source_layout_str=src_zone.layout_str,
+                sink_layout_str=sink_zone.layout_str,
+                item_height=self._config.items.item_height,
+                adjacent_occupied=adjacent_occupied,
+                sink_layout=sink_zone.layout,
+                place_adjacent_occupied=place_adjacent_occupied,
+                place_via_waypoints=place_via_waypoints,
+            )
+            return StreamJob(
+                job_index=int(job_index),
+                item=item,
+                source_zone=src_zone,
+                sink_zone=sink_zone,
+                pick_slot=pick_slot,
+                pick_layer=pick_layer,
+                place_slot=place_slot,
+                place_layer=place_layer,
+                bindings=bindings,
+            )
+        return None

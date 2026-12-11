@@ -1,0 +1,321 @@
+"""Managed standalone FaSim-Isaac subprocess launcher for single-terminal workflow."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+import tomllib
+from typing import TextIO
+
+from robot_action_composer.sim_backend.isaac import probe_isaac_sim
+
+
+def _read_isaac_root_from_fa_env(directory: Path) -> Path | None:
+    root_val: str | None = None
+    for filename in (".fa-env.toml", ".fa-env.local.toml"):
+        cfg_path = directory / filename
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        fasim = data.get("fasim")
+        if isinstance(fasim, dict):
+            raw = fasim.get("isaac_root")
+            if isinstance(raw, str) and raw.strip():
+                root_val = raw.strip()
+    if not root_val:
+        return None
+    return Path(root_val).expanduser()
+
+
+def find_fasim_isaac_root() -> Path:
+    """Locate the ``FaSim-Isaac`` repository root containing ``tools/launch_scene.sh``."""
+    candidates: list[Path] = []
+
+    env_root = os.environ.get("FASIM_ISAAC_ROOT", "").strip()
+    if env_root:
+        candidates.append(Path(env_root).expanduser())
+
+    for base in (Path.cwd(), Path(__file__).resolve()):
+        for parent in (base, *base.parents):
+            cand = _read_isaac_root_from_fa_env(parent)
+            if cand is not None:
+                candidates.append(cand)
+            sibling = parent / "FaSim-Isaac"
+            if sibling.is_dir():
+                candidates.append(sibling)
+
+    candidates.append(Path.home() / "libraries" / "FaSim-Isaac")
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            resolved = cand
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if (resolved / "tools" / "launch_scene.sh").is_file():
+            return resolved
+
+    raise FileNotFoundError(
+        "Could not locate 'FaSim-Isaac' (expected tools/launch_scene.sh). "
+        "Configure it with './init.sh fasim-isaac' in lerobot_ros2 or set FASIM_ISAAC_ROOT."
+    )
+
+
+def find_fasim_isaac_runner() -> Path:
+    """Return path to ``FaSim-Isaac/tools/launch_scene.sh``."""
+    return find_fasim_isaac_root() / "tools" / "launch_scene.sh"
+
+
+def _default_log_path() -> Path:
+    dom = os.environ.get("ROS_DOMAIN_ID", "0").strip() or "0"
+    return Path(f"/tmp/rac_fasim_isaac_d{dom}_{os.getpid()}.log")
+
+
+def _default_ready_path() -> Path:
+    dom = os.environ.get("ROS_DOMAIN_ID", "0").strip() or "0"
+    return Path(f"/tmp/rac_fasim_isaac_ready_d{dom}_{os.getpid()}.json")
+
+
+def _tail_text(path: Path, max_lines: int = 30) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+    except OSError:
+        return ""
+
+
+def _wait_for_joint_states(*, timeout_sec: float = 15.0) -> bool:
+    import rclpy
+    from sensor_msgs.msg import JointState
+
+    if not rclpy.ok():
+        rclpy.init()
+
+    node = rclpy.create_node("rac_isaac_joint_states_probe")
+    received = False
+
+    def _on_msg(_msg: JointState) -> None:
+        nonlocal received
+        received = True
+
+    sub = node.create_subscription(JointState, "/joint_states", _on_msg, 10)
+    try:
+        deadline = time.monotonic() + max(0.2, float(timeout_sec))
+        while time.monotonic() < deadline and not received:
+            rclpy.spin_once(node, timeout_sec=0.1)
+        return received
+    finally:
+        node.destroy_subscription(sub)
+        node.destroy_node()
+
+
+class ManagedIsaacProcess:
+    """Spawn ``FaSim-Isaac/tools/launch_scene.sh --usd ...`` and wait until ROS 2 is ready."""
+
+    def __init__(
+        self,
+        *,
+        usd_path: Path | str,
+        headless: bool = False,
+        physics: str | None = None,
+        startup_timeout_sec: float = 240.0,
+        keep_alive: bool = False,
+    ) -> None:
+        self.usd_path = Path(usd_path).expanduser().resolve()
+        if not self.usd_path.is_file():
+            raise FileNotFoundError(f"USD scene not found: {self.usd_path}")
+
+        self.headless = bool(headless)
+        self.physics = str(physics).strip().lower() if physics else None
+        self.keep_alive = bool(keep_alive)
+        self._proc: subprocess.Popen | None = None
+        self._log_file: TextIO | None = None
+        self._runner_pid: int | None = None
+        self.log_path: Path = _default_log_path()
+        self.ready_file: Path = _default_ready_path()
+        self.ready_file.unlink(missing_ok=True)
+
+        runner = find_fasim_isaac_runner()
+        cmd: list[str] = [
+            str(runner),
+            "--usd",
+            str(self.usd_path),
+            "--ready-file",
+            str(self.ready_file),
+        ]
+        if self.headless:
+            cmd.append("--headless")
+        if self.physics:
+            cmd.extend(["--physics", self.physics])
+
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_file = open(self.log_path, "w", encoding="utf-8", buffering=1)
+        print(
+            f"[Isaac] launching: {' '.join(cmd)} (log={self.log_path})",
+            flush=True,
+        )
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.usd_path.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=self._log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            self._wait_ready(timeout_sec=startup_timeout_sec)
+        except Exception:
+            self.close(force=True)
+            raise
+
+    def _check_alive(self) -> None:
+        if self._proc is not None and self._proc.poll() is not None:
+            tail = _tail_text(self.log_path)
+            raise RuntimeError(
+                f"FaSim-Isaac exited early (code={self._proc.returncode}). "
+                f"Log: {self.log_path}\n{tail}"
+            )
+
+    def _wait_ready(self, *, timeout_sec: float) -> None:
+        from robot_action_composer.hardware_detection import read_robot_description_from_ros
+
+        deadline = time.monotonic() + max(10.0, float(timeout_sec))
+
+        # Stage 1: Wait for launch_scene.py ready-file (stage opened + timeline playing)
+        while True:
+            self._check_alive()
+            if self.ready_file.is_file():
+                try:
+                    data = json.loads(self.ready_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    data = None
+                if isinstance(data, dict):
+                    status = data.get("status")
+                    if status == "error":
+                        err = data.get("error") or "unknown error"
+                        tail = _tail_text(self.log_path)
+                        raise RuntimeError(
+                            f"FaSim-Isaac failed during startup: {err}. "
+                            f"Log: {self.log_path}\n{tail}"
+                        )
+                    if status == "playing":
+                        pid_val = data.get("pid")
+                        if isinstance(pid_val, int) and pid_val > 0:
+                            self._runner_pid = pid_val
+                        break
+            if time.monotonic() >= deadline:
+                tail = _tail_text(self.log_path)
+                raise TimeoutError(
+                    f"Timed out after {timeout_sec:.1f}s waiting for Isaac Sim ready file "
+                    f"at {self.ready_file}. Log: {self.log_path}\n{tail}"
+                )
+            time.sleep(0.25)
+
+        # Stage 2: Wait for ROS 2 sim_control service + /robot_description
+        while True:
+            self._check_alive()
+            if probe_isaac_sim(timeout_sec=0.5):
+                try:
+                    desc = read_robot_description_from_ros(timeout_sec=1.5)
+                    if desc.strip():
+                        break
+                except Exception:
+                    pass
+            if time.monotonic() >= deadline:
+                tail = _tail_text(self.log_path)
+                raise TimeoutError(
+                    f"Timed out after {timeout_sec:.1f}s waiting for Isaac Sim ROS 2 "
+                    f"services / robot_description. Log: {self.log_path}\n{tail}"
+                )
+            time.sleep(0.25)
+
+        # Stage 3: Wait briefly for /joint_states so in-process controllers finish activating
+        remaining = max(0.5, deadline - time.monotonic())
+        js_timeout = min(25.0, remaining)
+        if not _wait_for_joint_states(timeout_sec=js_timeout):
+            print(
+                f"[Isaac] WARN: /joint_states not seen within {js_timeout:.1f}s; continuing anyway",
+                flush=True,
+            )
+
+        print(
+            f"[Isaac] ready (pid={self._runner_pid or (self._proc.pid if self._proc else '?')})",
+            flush=True,
+        )
+
+    def close(self, *, force: bool = False) -> None:
+        proc = self._proc
+        log_file = self._log_file
+        runner_pid = self._runner_pid
+
+        if self.keep_alive and not force:
+            pid_display = runner_pid or (proc.pid if proc is not None else "?")
+            print(
+                f"[Isaac] --keep-sim enabled; leaving Isaac Sim running "
+                f"(pid={pid_display}, log={self.log_path})",
+                flush=True,
+            )
+            if log_file is not None:
+                self._log_file = None
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+            return
+
+        self._proc = None
+        self._log_file = None
+        if proc is not None and proc.poll() is None:
+            sent_graceful = False
+            if runner_pid is not None and runner_pid > 0:
+                try:
+                    os.kill(runner_pid, signal.SIGTERM)
+                    sent_graceful = True
+                except (ProcessLookupError, PermissionError, OSError):
+                    sent_graceful = False
+            if not sent_graceful:
+                try:
+                    os.killpg(proc.pid, signal.SIGINT)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+
+            try:
+                proc.wait(timeout=15.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    proc.wait(timeout=4.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+        try:
+            self.ready_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+        if log_file is not None:
+            try:
+                log_file.close()
+            except Exception:
+                pass

@@ -1,0 +1,422 @@
+"""Data models and YAML schema parser for streaming pallet/crate orchestration."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from robot_action_composer.sim_backend.base import QuatXyzw, Vec3
+from robot_action_composer.task_runtime.object_binding import deep_merge_dicts
+from robot_action_composer.task_runtime.pallet_grid import (
+    PalletFrame,
+    parse_approach_side,
+    parse_layout,
+)
+
+
+@dataclass(frozen=True)
+class ItemPoolSpec:
+    """Configuration for discovering and classifying manipulable items in the world."""
+
+    prim_prefix: str = ""
+    explicit_items: tuple[dict[str, Any], ...] = ()
+    name_pattern: str = "*"
+    grasps: dict[str, str] = field(default_factory=dict)
+    category_rules: dict[str, str] = field(default_factory=dict)
+    item_height: float = 0.23
+    upright_cos_min: float = 0.85
+    settled_speed_max: float = 0.05
+
+
+@dataclass(frozen=True)
+class PalletZoneSpec:
+    """One pallet source or sink zone participating in streaming orchestration."""
+
+    zone_id: str
+    object_key: str
+    role: Literal["source", "sink"]
+    layout: tuple[int, int] = (2, 2)
+    max_layers: int = 4
+    approach_sides: tuple[str, ...] = ("+y", "-y")
+    accept_categories: tuple[str, ...] | None = None
+    safety_radius_m: float = 1.45
+    recycle_at_count: int | None = None
+    replenish_below_count: int = 0
+    replenish_layers: int = 1
+    slot_order: tuple[tuple[int, int], ...] | None = None
+    grid_margin_m: float = 0.12
+
+    @property
+    def layout_str(self) -> str:
+        return f"{self.layout[0]}x{self.layout[1]}"
+
+    @property
+    def capacity(self) -> int:
+        return int(self.layout[0]) * int(self.layout[1]) * int(self.max_layers)
+
+    @property
+    def effective_recycle_at(self) -> int:
+        if self.recycle_at_count is not None:
+            return int(self.recycle_at_count)
+        return self.capacity
+
+
+@dataclass(frozen=True)
+class RoutingPolicySpec:
+    """Scheduler routing, verification, cooldown, and idle policy."""
+
+    pick_order: str = "top_layer_first"
+    routing: str = "fill_first"
+    category_map: dict[str, str] = field(default_factory=dict)
+    max_jobs: int | None = None
+    max_consecutive_failures: int = 3
+    verify_placement: bool = True
+    verify_tol_xy: float = 0.18
+    verify_tol_z: float = 0.12
+    idle_poll_s: float = 0.5
+    max_idle_s: float | None = None
+    park_pose_world: Vec3 | None = None
+    failed_item_cooldown_jobs: int = 3
+
+
+@dataclass(frozen=True)
+class WorldFlowSpec:
+    """Simulation-side object pool recycling and pallet replenishment settings."""
+
+    enabled: bool = False
+    parking_origin: Vec3 = (7.5, 8.0, 0.02)
+    parking_spacing: tuple[float, float] = (0.9, 0.7)
+    parking_cols: int = 4
+    replenish_jitter_xy: float = 0.0
+    settle_seconds: float = 0.15
+
+
+@dataclass(frozen=True)
+class JudgePolicySpec:
+    """Thresholds and runtime behavior for per-phase/per-job Stream Judge checks."""
+
+    enabled: bool = True
+    fail_fast_on_phase_fail: bool = False
+    disturbance_warn_xy_m: float = 0.015
+    disturbance_fail_xy_m: float = 0.035
+    disturbance_warn_z_m: float = 0.010
+    disturbance_fail_z_m: float = 0.025
+    target_lift_min_m: float = 0.10
+    target_upright_cos_min: float = 0.85
+    grip_open_warn_min: float = 0.70
+    grip_open_fail_min: float = 0.35
+    spread_drag_warn_xy_m: float = 0.010
+    spread_drag_fail_xy_m: float = 0.025
+    place_tol_xy_m: float = 0.08
+    place_tol_z_m: float = 0.04
+    place_tilt_max_deg: float = 12.0
+    max_z_plunge_during_spread_m: float = 0.004
+    report_path: str | None = None
+
+
+@dataclass(frozen=True)
+class StreamConfig:
+    """Full parsed ``stream`` block for a streaming task."""
+
+    items: ItemPoolSpec
+    sources: tuple[PalletZoneSpec, ...]
+    sinks: tuple[PalletZoneSpec, ...]
+    policy: RoutingPolicySpec
+    world_flow: WorldFlowSpec
+    judge: JudgePolicySpec = field(default_factory=JudgePolicySpec)
+
+
+@dataclass(frozen=True)
+class PalletGeometry:
+    """Static world frame & top height cached for one pallet prim."""
+
+    zone: PalletZoneSpec
+    prim_path: str
+    frame: PalletFrame
+    top_z: float
+
+
+@dataclass(frozen=True)
+class ItemState:
+    """Live observed pose and zone assignment for one item rigid body."""
+
+    key: str
+    prim_path: str
+    category: str
+    position: Vec3
+    orientation: QuatXyzw
+    linear_speed: float
+    upright: bool
+    zone_id: str | None = None
+    slot: tuple[int, int] | None = None
+    layer: int | None = None
+    in_parking: bool = False
+
+
+@dataclass(frozen=True)
+class PalletOccupancy:
+    """Occupancy snapshot of one pallet zone."""
+
+    geometry: PalletGeometry
+    stacks: dict[tuple[int, int], list[ItemState]]
+    robot_distance_m: float
+
+    def all_items(self) -> list[ItemState]:
+        out: list[ItemState] = []
+        for slot_items in self.stacks.values():
+            out.extend(slot_items)
+        return out
+
+    @property
+    def count(self) -> int:
+        return sum(len(v) for v in self.stacks.values())
+
+    def top_items(self) -> list[ItemState]:
+        tops: list[ItemState] = []
+        for slot_items in self.stacks.values():
+            if slot_items:
+                tops.append(slot_items[-1])
+        return tops
+
+    def ordered_slots(self) -> tuple[tuple[int, int], ...]:
+        zone = self.geometry.zone
+        if zone.slot_order:
+            return zone.slot_order
+        cols, rows = zone.layout
+        return tuple((c, r) for r in range(rows) for c in range(cols))
+
+    def next_free_slot_and_layer(self) -> tuple[tuple[int, int], int] | None:
+        zone = self.geometry.zone
+        slots = self.ordered_slots()
+        for layer in range(zone.max_layers):
+            for slot in slots:
+                stack = self.stacks.get(slot) or []
+                if len(stack) == layer:
+                    return slot, layer
+        return None
+
+
+@dataclass(frozen=True)
+class WorldSnapshot:
+    """Single point-in-time snapshot of robot, items, and pallet occupancy."""
+
+    robot_xy: tuple[float, float]
+    robot_yaw: float
+    items: dict[str, ItemState]
+    pallets: dict[str, PalletOccupancy]
+
+
+@dataclass(frozen=True)
+class StreamJob:
+    """Concrete transfer job emitted by :class:`StreamScheduler`."""
+
+    job_index: int
+    item: ItemState
+    source_zone: PalletZoneSpec
+    sink_zone: PalletZoneSpec
+    pick_slot: tuple[int, int]
+    pick_layer: int
+    place_slot: tuple[int, int]
+    place_layer: int
+    bindings: dict[str, Any]
+
+
+def _as_vec3(raw: Any, default: Vec3) -> Vec3:
+    if raw is None:
+        return default
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        raise ValueError(f"Expected length-3 [x, y, z], got {raw!r}")
+    return (float(raw[0]), float(raw[1]), float(raw[2]))
+
+
+def _as_vec2(raw: Any, default: tuple[float, float]) -> tuple[float, float]:
+    if raw is None:
+        return default
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError(f"Expected length-2 [x, y], got {raw!r}")
+    return (float(raw[0]), float(raw[1]))
+
+
+def _parse_slot_order(raw: Any, layout: tuple[int, int]) -> tuple[tuple[int, int], ...] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"slot_order must be a list of [col, row], got {raw!r}")
+    cols, rows = layout
+    out: list[tuple[int, int]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError(f"slot_order entry must be [col, row], got {item!r}")
+        c, r = int(item[0]), int(item[1])
+        if c < 0 or c >= cols or r < 0 or r >= rows:
+            raise ValueError(f"slot_order entry [{c}, {r}] out of bounds for {cols}x{rows}")
+        out.append((c, r))
+    return tuple(out)
+
+
+def _parse_zone(raw: Mapping[str, Any], *, role: Literal["source", "sink"]) -> PalletZoneSpec:
+    zone_id = str(raw.get("zone_id") or raw.get("object_key") or "").strip()
+    if not zone_id:
+        raise ValueError(f"stream.{role} entry requires 'zone_id' or 'object_key'")
+    object_key = str(raw.get("object_key") or zone_id).strip()
+    layout = parse_layout(str(raw.get("layout", "2x2")))
+    raw_sides = raw.get("approach_sides") or (("+y", "-y") if role == "source" else ("-y", "+y"))
+    if not isinstance(raw_sides, (list, tuple)) or not raw_sides:
+        raise ValueError(f"zone {zone_id!r} approach_sides must be a non-empty list")
+    sides = tuple(parse_approach_side(str(s)) for s in raw_sides)
+
+    raw_cats = raw.get("accept_categories")
+    accept_cats = (
+        tuple(str(c).strip() for c in raw_cats if str(c).strip())
+        if isinstance(raw_cats, (list, tuple))
+        else None
+    )
+    max_layers = int(raw.get("max_layers", 4 if role == "source" else 1))
+    if max_layers < 1:
+        raise ValueError(f"zone {zone_id!r} max_layers must be >= 1, got {max_layers}")
+    recycle_raw = raw.get("recycle_at_count")
+    recycle_at = int(recycle_raw) if recycle_raw is not None else None
+    return PalletZoneSpec(
+        zone_id=zone_id,
+        object_key=object_key,
+        role=role,
+        layout=layout,
+        max_layers=max_layers,
+        approach_sides=sides,
+        accept_categories=accept_cats,
+        safety_radius_m=float(raw.get("safety_radius_m", 1.45)),
+        recycle_at_count=recycle_at,
+        replenish_below_count=int(raw.get("replenish_below_count", 0)),
+        replenish_layers=int(raw.get("replenish_layers", 1)),
+        slot_order=_parse_slot_order(raw.get("slot_order"), layout),
+        grid_margin_m=float(raw.get("grid_margin_m", 0.12)),
+    )
+
+
+def parse_stream_config(
+    task_entry: Mapping[str, Any],
+    *,
+    scene: str | None = None,
+    max_jobs_override: int | None = None,
+) -> StreamConfig:
+    """Parse & validate ``stream`` config with optional ``scene_presets.<scene>.stream`` overlay."""
+    base_stream = task_entry.get("stream")
+    if not isinstance(base_stream, Mapping):
+        raise ValueError("Task entry does not define a 'stream' mapping")
+    merged: dict[str, Any] = dict(base_stream)
+    if scene:
+        presets = task_entry.get("scene_presets") or {}
+        if isinstance(presets, Mapping):
+            sc = presets.get(scene)
+            if isinstance(sc, Mapping) and isinstance(sc.get("stream"), Mapping):
+                merged = deep_merge_dicts(merged, sc["stream"])
+
+    raw_items = merged.get("items") or {}
+    if not isinstance(raw_items, Mapping):
+        raise ValueError("stream.items must be a mapping")
+    explicit_raw = raw_items.get("explicit_items") or ()
+    explicit_items = tuple(dict(x) for x in explicit_raw if isinstance(x, Mapping))
+    grasps_raw = raw_items.get("grasps") or {}
+    cat_raw = raw_items.get("category_rules") or {}
+    items = ItemPoolSpec(
+        prim_prefix=str(raw_items.get("prim_prefix") or "").strip(),
+        explicit_items=explicit_items,
+        name_pattern=str(raw_items.get("name_pattern") or "*").strip() or "*",
+        grasps={str(k).strip(): str(v).strip() for k, v in grasps_raw.items() if str(k).strip()},
+        category_rules={str(k): str(v) for k, v in cat_raw.items()},
+        item_height=float(raw_items.get("item_height", 0.23)),
+        upright_cos_min=float(raw_items.get("upright_cos_min", 0.85)),
+        settled_speed_max=float(raw_items.get("settled_speed_max", 0.05)),
+    )
+    if not items.prim_prefix and not items.explicit_items:
+        raise ValueError("stream.items requires 'prim_prefix' or 'explicit_items'")
+
+    raw_sources = merged.get("sources") or ()
+    raw_sinks = merged.get("sinks") or ()
+    sources = tuple(_parse_zone(s, role="source") for s in raw_sources if isinstance(s, Mapping))
+    sinks = tuple(_parse_zone(s, role="sink") for s in raw_sinks if isinstance(s, Mapping))
+    if not sources:
+        raise ValueError("stream requires at least one entry in 'sources'")
+    if not sinks:
+        raise ValueError("stream requires at least one entry in 'sinks'")
+
+    seen_zone_ids: set[str] = set()
+    for z in (*sources, *sinks):
+        if z.zone_id in seen_zone_ids:
+            raise ValueError(f"Duplicate stream zone_id: {z.zone_id!r}")
+        seen_zone_ids.add(z.zone_id)
+
+    raw_policy = merged.get("policy") or {}
+    if not isinstance(raw_policy, Mapping):
+        raise ValueError("stream.policy must be a mapping")
+    raw_max_jobs = raw_policy.get("max_jobs")
+    max_jobs = int(raw_max_jobs) if raw_max_jobs is not None else None
+    if max_jobs_override is not None:
+        override_val = int(max_jobs_override)
+        max_jobs = override_val if override_val > 0 else None
+    raw_max_idle = raw_policy.get("max_idle_s")
+    max_idle_s = float(raw_max_idle) if raw_max_idle is not None else None
+    park_raw = raw_policy.get("park_pose_world")
+    park_pose = _as_vec3(park_raw, (0.0, 0.0, 0.0)) if park_raw is not None else None
+    cat_map_raw = raw_policy.get("category_map") or {}
+    policy = RoutingPolicySpec(
+        pick_order=str(raw_policy.get("pick_order") or "top_layer_first").strip(),
+        routing=str(raw_policy.get("routing") or "fill_first").strip(),
+        category_map={str(k): str(v) for k, v in cat_map_raw.items()},
+        max_jobs=max_jobs,
+        max_consecutive_failures=max(1, int(raw_policy.get("max_consecutive_failures", 3))),
+        verify_placement=bool(raw_policy.get("verify_placement", True)),
+        verify_tol_xy=float(raw_policy.get("verify_tol_xy", 0.18)),
+        verify_tol_z=float(raw_policy.get("verify_tol_z", 0.12)),
+        idle_poll_s=max(0.05, float(raw_policy.get("idle_poll_s", 0.5))),
+        max_idle_s=max_idle_s,
+        park_pose_world=park_pose,
+        failed_item_cooldown_jobs=max(0, int(raw_policy.get("failed_item_cooldown_jobs", 3))),
+    )
+
+    raw_wf = merged.get("world_flow") or {}
+    if not isinstance(raw_wf, Mapping):
+        raise ValueError("stream.world_flow must be a mapping")
+    world_flow = WorldFlowSpec(
+        enabled=bool(raw_wf.get("enabled", False)),
+        parking_origin=_as_vec3(raw_wf.get("parking_origin"), (7.5, 8.0, 0.02)),
+        parking_spacing=_as_vec2(raw_wf.get("parking_spacing"), (0.9, 0.7)),
+        parking_cols=max(1, int(raw_wf.get("parking_cols", 4))),
+        replenish_jitter_xy=max(0.0, float(raw_wf.get("replenish_jitter_xy", 0.0))),
+        settle_seconds=max(0.0, float(raw_wf.get("settle_seconds", 0.15))),
+    )
+
+    raw_judge = merged.get("judge") or {}
+    if not isinstance(raw_judge, Mapping):
+        raise ValueError("stream.judge must be a mapping")
+    raw_report = raw_judge.get("report_path")
+    report_path = str(raw_report).strip() if raw_report is not None and str(raw_report).strip() else None
+    judge = JudgePolicySpec(
+        enabled=bool(raw_judge.get("enabled", True)),
+        fail_fast_on_phase_fail=bool(raw_judge.get("fail_fast_on_phase_fail", False)),
+        disturbance_warn_xy_m=max(0.0, float(raw_judge.get("disturbance_warn_xy_m", 0.015))),
+        disturbance_fail_xy_m=max(0.0, float(raw_judge.get("disturbance_fail_xy_m", 0.035))),
+        disturbance_warn_z_m=max(0.0, float(raw_judge.get("disturbance_warn_z_m", 0.010))),
+        disturbance_fail_z_m=max(0.0, float(raw_judge.get("disturbance_fail_z_m", 0.025))),
+        target_lift_min_m=max(0.0, float(raw_judge.get("target_lift_min_m", 0.10))),
+        target_upright_cos_min=float(raw_judge.get("target_upright_cos_min", 0.85)),
+        grip_open_warn_min=float(raw_judge.get("grip_open_warn_min", 0.70)),
+        grip_open_fail_min=float(raw_judge.get("grip_open_fail_min", 0.35)),
+        spread_drag_warn_xy_m=max(0.0, float(raw_judge.get("spread_drag_warn_xy_m", 0.010))),
+        spread_drag_fail_xy_m=max(0.0, float(raw_judge.get("spread_drag_fail_xy_m", 0.025))),
+        place_tol_xy_m=max(0.0, float(raw_judge.get("place_tol_xy_m", 0.08))),
+        place_tol_z_m=max(0.0, float(raw_judge.get("place_tol_z_m", 0.04))),
+        place_tilt_max_deg=max(0.0, float(raw_judge.get("place_tilt_max_deg", 12.0))),
+        max_z_plunge_during_spread_m=max(0.0, float(raw_judge.get("max_z_plunge_during_spread_m", 0.004))),
+        report_path=report_path,
+    )
+
+    return StreamConfig(
+        items=items,
+        sources=sources,
+        sinks=sinks,
+        policy=policy,
+        world_flow=world_flow,
+        judge=judge,
+    )

@@ -36,6 +36,7 @@ from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingIm
     SERVICE_CALL_RETRIES,
     SERVICE_CALL_TIMEOUT,
     SERVICE_RETRY_DELAY,
+    get_entity_pose_world_service,
     get_object_pose_from_service,
 )
 from robot_action_composer.task_runtime.object_binding import (
@@ -279,6 +280,19 @@ def _resolve_object_target_pose_from_pick_like_params(
     return grasp_pose, orient_pose, exec_f
 
 
+def _refresh_live_base_pose_if_available(ctx: QueueRuntimeContext) -> None:
+    """Refresh ``ctx.base_world_pos/quat`` from live sim pose unless replaying recorded poses."""
+    obj_res = getattr(ctx, "object_resolution", None)
+    if obj_res is not None and getattr(obj_res, "mode", None) == "replay":
+        return
+    base_path = str(getattr(ctx, "base_link_entity_path", "") or "").strip()
+    if not base_path:
+        return
+    pos, quat = get_entity_pose_world_service(base_path)
+    ctx.base_world_pos = pos
+    ctx.base_world_quat = quat
+
+
 def _resolve_ee_tip_handle_target(
     *,
     ctx: QueueRuntimeContext,
@@ -298,6 +312,7 @@ def _resolve_ee_tip_handle_target(
 
     勿对 handle 子 Xform 直接 entity-state（拉开后常不更新）。
     """
+    _refresh_live_base_pose_if_available(ctx)
     grasp_prim = resolve_grasp_prim_path(
         binding_params,
         objects=ctx.objects,

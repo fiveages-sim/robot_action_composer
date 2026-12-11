@@ -199,6 +199,7 @@ def load_workspace_layout(
     workspace_dir: Path,
     *,
     robots_root: Path | str | None = None,
+    fallback_to_lerobot_root: bool = False,
 ) -> WorkspaceLayout:
     """Resolve ``workspace_dir`` into a :class:`WorkspaceLayout`.
 
@@ -225,6 +226,12 @@ def load_workspace_layout(
 
     project_data = read_project_robot_yaml(workspace)
     resolved = resolve_robots_root(workspace, cli_robots_root=robots_root, project_data=project_data)
+    if resolved is None and fallback_to_lerobot_root:
+        detected = detect_lerobot_root()
+        if detected is not None:
+            candidate = (detected / "examples" / "IsaacSim" / "robots").resolve()
+            if candidate.is_dir():
+                resolved = candidate
     if resolved is None:
         raise WorkspaceLayoutError(
             f"{workspace} is a USD project but no robot profiles were found. "

@@ -166,21 +166,28 @@ def load_motion_entries(
     workspace_dir: Path,
     *,
     robots_root: Path | str | None = None,
+    default_robot_key: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Discover robot entries plus their task configs.
 
     ``<workspace>/robots`` keeps the legacy behaviour. A FaSim USD project folder
     (``<project>/env``) instead resolves its shared profile via ``robot.yaml``
-    (``extends`` / ``robots_root``) and reads tasks from ``<project>/task_configs``.
+    (``extends`` / ``robots_root``) — or ``default_robot_key`` when ``robot.yaml``
+    is absent — and reads tasks from ``<project>/task_configs``.
     """
     from robot_action_composer.discovery.workspace_layout import load_workspace_layout
 
-    layout = load_workspace_layout(workspace_dir, robots_root=robots_root)
+    has_project_yaml = (Path(workspace_dir).expanduser().resolve() / "robot.yaml").is_file()
+    layout = load_workspace_layout(
+        workspace_dir,
+        robots_root=robots_root,
+        fallback_to_lerobot_root=(default_robot_key is not None and not has_project_yaml),
+    )
     if layout.legacy:
         return _load_legacy_motion_entries(layout.robots_root)
     if layout.scene_project is None:
         return {}
-    return _load_scene_project_motion_entries(layout)
+    return _load_scene_project_motion_entries(layout, default_robot_key=default_robot_key)
 
 
 def _load_legacy_motion_entries(robots_root: Path) -> dict[str, dict[str, Any]]:
@@ -225,7 +232,11 @@ def _load_legacy_motion_entries(robots_root: Path) -> dict[str, dict[str, Any]]:
     return entries
 
 
-def _load_scene_project_motion_entries(layout: Any) -> dict[str, dict[str, Any]]:
+def _load_scene_project_motion_entries(
+    layout: Any,
+    *,
+    default_robot_key: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Load a FaSim USD project: shared robot profile + project task YAML."""
     from robot_action_composer.config.robot_yaml import (
         motion_profile_from_robot_yaml,
@@ -237,17 +248,26 @@ def _load_scene_project_motion_entries(layout: Any) -> dict[str, dict[str, Any]]
     project = Path(layout.scene_project)
     yaml_path = layout.project_robot_yaml
     if yaml_path is None:
-        raise ValueError(
-            f"{project} is a USD project (has env/) but no robot.yaml.\n"
-            "Add one with `extends: <robot_key>` and `robots_root: ...` "
-            "(see robot_action_composer/docs/ROBOT_CONFIG.md)."
+        if default_robot_key:
+            base_dir = resolve_profile_dir_for_key(layout.robots_root, str(default_robot_key))
+            motion_cfg, robot_key, robot_label = _load_motion_profile_from_dir(
+                base_dir, robots_root=layout.robots_root
+            )
+            project_data: dict[str, Any] = {}
+            yaml_path_str: str | None = None
+        else:
+            raise ValueError(
+                f"{project} is a USD project (has env/) but no robot.yaml.\n"
+                "Pass --robot <robot_key>, or add robot.yaml with `extends: <robot_key>` "
+                "and `robots_root: ...` (see robot_action_composer/docs/ROBOT_CONFIG.md)."
+            )
+    else:
+        project_data = read_project_robot_yaml(project)
+        motion_cfg, robot_key, robot_label = motion_profile_from_robot_yaml(
+            Path(yaml_path), robots_root=layout.robots_root
         )
-    project_data = read_project_robot_yaml(project)
-
-    motion_cfg, robot_key, robot_label = motion_profile_from_robot_yaml(
-        Path(yaml_path), robots_root=layout.robots_root
-    )
-    base_dir = resolve_profile_dir_for_key(layout.robots_root, robot_key)
+        base_dir = resolve_profile_dir_for_key(layout.robots_root, robot_key)
+        yaml_path_str = str(yaml_path)
 
     if layout.task_configs_root is not None:
         discovery = discover_task_configs(
@@ -269,7 +289,7 @@ def _load_scene_project_motion_entries(layout: Any) -> dict[str, dict[str, Any]]
             "robot_dir": str(base_dir),
             "robots_root": str(layout.robots_root),
             "scene_project": str(project),
-            "project_robot_yaml": str(yaml_path),
+            "project_robot_yaml": yaml_path_str,
             "default_env_scene": project_data.get("default_env_scene"),
             "motion_cfg": motion_cfg,
             "robot_cfg": motion_cfg,

@@ -1,0 +1,624 @@
+"""Unit tests for interactive stream and --sim support in motion_main."""
+
+from __future__ import annotations
+
+import builtins
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+from robot_action_composer.cli import motion_main
+from robot_action_composer.cli.i18n import set_language
+from robot_action_composer.task_runtime.stream.models import parse_stream_config
+
+
+def _make_stream_task_entry() -> dict[str, Any]:
+    return {
+        "label": "流式托盘循环搬运",
+        "use_stamped": True,
+        "default_scene": "default",
+        "runtime_defaults": {},
+        "skill_defaults": {},
+        "scene_presets": {
+            "default": {
+                "stream": {
+                    "policy": {"max_jobs": None},
+                    "world_flow": {"enabled": True},
+                }
+            },
+            "fast_cycle": {
+                "stream": {
+                    "policy": {"max_jobs": None},
+                    "sinks": [
+                        {
+                            "zone_id": "pallet_01",
+                            "object_key": "pallet_01",
+                            "max_layers": 2,
+                            "recycle_at_count": 2,
+                            "slot_order": [[1, 0]],
+                        }
+                    ],
+                    "world_flow": {"enabled": True},
+                }
+            },
+            "finite_layer": {
+                "stream": {
+                    "policy": {"max_jobs": 4},
+                    "world_flow": {"enabled": False},
+                }
+            },
+        },
+        "task_queue": [{"skill": "navigation.navigate_to"}],
+        "stream": {
+            "items": {
+                "prim_prefix": "/World/default/crates",
+                "name_pattern": "^crate_",
+                "item_height": 0.23,
+            },
+            "sources": [
+                {
+                    "zone_id": "pallet",
+                    "object_key": "pallet",
+                    "layout": "2x2",
+                    "max_layers": 4,
+                }
+            ],
+            "sinks": [
+                {
+                    "zone_id": "pallet_01",
+                    "object_key": "pallet_01",
+                    "layout": "2x2",
+                    "max_layers": 2,
+                    "recycle_at_count": 4,
+                    "slot_order": [[1, 0], [0, 1]],
+                }
+            ],
+            "policy": {"max_jobs": None},
+            "world_flow": {"enabled": True},
+        },
+    }
+
+
+def _make_regular_task_entry() -> dict[str, Any]:
+    return {
+        "label": "常规搬箱",
+        "use_stamped": True,
+        "default_scene": "default",
+        "runtime_defaults": {},
+        "skill_defaults": {},
+        "scene_presets": {
+            "default": {},
+            "alt": {},
+        },
+        "task_queue": [{"skill": "dual_arm.bimanual_carry"}],
+    }
+
+
+def _make_registry(*, include_regular: bool = True, include_stream: bool = True) -> dict[str, dict[str, Any]]:
+    tasks: dict[str, Any] = {}
+    group_keys: list[str] = []
+    if include_regular:
+        tasks["carry_crate"] = _make_regular_task_entry()
+        group_keys.append("carry_crate")
+    if include_stream:
+        tasks["stream_transfer"] = _make_stream_task_entry()
+        group_keys.append("stream_transfer")
+    return {
+        "fiveages_w2": {
+            "robot_cfg": {"robot": {"name": "fiveages_w2"}},
+            "tasks": tasks,
+            "task_groups": {"": group_keys},
+            "task_group_dirs": {},
+        }
+    }
+
+
+def _fake_inputs(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> list[str]:
+    it = iter(answers)
+    prompts_seen: list[str] = []
+
+    def _mock_input(prompt: str = "") -> str:
+        prompts_seen.append(prompt)
+        try:
+            return next(it)
+        except StopIteration as exc:
+            raise AssertionError(f"Unexpected extra input prompt: {prompt!r}; seen={prompts_seen}") from exc
+
+    monkeypatch.setattr(builtins, "input", _mock_input)
+    return prompts_seen
+
+
+def test_parse_stream_config_max_jobs_override_zero_means_unlimited() -> None:
+    task_entry = _make_stream_task_entry()
+    cfg_default = parse_stream_config(task_entry, scene="finite_layer", max_jobs_override=None)
+    assert cfg_default.policy.max_jobs == 4
+
+    cfg_override_pos = parse_stream_config(task_entry, scene="finite_layer", max_jobs_override=2)
+    assert cfg_override_pos.policy.max_jobs == 2
+
+    cfg_override_inf = parse_stream_config(task_entry, scene="finite_layer", max_jobs_override=0)
+    assert cfg_override_inf.policy.max_jobs is None
+
+
+def test_parse_args_sim_default_is_none_and_explicit_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["motion-generation"])
+    args_default = motion_main._parse_args()
+    assert args_default.sim is None
+    assert args_default.max_jobs is None
+
+    monkeypatch.setattr(sys, "argv", ["motion-generation", "--sim", "motrix", "--max-jobs", "0"])
+    args_cli = motion_main._parse_args()
+    assert args_cli.sim == "motrix"
+    assert args_cli.max_jobs == 0
+
+
+def test_stream_preset_info_summaries() -> None:
+    task_entry = _make_stream_task_entry()
+    set_language("zh")
+    assert motion_main._stream_preset_info(task_entry, "default") == (None, "无限循环 · 满4清盘")
+    assert motion_main._stream_preset_info(task_entry, "fast_cycle") == (None, "无限循环 · 满2清盘")
+    assert motion_main._stream_preset_info(task_entry, "finite_layer") == (4, "最多 4 箱 · 不回收")
+
+    set_language("en")
+    assert motion_main._stream_preset_info(task_entry, "default") == (None, "unlimited · auto-clear@4")
+    assert motion_main._stream_preset_info(task_entry, "finite_layer") == (4, "max 4 jobs · no recycle")
+
+
+def test_prompt_stream_max_jobs_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_language("zh")
+    task_entry = _make_stream_task_entry()
+
+    _fake_inputs(monkeypatch, [""])
+    assert motion_main._prompt_stream_max_jobs(task_entry, "finite_layer") is None
+
+    _fake_inputs(monkeypatch, ["0"])
+    assert motion_main._prompt_stream_max_jobs(task_entry, "finite_layer") == 0
+
+    _fake_inputs(monkeypatch, ["unlimited"])
+    assert motion_main._prompt_stream_max_jobs(task_entry, "default") == 0
+
+    _fake_inputs(monkeypatch, ["7"])
+    assert motion_main._prompt_stream_max_jobs(task_entry, "default") == 7
+
+    _fake_inputs(monkeypatch, ["abc"])
+    assert motion_main._prompt_stream_max_jobs(task_entry, "default") is None
+
+
+def test_motion_last_stream_max_jobs_sim_and_validation(tmp_path: Path) -> None:
+    registry = _make_registry()
+    set_language("zh")
+
+    motion_main._save_motion_last(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="stream_transfer",
+        scene="finite_layer",
+        num_runs=1,
+        reset_env=True,
+        mode="single",
+        max_jobs=0,
+    )
+    motion_main._save_motion_last(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="stream_transfer",
+        scene="default",
+        num_runs=1,
+        reset_env=False,
+        mode="single",
+        max_jobs=3,
+    )
+
+    hist = motion_main._recent_robot_history(workspace_dir=tmp_path, registry=registry)
+    assert len(hist) == 2
+    assert hist[0]["max_jobs"] == 3
+    assert "sim" not in hist[0]
+    assert hist[1]["max_jobs"] == 0
+    assert "sim" not in hist[1]
+
+    brief = "\n".join(motion_main._format_motion_last_brief(hist[0], registry=registry))
+    assert "[流式]" in brief
+    assert "最大任务数: 3" in brief
+    assert "仿真后端" not in brief
+    assert "次数" not in brief
+
+    brief_inf = "\n".join(motion_main._format_motion_last_brief(hist[1], registry=registry))
+    assert "最大任务数: 无限循环" in brief_inf
+
+    # Legacy .motion_last.json with duplicate configs differing only by "sim" collapses on load
+    legacy_path = tmp_path / ".motion_last.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "last_robot_key": "fiveages_w2",
+                "history_by_robot": {
+                    "fiveages_w2": [
+                        {
+                            "robot_key": "fiveages_w2",
+                            "mode": "single",
+                            "task_key": "stream_transfer",
+                            "scene": "fast_cycle",
+                            "num_runs": 1,
+                            "reset_env": True,
+                            "sim": "motrix-headless",
+                        },
+                        {
+                            "robot_key": "fiveages_w2",
+                            "mode": "single",
+                            "task_key": "stream_transfer",
+                            "scene": "fast_cycle",
+                            "num_runs": 1,
+                            "reset_env": True,
+                            "sim": "isaac",
+                        },
+                        {
+                            "robot_key": "fiveages_w2",
+                            "mode": "single",
+                            "task_key": "carry_crate",
+                            "scene": "default",
+                            "num_runs": 1,
+                            "reset_env": True,
+                            "sim": "motrix",
+                        },
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    collapsed = motion_main._recent_robot_history(workspace_dir=tmp_path, registry=registry)
+    assert len(collapsed) == 2
+    assert collapsed[0]["task_key"] == "stream_transfer"
+    assert collapsed[0]["scene"] == "fast_cycle"
+    assert "sim" not in collapsed[0]
+    assert collapsed[1]["task_key"] == "carry_crate"
+    assert "sim" not in collapsed[1]
+
+    # Stream + __all__ and stream in chain are rejected cleanly
+    assert not motion_main._motion_last_applies(
+        {
+            "robot_key": "fiveages_w2",
+            "mode": "single",
+            "task_key": "stream_transfer",
+            "scene": "__all__",
+            "num_runs": 1,
+            "reset_env": True,
+        },
+        registry=registry,
+    )
+    assert not motion_main._motion_last_applies(
+        {
+            "robot_key": "fiveages_w2",
+            "mode": "chain",
+            "chain_segments": [{"task_key": "stream_transfer", "scene": "default"}],
+            "num_runs": 1,
+            "reset_env": True,
+        },
+        registry=registry,
+    )
+
+    # Legacy file without max_jobs/sim remains valid
+    assert motion_main._motion_last_applies(
+        {
+            "robot_key": "fiveages_w2",
+            "mode": "single",
+            "task_key": "carry_crate",
+            "scene": "default",
+            "num_runs": 2,
+            "reset_env": True,
+        },
+        registry=registry,
+    )
+
+
+def test_prompt_chain_segments_excludes_stream_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_language("zh")
+    registry = _make_registry(include_regular=True, include_stream=True)
+    robot_entry = registry["fiveages_w2"]
+
+    # With regular + stream tasks, only regular task ("1") and scenes ("1") exist; answer N to more.
+    _fake_inputs(monkeypatch, ["1", "1", "n"])
+    segs = motion_main._prompt_chain_segments(robot_entry=robot_entry)
+    assert segs == [{"task_key": "carry_crate", "scene": "default"}]
+
+    # With only stream tasks, chain mode rejects cleanly
+    stream_only = _make_registry(include_regular=False, include_stream=True)["fiveages_w2"]
+    with pytest.raises(ValueError, match="流式"):
+        motion_main._prompt_chain_segments(robot_entry=stream_only)
+
+
+def _patch_common_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registry: dict[str, dict[str, Any]],
+    *,
+    motrix_running: bool = False,
+    isaac_running: bool = False,
+    robot_desc_present: bool = False,
+    detected_ros_backend: str = "motrix",
+) -> dict[str, Any]:
+    recorded: dict[str, Any] = {
+        "stream_calls": [],
+        "regular_calls": [],
+        "backend_created": [],
+        "managed_launched": [],
+    }
+
+    monkeypatch.setattr(motion_main, "load_motion_entries", lambda *_a, **_kw: registry)
+    monkeypatch.setattr(motion_main, "_preflight_env_scene", lambda **_kw: tmp_path / "env" / "default.usda")
+
+    from robot_action_composer import hardware_detection, sim_backend
+
+    class _FakeMotrixBackend:
+        name = "motrix"
+
+        def __init__(self, socket_path: Path) -> None:
+            self.socket_path = socket_path
+            recorded["backend_created"].append(("motrix", str(socket_path)))
+
+    class _FakeIsaacBackend:
+        name = "isaac"
+
+        def __init__(self) -> None:
+            recorded["backend_created"].append(("isaac", None))
+
+        def close(self) -> None:
+            pass
+
+    class _FakeManagedMotrix:
+        def __init__(self, **kwargs: Any) -> None:
+            self.log_path = tmp_path / "motrix.log"
+            recorded["managed_launched"].append(("motrix", kwargs))
+
+        def close(self) -> None:
+            pass
+
+    class _FakeManagedIsaac:
+        def __init__(self, **kwargs: Any) -> None:
+            self.log_path = tmp_path / "isaac.log"
+            recorded["managed_launched"].append(("isaac", kwargs))
+
+        def close(self, *, force: bool = False) -> None:
+            del force
+
+    monkeypatch.setattr(
+        sim_backend,
+        "probe_motrix_socket",
+        (lambda _p: object()) if motrix_running else (lambda _p: None),
+    )
+    monkeypatch.setattr(
+        sim_backend,
+        "probe_isaac_sim",
+        lambda *, timeout_sec=0.3: isaac_running,
+    )
+    monkeypatch.setattr(
+        motion_main,
+        "_probe_robot_description_present",
+        lambda *, timeout_sec=0.25: robot_desc_present,
+    )
+    monkeypatch.setattr(sim_backend, "MotrixSocketBackend", _FakeMotrixBackend)
+    monkeypatch.setattr(sim_backend, "IsaacSimBackend", _FakeIsaacBackend)
+    monkeypatch.setattr(sim_backend, "ManagedMotrixProcess", _FakeManagedMotrix)
+    monkeypatch.setattr(sim_backend, "ManagedIsaacProcess", _FakeManagedIsaac)
+    monkeypatch.setattr(
+        hardware_detection,
+        "detect_sim_backend_from_ros",
+        lambda: detected_ros_backend,
+    )
+
+    from robot_action_composer.task_runtime import stream as stream_pkg
+    from robot_action_composer.task_runtime import runner as runner_pkg
+
+    def _fake_run_stream_task(**kwargs: Any) -> None:
+        recorded["stream_calls"].append(kwargs)
+
+    def _fake_run_task_queue(**kwargs: Any) -> None:
+        recorded["regular_calls"].append(kwargs)
+
+    monkeypatch.setattr(stream_pkg, "run_stream_task", _fake_run_stream_task)
+    monkeypatch.setattr(runner_pkg, "run_task_queue", _fake_run_task_queue)
+    return recorded
+
+
+def test_interactive_stream_task_and_sim_selection_and_history_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = _make_registry(include_regular=True, include_stream=True)
+    # 1. No running sim & no --sim: prompts sim backend, does NOT save "sim" in history
+    recorded = _patch_common_runtime(monkeypatch, tmp_path, registry, motrix_running=False)
+    set_language("zh")
+
+    # Configure flow:
+    # 1 -> Single task (no history yet)
+    # "" -> Default robot fiveages_w2
+    # "2" -> Select stream_transfer
+    # "2" -> Select preset fast_cycle
+    # "5" -> Max jobs = 5
+    # "" -> Reset env yes (default)
+    # "2" -> Sim backend = motrix-headless (options: 1=motrix, 2=motrix-headless, 3=isaac, 4=isaac-headless)
+    prompts = _fake_inputs(monkeypatch, ["1", "", "2", "2", "5", "", "2"])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+
+    out = capsys.readouterr().out
+    assert "__all__" not in out
+    assert "选择流式预设" in out
+    assert "无限循环 · 满2清盘" in out
+    assert "选择仿真后端" in out
+    assert "自动检测" not in out
+    assert "Auto-detect" not in out
+    assert any("最大任务数" in p for p in prompts)
+    assert not any("运行几次" in p for p in prompts)
+
+    assert len(recorded["stream_calls"]) == 1
+    assert recorded["stream_calls"][0]["scene"] == "fast_cycle"
+    assert recorded["stream_calls"][0]["max_jobs_override"] == 5
+    assert recorded["stream_calls"][0]["reset_env"] is True
+    assert recorded["managed_launched"][-1][0] == "motrix"
+    assert recorded["managed_launched"][-1][1]["headless"] is True
+    assert recorded["backend_created"][-1][0] == "motrix"
+
+    raw_last = json.loads((tmp_path / ".motion_last.json").read_text(encoding="utf-8"))
+    saved = raw_last["history_by_robot"]["fiveages_w2"][0]
+    assert saved["task_key"] == "stream_transfer"
+    assert saved["scene"] == "fast_cycle"
+    assert saved["max_jobs"] == 5
+    assert "sim" not in saved
+
+    # 2. Replay recent selection with no running sim & no --sim: restores max_jobs=5 and prompts sim again
+    recorded["stream_calls"].clear()
+    recorded["managed_launched"].clear()
+    replay_prompts = _fake_inputs(monkeypatch, ["", "1"])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    assert len(replay_prompts) == 2
+    assert recorded["stream_calls"][0]["scene"] == "fast_cycle"
+    assert recorded["stream_calls"][0]["max_jobs_override"] == 5
+    assert recorded["managed_launched"][-1][0] == "motrix"
+    assert recorded["managed_launched"][-1][1]["headless"] is False
+
+    # 3. CLI flags --max-jobs and --sim skip sim prompt and update history without storing "sim"
+    recorded["stream_calls"].clear()
+    cli_prompts = _fake_inputs(monkeypatch, ["1"])
+    motion_main.run_motion_generation(workspace_dir=tmp_path, sim="motrix", max_jobs=0)
+    assert len(cli_prompts) == 1
+    assert recorded["stream_calls"][0]["max_jobs_override"] == 0
+    raw_last2 = json.loads((tmp_path / ".motion_last.json").read_text(encoding="utf-8"))
+    assert "sim" not in raw_last2["history_by_robot"]["fiveages_w2"][0]
+    assert raw_last2["history_by_robot"]["fiveages_w2"][0]["max_jobs"] == 0
+
+
+def test_running_simulator_skips_sim_prompt_and_history_dedupes_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = _make_registry(include_regular=True, include_stream=True)
+    set_language("zh")
+
+    # Case A: Running Isaac Sim detected -> interactive config & replay both skip sim prompt (sim="auto")
+    recorded = _patch_common_runtime(
+        monkeypatch,
+        tmp_path,
+        registry,
+        motrix_running=False,
+        isaac_running=True,
+        detected_ros_backend="isaac",
+    )
+    prompts_new = _fake_inputs(monkeypatch, ["1", "", "2", "1", "", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out = capsys.readouterr().out
+    assert "选择仿真后端" not in out
+    assert len(prompts_new) == 6
+    assert recorded["backend_created"][-1][0] == "isaac"
+    assert recorded["managed_launched"] == []
+
+    # Replay recent entry with running Motrix detected -> also skips sim prompt and uses Motrix
+    recorded_motrix = _patch_common_runtime(
+        monkeypatch,
+        tmp_path,
+        registry,
+        motrix_running=True,
+        isaac_running=False,
+        detected_ros_backend="motrix",
+    )
+    prompts_replay = _fake_inputs(monkeypatch, [""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out2 = capsys.readouterr().out
+    assert "选择仿真后端" not in out2
+    assert len(prompts_replay) == 1
+    assert recorded_motrix["backend_created"][-1][0] == "motrix"
+
+    # Running ROS /robot_description publisher without Motrix socket or Isaac sim_control -> also skips prompt
+    recorded_desc = _patch_common_runtime(
+        monkeypatch,
+        tmp_path,
+        registry,
+        motrix_running=False,
+        isaac_running=False,
+        robot_desc_present=True,
+        detected_ros_backend="isaac",
+    )
+    prompts_desc = _fake_inputs(monkeypatch, [""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out3 = capsys.readouterr().out
+    assert "选择仿真后端" not in out3
+    assert len(prompts_desc) == 1
+    assert recorded_desc["backend_created"][-1][0] == "isaac"
+
+    # Case B: Re-running identical task via --sim motrix then --sim isaac keeps only 1 history entry
+    _patch_common_runtime(monkeypatch, tmp_path, registry, motrix_running=False, isaac_running=False)
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="carry_crate",
+        scene="default",
+        sim="motrix-headless",
+    )
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="carry_crate",
+        scene="default",
+        sim="isaac-headless",
+    )
+    hist = motion_main._recent_robot_history(workspace_dir=tmp_path, registry=registry)
+    carry_entries = [e for e in hist if e.get("task_key") == "carry_crate"]
+    assert len(carry_entries) == 1
+    assert "sim" not in carry_entries[0]
+
+
+def test_interactive_regular_task_preserves_all_scenes_and_num_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = _make_registry(include_regular=True, include_stream=True)
+    recorded = _patch_common_runtime(monkeypatch, tmp_path, registry)
+    set_language("zh")
+
+    # 1 -> Single task
+    # "" -> Robot
+    # "1" -> carry_crate (regular)
+    # "1" -> default scene
+    # "2" -> 2 runs (auto sets reset_env=True without asking reset prompt)
+    # "1" -> sim backend = motrix
+    prompts = _fake_inputs(monkeypatch, ["1", "", "1", "1", "2", "1"])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+
+    out = capsys.readouterr().out
+    assert "__all__" in out
+    assert any("运行几次" in p for p in prompts)
+    assert len(recorded["regular_calls"]) == 2
+
+
+def test_stream_guards_reject_all_scenes_and_real_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    registry = _make_registry(include_regular=False, include_stream=True)
+    _patch_common_runtime(monkeypatch, tmp_path, registry)
+
+    with pytest.raises(ValueError, match="__all__"):
+        motion_main.run_motion_generation(
+            workspace_dir=tmp_path,
+            robot_key="fiveages_w2",
+            task_key="stream_transfer",
+            scene="__all__",
+            sim="motrix-headless",
+        )
+
+    from robot_action_composer import hardware_detection
+
+    monkeypatch.setattr(hardware_detection, "detect_sim_backend_from_ros", lambda: "real")
+    with pytest.raises(ValueError, match="streaming"):
+        motion_main.run_motion_generation(
+            workspace_dir=tmp_path,
+            robot_key="fiveages_w2",
+            task_key="stream_transfer",
+            scene="default",
+            sim="auto",
+        )

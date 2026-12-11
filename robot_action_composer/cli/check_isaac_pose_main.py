@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from pathlib import Path
 import sys
 
 
@@ -98,6 +99,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=8.0,
         help="Service call timeout in seconds (default: 8)",
     )
+    parser.add_argument(
+        "--sim",
+        type=str,
+        default="auto",
+        choices=("auto", "isaac", "motrix"),
+        help="Backend: auto-detect Motrix socket or force isaac/motrix",
+    )
+    parser.add_argument(
+        "--motrix-socket",
+        type=str,
+        default=None,
+        help="Override Motrix SceneBridge Unix socket path",
+    )
     return parser.parse_args(argv)
 
 
@@ -111,66 +125,86 @@ def _run(argv: list[str] | None = None) -> int:
         get_entity_pose_world_service,
         get_object_pose_from_service,
     )
+    from robot_action_composer.sim_backend import (  # pyright: ignore[reportMissingImports]
+        IsaacSimBackend,
+        MotrixSocketBackend,
+        default_motrix_scene_socket,
+        probe_motrix_socket,
+        use_sim_backend,
+    )
     from robot_action_composer.task_runtime.object_binding import (  # pyright: ignore[reportMissingImports]
         resolve_object_local_offset_from_grasp_prim,
     )
 
-    timeout = float(args.timeout)
-    if args.grasp_prim:
-        obj = str(args.object_prim or "").strip()
-        if not obj:
-            print("error: --grasp-prim requires --object-prim", file=sys.stderr)
+    socket_path = (
+        Path(args.motrix_socket).expanduser()
+        if args.motrix_socket
+        else default_motrix_scene_socket()
+    )
+    if args.sim == "motrix" or (
+        args.sim == "auto" and probe_motrix_socket(socket_path) is not None
+    ):
+        backend = MotrixSocketBackend(socket_path)
+    else:
+        backend = IsaacSimBackend()
+
+    with use_sim_backend(backend):
+        timeout = float(args.timeout)
+        if args.grasp_prim:
+            obj = str(args.object_prim or "").strip()
+            if not obj:
+                print("error: --grasp-prim requires --object-prim", file=sys.stderr)
+                return 2
+            try:
+                off = resolve_object_local_offset_from_grasp_prim(obj, str(args.grasp_prim))
+            except Exception as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            print(f"object: {obj}")
+            print(f"grasp:  {args.grasp_prim}")
+            print(f"  object_position_offset xyz:  {_fmt_xyz(*off)}")
+            return 0
+
+        paths = [str(p) for p in (args.prim_path or [])]
+        if not paths:
+            print("error: provide prim_path(s) or --grasp-prim/--object-prim", file=sys.stderr)
             return 2
-        try:
-            off = resolve_object_local_offset_from_grasp_prim(obj, str(args.grasp_prim))
-        except Exception as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-        print(f"object: {obj}")
-        print(f"grasp:  {args.grasp_prim}")
-        print(f"  object_position_offset xyz:  {_fmt_xyz(*off)}")
+
+        base_world: tuple[tuple[float, float, float], tuple[float, float, float, float]] | None = None
+        if args.relative_to:
+            base_world = get_entity_pose_world_service(str(args.relative_to), timeout=timeout)
+
+        for i, path in enumerate(paths):
+            if i:
+                print()
+            try:
+                if base_world is None:
+                    xyz, quat = get_entity_pose_world_service(path, timeout=timeout)
+                    _print_pose(prim_path=path, frame_label="world", xyz=xyz, quat_xyzw=quat)
+                else:
+                    pose = get_object_pose_from_service(
+                        base_world[0],
+                        base_world[1],
+                        path,
+                        include_orientation=True,
+                        entity_state_timeout=timeout,
+                    )
+                    _print_pose(
+                        prim_path=path,
+                        frame_label=str(args.relative_to),
+                        xyz=(pose.position.x, pose.position.y, pose.position.z),
+                        quat_xyzw=(
+                            pose.orientation.x,
+                            pose.orientation.y,
+                            pose.orientation.z,
+                            pose.orientation.w,
+                        ),
+                    )
+            except Exception as exc:
+                print(f"prim:  {path}", file=sys.stderr)
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
         return 0
-
-    paths = [str(p) for p in (args.prim_path or [])]
-    if not paths:
-        print("error: provide prim_path(s) or --grasp-prim/--object-prim", file=sys.stderr)
-        return 2
-
-    base_world: tuple[tuple[float, float, float], tuple[float, float, float, float]] | None = None
-    if args.relative_to:
-        base_world = get_entity_pose_world_service(str(args.relative_to), timeout=timeout)
-
-    for i, path in enumerate(paths):
-        if i:
-            print()
-        try:
-            if base_world is None:
-                xyz, quat = get_entity_pose_world_service(path, timeout=timeout)
-                _print_pose(prim_path=path, frame_label="world", xyz=xyz, quat_xyzw=quat)
-            else:
-                pose = get_object_pose_from_service(
-                    base_world[0],
-                    base_world[1],
-                    path,
-                    include_orientation=True,
-                    entity_state_timeout=timeout,
-                )
-                _print_pose(
-                    prim_path=path,
-                    frame_label=str(args.relative_to),
-                    xyz=(pose.position.x, pose.position.y, pose.position.z),
-                    quat_xyzw=(
-                        pose.orientation.x,
-                        pose.orientation.y,
-                        pose.orientation.z,
-                        pose.orientation.w,
-                    ),
-                )
-        except Exception as exc:
-            print(f"prim:  {path}", file=sys.stderr)
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-    return 0
 
 
 if __name__ == "__main__":

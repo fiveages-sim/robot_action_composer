@@ -340,11 +340,24 @@ def resolve_object_local_offset_from_grasp_prim(
     key = (obj, grasp)
     if cache is not None and key in cache:
         return cache[key]
-    print(f"[ObjectBind] resolving grasp offset via /get_prim_attribute: {obj} → {grasp}")
-    offset = _compose_local_chain_translation(obj, grasp)
-    print(
-        f"[ObjectBind] grasp offset xyz=({offset[0]:.6f}, {offset[1]:.6f}, {offset[2]:.6f})"
+    from robot_action_composer.sim_backend.base import (  # pyright: ignore[reportMissingImports]
+        get_sim_backend,
     )
+
+    backend = get_sim_backend()
+    rel = backend.get_prim_relative_pose(obj, grasp)
+    if rel is not None:
+        offset = (float(rel[0][0]), float(rel[0][1]), float(rel[0][2]))
+        print(
+            f"[ObjectBind] grasp offset via {backend.name}: {obj} → {grasp} "
+            f"xyz=({offset[0]:.6f}, {offset[1]:.6f}, {offset[2]:.6f})"
+        )
+    else:
+        print(f"[ObjectBind] resolving grasp offset via /get_prim_attribute: {obj} → {grasp}")
+        offset = _compose_local_chain_translation(obj, grasp)
+        print(
+            f"[ObjectBind] grasp offset xyz=({offset[0]:.6f}, {offset[1]:.6f}, {offset[2]:.6f})"
+        )
     norm = (offset[0] ** 2 + offset[1] ** 2 + offset[2] ** 2) ** 0.5
     if norm < 1e-6:
         print(
@@ -377,12 +390,25 @@ def resolve_object_local_orient_from_grasp_prim(
     key = (obj, grasp)
     if cache is not None and key in cache:
         return cache[key]
-    print(f"[ObjectBind] resolving grasp orient via /get_prim_attribute: {obj} → {grasp}")
-    orient = _compose_local_chain_orient(obj, grasp)
-    print(
-        f"[ObjectBind] grasp orient xyzw=({orient[0]:.6f}, {orient[1]:.6f}, "
-        f"{orient[2]:.6f}, {orient[3]:.6f})"
+    from robot_action_composer.sim_backend.base import (  # pyright: ignore[reportMissingImports]
+        get_sim_backend,
     )
+
+    backend = get_sim_backend()
+    rel = backend.get_prim_relative_pose(obj, grasp)
+    if rel is not None:
+        orient = (float(rel[1][0]), float(rel[1][1]), float(rel[1][2]), float(rel[1][3]))
+        print(
+            f"[ObjectBind] grasp orient via {backend.name}: {obj} → {grasp} "
+            f"xyzw=({orient[0]:.6f}, {orient[1]:.6f}, {orient[2]:.6f}, {orient[3]:.6f})"
+        )
+    else:
+        print(f"[ObjectBind] resolving grasp orient via /get_prim_attribute: {obj} → {grasp}")
+        orient = _compose_local_chain_orient(obj, grasp)
+        print(
+            f"[ObjectBind] grasp orient xyzw=({orient[0]:.6f}, {orient[1]:.6f}, "
+            f"{orient[2]:.6f}, {orient[3]:.6f})"
+        )
     if cache is not None:
         cache[key] = orient
     return orient
@@ -561,23 +587,38 @@ def resolve_prim_relative_pose(
     key = (parent, tip)
     if cache is not None and key in cache:
         return cache[key]
-    try:
-        print(f"[ObjectBind] resolving ee_tip via /get_entity_state: {parent} → {tip}")
-        xyz, xyzw = _relative_pose_from_entity_world(parent, tip)
+    from robot_action_composer.sim_backend.base import (  # pyright: ignore[reportMissingImports]
+        get_sim_backend,
+    )
+
+    backend = get_sim_backend()
+    rel = backend.get_prim_relative_pose(parent, tip)
+    if rel is not None:
+        xyz = (float(rel[0][0]), float(rel[0][1]), float(rel[0][2]))
+        xyzw = (float(rel[1][0]), float(rel[1][1]), float(rel[1][2]), float(rel[1][3]))
         print(
-            f"[ObjectBind] ee_tip (entity) xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
+            f"[ObjectBind] ee_tip via {backend.name}: {parent} → {tip} "
+            f"xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
             f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
         )
-    except Exception as exc:
-        print(
-            f"[ObjectBind] ee_tip entity-state failed ({exc}); "
-            "falling back to /get_prim_attribute local chain"
-        )
-        xyz, xyzw = _compose_local_chain_pose(parent, tip)
-        print(
-            f"[ObjectBind] ee_tip (local) xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
-            f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
-        )
+    else:
+        try:
+            print(f"[ObjectBind] resolving ee_tip via /get_entity_state: {parent} → {tip}")
+            xyz, xyzw = _relative_pose_from_entity_world(parent, tip)
+            print(
+                f"[ObjectBind] ee_tip (entity) xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
+                f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
+            )
+        except Exception as exc:
+            print(
+                f"[ObjectBind] ee_tip entity-state failed ({exc}); "
+                "falling back to /get_prim_attribute local chain"
+            )
+            xyz, xyzw = _compose_local_chain_pose(parent, tip)
+            print(
+                f"[ObjectBind] ee_tip (local) xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
+                f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
+            )
     if cache is not None:
         cache[key] = (xyz, xyzw)
     return xyz, xyzw

@@ -70,7 +70,43 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
         "zh": "       段 {index}: {task} @ {scene}",
     },
     "motion.brief.runs": {"en": "       Runs: {value}", "zh": "       次数: {value}"},
+    "motion.brief.max_jobs": {"en": "       Max jobs: {value}", "zh": "       最大任务数: {value}"},
     "motion.brief.reset_env": {"en": "       Reset env: {value}", "zh": "       重置环境: {value}"},
+    "motion.stream.badge": {"en": "[stream]", "zh": "[流式]"},
+    "motion.stream.select_preset": {"en": "Select stream preset", "zh": "选择流式预设"},
+    "motion.stream.unlimited": {"en": "unlimited", "zh": "无限循环"},
+    "motion.stream.unlimited_ctrl_c": {
+        "en": "unlimited, Ctrl+C to stop",
+        "zh": "无限循环，Ctrl+C 停止",
+    },
+    "motion.stream.max_jobs_short": {"en": "max {n} jobs", "zh": "最多 {n} 箱"},
+    "motion.stream.recycle_short": {"en": "auto-clear@{cap}", "zh": "满{cap}清盘"},
+    "motion.stream.no_recycle_short": {"en": "no recycle", "zh": "不回收"},
+    "motion.stream.preset_default": {
+        "en": "preset default ({value})",
+        "zh": "预设默认（{value}）",
+    },
+    "motion.stream.max_jobs_prompt": {
+        "en": "Max jobs [0 = unlimited, Enter = preset default ({default})]: ",
+        "zh": "最大任务数 [0 = 无限循环，回车 = 预设默认（{default}）]: ",
+    },
+    "motion.stream.max_jobs_invalid": {
+        "en": "[info] invalid input, keeping preset default ({default})",
+        "zh": "[info] 输入无效，保持预设默认（{default}）",
+    },
+    "motion.stream.reset_env": {
+        "en": "Reset environment before starting stream?",
+        "zh": "开始流式运行前是否重置环境？",
+    },
+    "motion.stream.chain_no_tasks": {
+        "en": "No non-streaming tasks available for multi-segment chain",
+        "zh": "没有可用于多段链式的非流式任务",
+    },
+    "motion.sim.select": {"en": "Select simulation backend", "zh": "选择仿真后端"},
+    "motion.sim.motrix": {"en": "Motrix (windowed)", "zh": "Motrix（带窗口）"},
+    "motion.sim.motrix_headless": {"en": "Motrix (headless)", "zh": "Motrix（无头模式）"},
+    "motion.sim.isaac": {"en": "Isaac Sim (windowed)", "zh": "Isaac Sim（带窗口）"},
+    "motion.sim.isaac_headless": {"en": "Isaac Sim (headless)", "zh": "Isaac Sim（无头模式）"},
     "motion.interactive_single_n": {
         "en": "  {index}. New — single task",
         "zh": "  {index}. 新建 — 单任务",

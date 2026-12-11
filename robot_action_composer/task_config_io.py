@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 _FORBIDDEN_ROOT_KEYS: frozenset[str] = frozenset({"pick", "place", "handover", "carry", "drawer"})
-# skill_params / objects / active_object live on task or scene root but are not runtime_defaults
-_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset({"skill_params", "objects", "active_object"})
+# skill_params / objects / active_object / stream live on task or scene root but are not runtime_defaults
+_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset({"skill_params", "objects", "active_object", "stream"})
 RUNTIME_DEFAULTS_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "base_link_entity_path",
