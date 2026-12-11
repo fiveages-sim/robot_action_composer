@@ -57,56 +57,48 @@ def read_robot_description_from_ros(*, timeout_sec: float = 5.0) -> str:
 
     import rclpy
     from rcl_interfaces.srv import GetParameters
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
     from std_msgs.msg import String
 
     if not rclpy.ok():
         rclpy.init()
 
     node = rclpy.create_node("motion_generation_hardware_detector")
+    received: dict[str, str] = {}
+
+    def callback(msg: String) -> None:
+        if msg.data.strip():
+            received["robot_description"] = msg.data
+
+    # Subscribe to latched /robot_description immediately alongside querying
+    # /robot_state_publisher/get_parameters so whichever responds first wins
+    # without blocking 0.8s on a missing parameter service.
+    description_qos = QoSProfile(
+        depth=1,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+    )
+    subscription = node.create_subscription(
+        String, "/robot_description", callback, description_qos
+    )
+    client = node.create_client(GetParameters, "/robot_state_publisher/get_parameters")
+    future = None
     try:
         deadline = time.monotonic() + timeout_sec
-
-        # External stacks expose this service. The in-process Controller Manager
-        # does not, so only probe briefly and leave time for the latched topic.
-        client = node.create_client(GetParameters, "/robot_state_publisher/get_parameters")
-        service_deadline = min(deadline, time.monotonic() + 0.8)
-        while time.monotonic() < service_deadline:
-            if client.wait_for_service(timeout_sec=0.2):
+        while time.monotonic() < deadline:
+            if "robot_description" in received:
+                return received["robot_description"]
+            if future is None and client.service_is_ready():
                 future = client.call_async(GetParameters.Request(names=["robot_description"]))
-                while time.monotonic() < deadline and not future.done():
-                    rclpy.spin_once(node, timeout_sec=0.05)
-                if future.done():
-                    result = future.result()
-                    if result is not None and result.values:
-                        description = result.values[0].string_value
-                        if description.strip():
-                            return description
-                break
-
-        received: dict[str, str] = {}
-
-        def callback(msg: String) -> None:
-            if msg.data.strip():
-                received["robot_description"] = msg.data
-
-        # Match robot_state_publisher and FaSim's latched publisher. A volatile
-        # subscription never receives a transient_local message sent at Play.
-        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-
-        description_qos = QoSProfile(
-            depth=1,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-        )
-        subscription = node.create_subscription(
-            String, "/robot_description", callback, description_qos
-        )
-        try:
-            while time.monotonic() < deadline and "robot_description" not in received:
-                rclpy.spin_once(node, timeout_sec=0.05)
-        finally:
-            node.destroy_subscription(subscription)
+            if future is not None and future.done():
+                result = future.result()
+                if result is not None and result.values:
+                    description = result.values[0].string_value
+                    if description.strip():
+                        return description
+                future = None
+            rclpy.spin_once(node, timeout_sec=0.05)
 
         if "robot_description" in received:
             return received["robot_description"]
@@ -116,6 +108,14 @@ def read_robot_description_from_ros(*, timeout_sec: float = 5.0) -> str:
             "or /robot_description topic within timeout"
         )
     finally:
+        try:
+            node.destroy_subscription(subscription)
+        except Exception:
+            pass
+        try:
+            node.destroy_client(client)
+        except Exception:
+            pass
         node.destroy_node()
 
 

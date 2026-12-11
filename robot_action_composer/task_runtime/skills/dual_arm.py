@@ -592,6 +592,7 @@ def _bimanual_place_stages(
     slide_in_margin = float(params.get("slide_in_margin", 0.01))
     slide_in_inner_clear = float(params.get("slide_in_inner_clear", 0.055))
     slide_in_bumper_z_drop = float(params.get("slide_in_bumper_z_drop", 0.05))
+    slide_in_hold_outer = bool(params.get("slide_in_hold_outer", False))
     if slide_in_arm and abs(slide_in_offset) >= 1e-6 and slide_in_arm not in ("left", "right"):
         raise ValueError(f"{label}: slide_in_arm must be 'left' or 'right', got {raw_slide_arm!r}")
 
@@ -615,6 +616,7 @@ def _bimanual_place_stages(
         slide_in_margin=slide_in_margin,
         slide_in_inner_clear=slide_in_inner_clear,
         slide_in_bumper_z_drop=slide_in_bumper_z_drop,
+        slide_in_hold_outer=slide_in_hold_outer,
         stage_prefix="PlaceRel",
         output_frame_id=motion_frame,
         body_pose=body_pose,
@@ -1181,8 +1183,19 @@ def skill_bimanual_align(
     move_x = abs(delta_x) >= min_abs_x
     move_y = abs(delta_y) >= min_abs
     move_z = abs(delta_z) >= min_abs_z
+    squeeze_half = float(params.get("squeeze_half", 0.0) or 0.0)
     body_pose, body_frame_id = _body_tracking_pose_from_params(params, ctx)
-    if not (move_y or move_x or move_z or has_ori or abs(yaw_corr) >= 1e-6 or body_pose is not None):
+    has_motion = bool(
+        move_y
+        or move_x
+        or move_z
+        or has_ori
+        or abs(yaw_corr) >= 1e-6
+        or abs(squeeze_half) >= 1e-6
+        or body_pose is not None
+    )
+    has_gripper_cmd = params.get("gripper") is not None
+    if not (has_motion or has_gripper_cmd):
         return [], ExecutionMeta(
             send_mode=_dual_mode(ctx),
             frame_id=motion_frame,
@@ -1227,17 +1240,101 @@ def skill_bimanual_align(
         qr = quat_normalize(quat_multiply(qd, pose_quat_xyzw(r1)))
         set_pose_quat_xyzw(l1, ql)
         set_pose_quat_xyzw(r1, qr)
-
-    g_cmd = float(ctx.gripper_closed)
+    if abs(squeeze_half) >= 1e-6:
+        dx_lr = float(l1.position.x) - float(r1.position.x)
+        dy_lr = float(l1.position.y) - float(r1.position.y)
+        dist_lr = math.hypot(dx_lr, dy_lr)
+        if dist_lr > 1e-6:
+            ux, uy = dx_lr / dist_lr, dy_lr / dist_lr
+            l1.position.x -= ux * squeeze_half
+            l1.position.y -= uy * squeeze_half
+            r1.position.x += ux * squeeze_half
+            r1.position.y += uy * squeeze_half
 
     fid = str(motion_frame).strip() or None
+    gripper_after_move = bool(params.get("gripper_after_move", False))
+    post_close_squeeze_half = float(params.get("post_close_squeeze_half", 0.0) or 0.0)
+    if has_gripper_cmd:
+        g_cmd = float(params["gripper"])
+        wait_settle = bool(params.get("wait_gripper_settle", True))
+        if has_motion and gripper_after_move:
+            stages = [
+                StageTarget(
+                    name="BimanualAlign-1-Move",
+                    left=ArmTarget(pose=l1, gripper=g_cmd),
+                    right=ArmTarget(pose=r1, gripper=g_cmd),
+                    frame_id=fid,
+                    skip_gripper_command=True,
+                    wait_gripper_settle=False,
+                    hold_current_pose=False,
+                    skip_arrival_check=False,
+                    body_pose=body_pose,
+                    body_frame_id=body_frame_id,
+                ),
+                StageTarget(
+                    name="BimanualAlign-2-Gripper",
+                    left=ArmTarget(pose=clone_pose(l1), gripper=g_cmd),
+                    right=ArmTarget(pose=clone_pose(r1), gripper=g_cmd),
+                    frame_id=fid,
+                    skip_gripper_command=False,
+                    wait_gripper_settle=wait_settle,
+                    hold_current_pose=False,
+                    skip_arrival_check=True,
+                    body_pose=body_pose,
+                    body_frame_id=body_frame_id,
+                ),
+            ]
+            if abs(post_close_squeeze_half) >= 1e-6:
+                dx_lr = float(l1.position.x) - float(r1.position.x)
+                dy_lr = float(l1.position.y) - float(r1.position.y)
+                dist_lr = math.hypot(dx_lr, dy_lr)
+                if dist_lr > 1e-6:
+                    ux, uy = dx_lr / dist_lr, dy_lr / dist_lr
+                    l2 = clone_pose(l1)
+                    r2 = clone_pose(r1)
+                    l2.position.x -= ux * post_close_squeeze_half
+                    l2.position.y -= uy * post_close_squeeze_half
+                    r2.position.x += ux * post_close_squeeze_half
+                    r2.position.y += uy * post_close_squeeze_half
+                    stages.append(
+                        StageTarget(
+                            name="BimanualAlign-3-Reseat",
+                            left=ArmTarget(pose=l2, gripper=g_cmd),
+                            right=ArmTarget(pose=r2, gripper=g_cmd),
+                            frame_id=fid,
+                            skip_gripper_command=True,
+                            wait_gripper_settle=False,
+                            hold_current_pose=False,
+                            skip_arrival_check=False,
+                            body_pose=body_pose,
+                            body_frame_id=body_frame_id,
+                        )
+                    )
+            return stages, ExecutionMeta(
+                send_mode=_dual_mode(ctx),
+                frame_id=motion_frame,
+                warn_prefix=f"TaskQ {label} timeout",
+            )
+        skip_gripper = False
+        is_hold_only = not has_motion
+        stage_name = "BimanualAlign-1-Gripper" if is_hold_only else "BimanualAlign-1-Move"
+    else:
+        g_cmd = float(ctx.gripper_closed)
+        skip_gripper = True
+        wait_settle = False
+        is_hold_only = False
+        stage_name = "BimanualAlign-1-Move"
+
     stages = [
         StageTarget(
-            name="BimanualAlign-1-Move",
+            name=stage_name,
             left=ArmTarget(pose=l1, gripper=g_cmd),
             right=ArmTarget(pose=r1, gripper=g_cmd),
             frame_id=fid,
-            skip_gripper_command=True,
+            skip_gripper_command=skip_gripper,
+            wait_gripper_settle=wait_settle,
+            hold_current_pose=is_hold_only,
+            skip_arrival_check=is_hold_only,
             body_pose=body_pose,
             body_frame_id=body_frame_id,
         ),

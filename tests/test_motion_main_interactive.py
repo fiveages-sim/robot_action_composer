@@ -698,6 +698,7 @@ def test_cli_sim_isaac_newton_and_physics_override(
             "usd_path": tmp_path / "env" / "default.usda",
             "headless": True,
             "physics": "newton",
+            "no_atm": True,
             "keep_alive": False,
         },
     )

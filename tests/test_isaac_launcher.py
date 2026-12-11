@@ -263,3 +263,158 @@ def test_managed_isaac_process_asset_region_env_and_override(
     )
     assert spawned_cmds[-1][-2:] == ["--asset-region", "china"]
     proc_override.close()
+
+    proc_no_atm = isaac_launcher.ManagedIsaacProcess(
+        usd_path=fake_usd,
+        headless=True,
+        no_atm=True,
+    )
+    assert "--no-atm" in spawned_cmds[-1]
+    proc_no_atm.close()
+
+
+def test_managed_motrix_process_no_atm_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robot_action_composer.sim_backend import motrix_launcher
+
+    fake_bin = tmp_path / "bin" / "fasim-motrix"
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_text("#!/bin/bash\n", encoding="utf-8")
+    fake_usd = tmp_path / "scene.usda"
+    fake_usd.write_text("#usda 1.0\n", encoding="utf-8")
+    sock_path = tmp_path / "scene.sock"
+
+    monkeypatch.setattr(motrix_launcher, "find_fasim_motrix_bin", lambda: fake_bin)
+    monkeypatch.setattr(motrix_launcher, "_default_log_path", lambda: tmp_path / "motrix.log")
+
+    spawned_cmds: list[list[str]] = []
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            spawned_cmds.append(list(cmd))
+            self.pid = 51520
+            self.returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.returncode = 0
+            return 0
+
+    monkeypatch.setattr(motrix_launcher.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(motrix_launcher, "probe_motrix_socket", lambda _p, timeout=0.3: {"ok": True})
+    monkeypatch.setattr(
+        "robot_action_composer.hardware_detection.read_robot_description_from_ros",
+        lambda *, timeout_sec=1.0: "<robot name='w2'/>",
+    )
+    monkeypatch.setattr(motrix_launcher.os, "killpg", lambda _pid, _sig: None)
+
+    p_default = motrix_launcher.ManagedMotrixProcess(
+        usd_path=fake_usd,
+        socket_path=sock_path,
+        robot_key="fiveages_w2",
+    )
+    assert "--ros2-no-atm" not in spawned_cmds[-1]
+    p_default.close()
+
+    p_no_atm = motrix_launcher.ManagedMotrixProcess(
+        usd_path=fake_usd,
+        socket_path=sock_path,
+        robot_key="fiveages_w2",
+        no_atm=True,
+    )
+    assert "--ros2-no-atm" in spawned_cmds[-1]
+    p_no_atm.close()
+
+
+def test_motion_main_passes_no_atm_to_managed_sim_launchers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robot_action_composer import sim_backend
+    from robot_action_composer.task_runtime import runner as runner_pkg
+
+    registry = {
+        "fiveages_w2": {
+            "robot_cfg": {"robot": {"name": "fiveages_w2"}},
+            "tasks": {
+                "carry_crate": {
+                    "label": "Carry",
+                    "use_stamped": True,
+                    "default_scene": "default",
+                    "runtime_defaults": {},
+                    "skill_defaults": {},
+                    "scene_presets": {"default": {}},
+                    "task_queue": [{"skill": "dual_arm.bimanual_carry"}],
+                }
+            },
+            "task_groups": {"": ["carry_crate"]},
+            "task_group_dirs": {},
+        }
+    }
+    monkeypatch.setattr(motion_main, "load_motion_entries", lambda *_a, **_kw: registry)
+    monkeypatch.setattr(motion_main, "_preflight_env_scene", lambda **_kw: tmp_path / "env" / "default.usda")
+    monkeypatch.setattr(motion_main, "_build_runtime_for_scene", lambda **_kw: ({}, []))
+    monkeypatch.setattr(
+        "robot_action_composer.task_runtime.config.merged.format_merged_queue_summary",
+        lambda sc, _rt: sc,
+    )
+    monkeypatch.setattr(runner_pkg, "run_task_queue", lambda **_kw: None)
+
+    motrix_kwargs: list[dict[str, Any]] = []
+    isaac_kwargs: list[dict[str, Any]] = []
+
+    class _FakeMotrixProc:
+        def __init__(self, **kw: Any) -> None:
+            motrix_kwargs.append(kw)
+            self.log_path = tmp_path / "m.log"
+
+        def close(self) -> None:
+            pass
+
+    class _FakeIsaacProc:
+        def __init__(self, **kw: Any) -> None:
+            isaac_kwargs.append(kw)
+            self.log_path = tmp_path / "i.log"
+
+        def close(self, *, force: bool = False) -> None:
+            del force
+
+    class _FakeMotrixBackend:
+        name = "motrix"
+
+        def __init__(self, _p: Any) -> None:
+            pass
+
+    class _FakeIsaacBackend:
+        name = "isaac"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(sim_backend, "probe_motrix_socket", lambda _p: None)
+    monkeypatch.setattr(sim_backend, "probe_isaac_sim", lambda *, timeout_sec=0.8: False)
+    monkeypatch.setattr(sim_backend, "ManagedMotrixProcess", _FakeMotrixProc)
+    monkeypatch.setattr(sim_backend, "ManagedIsaacProcess", _FakeIsaacProc)
+    monkeypatch.setattr(sim_backend, "MotrixSocketBackend", _FakeMotrixBackend)
+    monkeypatch.setattr(sim_backend, "IsaacSimBackend", _FakeIsaacBackend)
+
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="carry_crate",
+        sim="motrix",
+    )
+    assert motrix_kwargs[-1]["no_atm"] is True
+
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        robot_key="fiveages_w2",
+        task_key="carry_crate",
+        sim="isaac-newton",
+    )
+    assert isaac_kwargs[-1]["no_atm"] is True

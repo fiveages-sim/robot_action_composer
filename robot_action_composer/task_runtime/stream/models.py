@@ -106,6 +106,9 @@ class JudgePolicySpec:
     target_upright_cos_min: float = 0.85
     grip_open_warn_min: float = 0.70
     grip_open_fail_min: float = 0.35
+    grasp_grip_min_closed: float = 0.08
+    grasp_grip_max_closed: float = 0.70
+    pull_min_displacement_m: float = 0.06
     spread_drag_warn_xy_m: float = 0.010
     spread_drag_fail_xy_m: float = 0.025
     place_tol_xy_m: float = 0.08
@@ -133,9 +136,15 @@ class RobotPosturesSpec:
     retract_head_positions: tuple[float, ...]
     pick_approach_distance_l0: float = 0.45
     pick_approach_distance: float = 0.52
+    pick_approach_distance_bimanual: float | None = None
+    pick_lateral_offset: float = 0.0
+    second_pick_offset_x: float = 0.011
     bimanual_pick_offset_x: float = 0.0125
     place_slide_in_offset: float = 0.22
     place_lateral_offset: float = 0.18
+    recenter_position_delta: Vec3 = (-0.12, 0.0, 0.11)
+    layer_recenter_deltas: dict[int, Vec3] = field(default_factory=dict)
+    layer_recenter_body_positions: dict[int, Vec3] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -335,6 +344,26 @@ def _parse_robot_postures_entry(raw: Mapping[str, Any], *, robot_key: str) -> Ro
         layer_body[int(layer_idx)] = _as_float_tuple(
             vals, field_name=f"stream.robot_postures.{robot_key}.layer_body_positions[{layer_idx}]"
         )
+    raw_recenter_layers = raw.get("layer_recenter_deltas")
+    layer_recenter: dict[int, Vec3] = {}
+    if raw_recenter_layers is not None:
+        if not isinstance(raw_recenter_layers, Mapping):
+            raise ValueError(
+                f"stream.robot_postures.{robot_key}.layer_recenter_deltas must be a mapping"
+            )
+        for layer_idx, vals in raw_recenter_layers.items():
+            layer_recenter[int(layer_idx)] = _as_vec3(vals, (-0.12, 0.0, 0.11))
+    raw_recenter_body_layers = raw.get("layer_recenter_body_positions")
+    layer_recenter_body: dict[int, Vec3] = {}
+    if raw_recenter_body_layers is not None:
+        if not isinstance(raw_recenter_body_layers, Mapping):
+            raise ValueError(
+                f"stream.robot_postures.{robot_key}.layer_recenter_body_positions must be a mapping"
+            )
+        for layer_idx, vals in raw_recenter_body_layers.items():
+            layer_recenter_body[int(layer_idx)] = _as_vec3(vals, (0.0, 0.0, 0.0))
+    raw_bi_dist = raw.get("pick_approach_distance_bimanual")
+    pick_approach_distance_bimanual = float(raw_bi_dist) if raw_bi_dist is not None else None
     return RobotPosturesSpec(
         layer_body_positions=layer_body,
         retract_body_positions=_as_float_tuple(
@@ -367,9 +396,15 @@ def _parse_robot_postures_entry(raw: Mapping[str, Any], *, robot_key: str) -> Ro
         ),
         pick_approach_distance_l0=float(raw.get("pick_approach_distance_l0", 0.45)),
         pick_approach_distance=float(raw.get("pick_approach_distance", 0.52)),
+        pick_approach_distance_bimanual=pick_approach_distance_bimanual,
+        pick_lateral_offset=max(0.0, float(raw.get("pick_lateral_offset", 0.0))),
+        second_pick_offset_x=float(raw.get("second_pick_offset_x", 0.011)),
         bimanual_pick_offset_x=float(raw.get("bimanual_pick_offset_x", 0.0125)),
         place_slide_in_offset=max(0.0, float(raw.get("place_slide_in_offset", 0.22))),
         place_lateral_offset=max(0.0, float(raw.get("place_lateral_offset", 0.18))),
+        recenter_position_delta=_as_vec3(raw.get("recenter_position_delta"), (-0.12, 0.0, 0.11)),
+        layer_recenter_deltas=layer_recenter,
+        layer_recenter_body_positions=layer_recenter_body,
     )
 
 
@@ -482,6 +517,9 @@ def parse_stream_config(
         target_upright_cos_min=float(raw_judge.get("target_upright_cos_min", 0.85)),
         grip_open_warn_min=float(raw_judge.get("grip_open_warn_min", 0.70)),
         grip_open_fail_min=float(raw_judge.get("grip_open_fail_min", 0.35)),
+        grasp_grip_min_closed=max(0.0, float(raw_judge.get("grasp_grip_min_closed", 0.08))),
+        grasp_grip_max_closed=max(0.0, float(raw_judge.get("grasp_grip_max_closed", 0.70))),
+        pull_min_displacement_m=max(0.0, float(raw_judge.get("pull_min_displacement_m", 0.06))),
         spread_drag_warn_xy_m=max(0.0, float(raw_judge.get("spread_drag_warn_xy_m", 0.010))),
         spread_drag_fail_xy_m=max(0.0, float(raw_judge.get("spread_drag_fail_xy_m", 0.025))),
         place_tol_xy_m=max(0.0, float(raw_judge.get("place_tol_xy_m", 0.08))),

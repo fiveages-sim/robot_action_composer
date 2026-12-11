@@ -33,6 +33,7 @@ class QueueSlicePick:
     ee_lift_offset: tuple[float, float, float] | None = None
     ee_retreat_offset: tuple[float, float, float] | None = None
     retreat_open_gripper: bool = False
+    close_gripper: bool = True
     gripper_closed: float | None = None
     object_prim_path: str = ""
     #: 任务 ``objects`` / ``active_object`` 引用

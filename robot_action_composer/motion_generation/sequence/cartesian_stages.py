@@ -260,6 +260,7 @@ class ArmTarget:
     """Arm-agnostic target: a Pose plus a gripper value."""
     pose: Pose
     gripper: float
+    skip_gripper_command: bool = False
 
 
 @dataclass(frozen=True)
@@ -305,6 +306,7 @@ class StageTarget:
     #: 与双臂一起发给 ``/dual_target/stamped`` 的身体位姿。给出后接口切到 ``BODY_TRACKING``。
     body_pose: Any | None = None
     body_frame_id: str | None = None
+    movel_duration: float | None = None
 
     def to_action_dict(
         self,
@@ -438,6 +440,7 @@ def build_single_arm_pick_sequence(
     gripper_closed: float,
     stage_prefix: str = "Pickup",
     hold_current_pose_on_grasp: bool = True,
+    close_gripper: bool = True,
 ) -> list[ArmStage]:
     """Build pick stages: Approach (optional) → CloseIn → Grasp → Lift (optional) → Retreat (optional).
 
@@ -513,22 +516,24 @@ def build_single_arm_pick_sequence(
             ArmTarget(pose=close_in_pose, gripper=gripper_open),
         )
     )
-    i += 1
-    stages.append(
-        ArmStage(
-            _stage_name(stage_prefix, i, PICK_STAGE_SUFFIXES[2]),
-            ArmTarget(pose=close_in_pose, gripper=gripper_closed),
-            wait_gripper_settle=True,
-            skip_arrival_check=True,
-            hold_current_pose=bool(hold_current_pose_on_grasp),
+    post_pick_gripper = gripper_closed if close_gripper else gripper_open
+    if close_gripper:
+        i += 1
+        stages.append(
+            ArmStage(
+                _stage_name(stage_prefix, i, PICK_STAGE_SUFFIXES[2]),
+                ArmTarget(pose=close_in_pose, gripper=gripper_closed),
+                wait_gripper_settle=True,
+                skip_arrival_check=True,
+                hold_current_pose=bool(hold_current_pose_on_grasp),
+            )
         )
-    )
     if has_lift:
         i += 1
         stages.append(
             ArmStage(
                 _stage_name(stage_prefix, i, PICK_STAGE_SUFFIXES[3]),
-                ArmTarget(pose=lift_pose, gripper=gripper_closed),
+                ArmTarget(pose=lift_pose, gripper=post_pick_gripper),
             )
         )
     if retreat_pose is not None:
@@ -538,7 +543,7 @@ def build_single_arm_pick_sequence(
                 _stage_name(stage_prefix, i, PICK_STAGE_SUFFIXES[4]),
                 ArmTarget(
                     pose=retreat_pose,
-                    gripper=gripper_open if retreat_open_gripper else gripper_closed,
+                    gripper=gripper_open if (retreat_open_gripper or not close_gripper) else gripper_closed,
                 ),
             )
         )
@@ -1266,6 +1271,7 @@ def build_bimanual_place_relative_sequence(
     slide_in_margin: float = 0.01,
     slide_in_inner_clear: float = 0.055,
     slide_in_bumper_z_drop: float = 0.05,
+    slide_in_hold_outer: bool = False,
     body_pose: Any | None = None,
     body_frame_id: str | None = None,
 ) -> list[StageTarget]:
@@ -1367,8 +1373,14 @@ def build_bimanual_place_relative_sequence(
             outer_grip: float,
             inner_pose: Pose,
             inner_grip: float,
+            *,
+            outer_skip_gripper: bool = False,
         ) -> tuple[ArmTarget, ArmTarget]:
-            outer_t = ArmTarget(pose=_clone_pose_msg(outer_pose), gripper=outer_grip)
+            outer_t = ArmTarget(
+                pose=_clone_pose_msg(outer_pose),
+                gripper=outer_grip,
+                skip_gripper_command=outer_skip_gripper,
+            )
             inner_t = ArmTarget(pose=_clone_pose_msg(inner_pose), gripper=inner_grip)
             return (outer_t, inner_t) if slide_arm_norm == "left" else (inner_t, outer_t)
 
@@ -1394,7 +1406,15 @@ def build_bimanual_place_relative_sequence(
         stages_slide.append(
             StageTarget(name=_stage_name(stage_prefix, 1, "TranslateClosed"), left=lt, right=rt)
         )
-        lt, rt = _pair(outer_off, gripper_open, inner_off, gripper_open)
+        hold_outer = bool(slide_in_hold_outer)
+        outer_rel_grip = gripper_closed if hold_outer else gripper_open
+        lt, rt = _pair(
+            outer_off,
+            outer_rel_grip,
+            inner_off,
+            gripper_open,
+            outer_skip_gripper=hold_outer,
+        )
         stages_slide.append(
             StageTarget(
                 name=_stage_name(stage_prefix, 2, "ReleaseOpen"),
@@ -1413,8 +1433,16 @@ def build_bimanual_place_relative_sequence(
                 ("2a-ReleaseUnclamp1", -step_spread),
                 ("2b-ReleaseUnclamp2", step_spread),
                 ("2c-ReleaseUnclamp3", step_spread),
+                ("2c1-ReleaseUnclamp4", -2.0 * step_spread),
+                ("2c2-ReleaseUnclamp5", -2.0 * step_spread),
             ):
-                lt, rt = _pair(outer_off, gripper_open, inner_off, gripper_open)
+                lt, rt = _pair(
+                    outer_off,
+                    outer_rel_grip,
+                    inner_off,
+                    gripper_open,
+                    outer_skip_gripper=hold_outer,
+                )
                 stages_slide.append(
                     StageTarget(
                         name=f"{stage_prefix}-{suffix}",
@@ -1430,23 +1458,73 @@ def build_bimanual_place_relative_sequence(
                 )
         drop_z = abs(float(release_unhook_drop_z))
         if drop_z >= 1e-6:
-            lt, rt = _pair(outer_off, gripper_open, inner_off, gripper_open)
+            lt, rt = _pair(
+                outer_off,
+                outer_rel_grip,
+                inner_off,
+                gripper_open,
+                outer_skip_gripper=hold_outer,
+            )
             stages_slide.append(
                 StageTarget(
                     name=f"{stage_prefix}-2d-UnhookDropOpen",
                     left=lt,
                     right=rt,
                     wait_gripper_settle=True,
+                    wait_gripper_open_min=0.98,
+                    skip_if_grippers_open_min=0.98,
                     hold_current_pose=True,
                     hold_current_pose_dz=-drop_z,
                     skip_arrival_check=False,
                 )
             )
         if post_release_lower_xyz is not None:
-            lt, rt = _pair(outer_mid_off, gripper_open, inner_mid_off, gripper_open)
+            lt, rt = _pair(
+                outer_mid_off,
+                outer_rel_grip,
+                inner_mid_off,
+                gripper_open,
+                outer_skip_gripper=hold_outer,
+            )
             stages_slide.append(
                 StageTarget(name=f"{stage_prefix}-2d-LowerOpen", left=lt, right=rt)
             )
+        if hold_outer:
+            lt, rt = _pair(
+                outer_mid_off,
+                gripper_closed,
+                inner_clear_pose,
+                gripper_open,
+                outer_skip_gripper=True,
+            )
+            stages_slide.append(
+                StageTarget(
+                    name=_stage_name(stage_prefix, 3, "SpreadClearOpen"),
+                    left=lt,
+                    right=rt,
+                    hold_current_z=True,
+                )
+            )
+            lt, rt = _pair(
+                outer_mid_off,
+                gripper_closed,
+                inner_retreat_pose,
+                gripper_open,
+                outer_skip_gripper=True,
+            )
+            stages_slide.append(
+                StageTarget(
+                    name=_stage_name(stage_prefix, 4, "InnerRetreatOpen"),
+                    left=lt,
+                    right=rt,
+                )
+            )
+            if body_pose is not None:
+                for stage in stages_slide:
+                    stage.body_pose = body_pose
+                    stage.body_frame_id = body_frame_id
+            return _stages_with_output_frame_id(stages_slide, output_frame_id)
+
         lt, rt = _pair(outer_spread_off, gripper_open, inner_clear_pose, gripper_open)
         stages_slide.append(
             StageTarget(
@@ -1543,6 +1621,8 @@ def build_bimanual_place_relative_sequence(
             ("2a-ReleaseUnclamp1", -step_spread),
             ("2b-ReleaseUnclamp2", step_spread),
             ("2c-ReleaseUnclamp3", step_spread),
+            ("2c1-ReleaseUnclamp4", -2.0 * step_spread),
+            ("2c2-ReleaseUnclamp5", -2.0 * step_spread),
         ):
             stages.append(
                 StageTarget(
@@ -1565,6 +1645,8 @@ def build_bimanual_place_relative_sequence(
                 left=ArmTarget(pose=_clone_pose_msg(l1), gripper=gripper_open),
                 right=ArmTarget(pose=_clone_pose_msg(r1), gripper=gripper_open),
                 wait_gripper_settle=True,
+                wait_gripper_open_min=0.98,
+                skip_if_grippers_open_min=0.98,
                 hold_current_pose=True,
                 hold_current_pose_dz=-drop_z,
                 skip_arrival_check=False,
@@ -1637,6 +1719,133 @@ def build_bimanual_place_relative_sequence(
     return _stages_with_output_frame_id(stages, output_frame_id)
 
 
+def build_single_arm_slide_in_sequence(
+    *,
+    arm_side: ArmSide,
+    current_pose: Pose,
+    push_delta_xyz: tuple[float, float, float],
+    spread_half: float,
+    retreat_xyz: tuple[float, float, float],
+    gripper_open: float,
+    gripper_closed: float,
+    release_unclamp_half: float = 0.0,
+    release_drop_z: float = 0.0,
+    push_movel_duration: float | None = None,
+    release_movel_duration: float | None = None,
+    stage_prefix: str = "SlideIn",
+    output_frame_id: str | None = None,
+) -> list[StageTarget]:
+    """Single-arm slide-in sequence while holding the outer crate handle, then releasing & retreating."""
+    dx, dy, dz = (float(push_delta_xyz[0]), float(push_delta_xyz[1]), float(push_delta_xyz[2]))
+    out_y = 1.0 if arm_side == ArmSide.LEFT else -1.0
+    p_push = _pose_translate_copy(current_pose, dx, dy, dz)
+    clear_dist = abs(float(spread_half))
+    p_spread = _pose_translate_copy(p_push, 0.0, out_y * clear_dist, 0.0)
+    rx, ry, rz = (float(retreat_xyz[0]), float(retreat_xyz[1]), float(retreat_xyz[2]))
+    p_retreat = _pose_translate_copy(p_spread, rx, ry, rz)
+
+    def _arm_stage(
+        name: str,
+        pose: Pose,
+        grip: float,
+        *,
+        wait_gripper_settle: bool = False,
+        skip_gripper_command: bool = False,
+        skip_arrival_check: bool = False,
+        hold_current_pose: bool = False,
+        hold_current_pose_spread_half: float = 0.0,
+        hold_current_pose_dz: float = 0.0,
+        hold_current_z: bool = False,
+        wait_gripper_open_min: float | None = None,
+        skip_if_grippers_open_min: float | None = None,
+        movel_duration: float | None = None,
+    ) -> StageTarget:
+        tgt = ArmTarget(
+            pose=_clone_pose_msg(pose),
+            gripper=grip,
+            skip_gripper_command=skip_gripper_command,
+        )
+        return StageTarget(
+            name=name,
+            left=tgt if arm_side == ArmSide.LEFT else None,
+            right=tgt if arm_side == ArmSide.RIGHT else None,
+            wait_gripper_settle=wait_gripper_settle,
+            skip_gripper_command=skip_gripper_command,
+            skip_arrival_check=skip_arrival_check,
+            hold_current_pose=hold_current_pose,
+            hold_current_pose_spread_half=hold_current_pose_spread_half,
+            hold_current_pose_dz=hold_current_pose_dz,
+            hold_current_z=hold_current_z,
+            wait_gripper_open_min=wait_gripper_open_min,
+            skip_if_grippers_open_min=skip_if_grippers_open_min,
+            movel_duration=movel_duration,
+        )
+
+    ruh = abs(float(release_unclamp_half))
+    stages: list[StageTarget] = [
+        _arm_stage(
+            f"{stage_prefix}-1-PushSlow",
+            p_push,
+            gripper_closed,
+            skip_gripper_command=True,
+            movel_duration=push_movel_duration,
+        ),
+        _arm_stage(
+            f"{stage_prefix}-2-ReleaseOpen",
+            p_push,
+            gripper_open,
+            wait_gripper_settle=True,
+            wait_gripper_open_min=0.98,
+            hold_current_pose=True,
+            hold_current_pose_spread_half=(ruh if ruh >= 1e-12 else 0.0),
+            hold_current_pose_dz=(-abs(float(release_drop_z)) if abs(float(release_drop_z)) >= 1e-6 else 0.0),
+            skip_arrival_check=True,
+            movel_duration=release_movel_duration,
+        ),
+    ]
+    if ruh >= 1e-12:
+        spread_step = max(0.004, ruh)
+        for suffix, spread_val, dz_val in (
+            ("2a-ReleaseUnclamp1", spread_step, 0.0),
+            ("2b-ReleaseUnclamp2", spread_step, -0.005),
+            ("2c-ReleaseUnclamp3", 0.0, 0.008),
+        ):
+            stages.append(
+                _arm_stage(
+                    f"{stage_prefix}-{suffix}",
+                    p_push,
+                    gripper_open,
+                    wait_gripper_settle=True,
+                    wait_gripper_open_min=0.98,
+                    skip_if_grippers_open_min=0.98,
+                    hold_current_pose=True,
+                    hold_current_pose_spread_half=spread_val,
+                    hold_current_pose_dz=dz_val,
+                    skip_arrival_check=True,
+                    movel_duration=release_movel_duration,
+                )
+            )
+    if clear_dist >= 1e-12:
+        stages.append(
+            _arm_stage(
+                f"{stage_prefix}-3-SpreadOpen",
+                p_spread,
+                gripper_open,
+                hold_current_z=True,
+                movel_duration=release_movel_duration,
+            )
+        )
+    stages.append(
+        _arm_stage(
+            f"{stage_prefix}-4-RetreatOpen",
+            p_retreat,
+            gripper_open,
+            movel_duration=release_movel_duration,
+        )
+    )
+    return _stages_with_output_frame_id(stages, output_frame_id)
+
+
 # ---------------------------------------------------------------------------
 # Executor helpers
 # ---------------------------------------------------------------------------
@@ -1699,16 +1908,59 @@ def _apply_hold_current_pose(interface: ROS2RobotInterface, stage: StageTarget) 
             held_frame = frame_id
     if held_frame:
         stage.frame_id = held_frame
+    skip_open = stage.skip_if_grippers_open_min
+    live_l, live_r = (
+        _live_gripper_open_fractions(interface) if skip_open is not None else (None, None)
+    )
+    left_already_open = (
+        skip_open is not None and live_l is not None and live_l >= float(skip_open)
+    )
+    right_already_open = (
+        skip_open is not None and live_r is not None and live_r >= float(skip_open)
+    )
     sh = float(stage.hold_current_pose_spread_half)
-    if abs(sh) >= 1e-12 and stage.left is not None and stage.right is not None:
-        ux, uy = _lr_unit_xy_left_from_right(stage.left.pose, stage.right.pose)
-        stage.left.pose = _pose_translate_copy(stage.left.pose, ux * sh, uy * sh, 0.0)
-        stage.right.pose = _pose_translate_copy(stage.right.pose, -ux * sh, -uy * sh, 0.0)
+    if abs(sh) >= 1e-12:
+        if stage.left is not None and stage.right is not None:
+            ux, uy = _lr_unit_xy_left_from_right(stage.left.pose, stage.right.pose)
+            if (
+                not stage.left.skip_gripper_command
+                and float(stage.left.gripper) >= 0.5
+                and not left_already_open
+            ):
+                stage.left.pose = _pose_translate_copy(stage.left.pose, ux * sh, uy * sh, 0.0)
+            if (
+                not stage.right.skip_gripper_command
+                and float(stage.right.gripper) >= 0.5
+                and not right_already_open
+            ):
+                stage.right.pose = _pose_translate_copy(stage.right.pose, -ux * sh, -uy * sh, 0.0)
+        elif (
+            stage.left is not None
+            and not stage.left.skip_gripper_command
+            and float(stage.left.gripper) >= 0.5
+            and not left_already_open
+        ):
+            stage.left.pose = _pose_translate_copy(stage.left.pose, 0.0, sh, 0.0)
+        elif (
+            stage.right is not None
+            and not stage.right.skip_gripper_command
+            and float(stage.right.gripper) >= 0.5
+            and not right_already_open
+        ):
+            stage.right.pose = _pose_translate_copy(stage.right.pose, 0.0, -sh, 0.0)
     dz = float(stage.hold_current_pose_dz)
     if abs(dz) >= 1e-12:
-        if stage.left is not None:
+        if (
+            stage.left is not None
+            and not (stage.left.skip_gripper_command and float(stage.left.gripper) < 0.5)
+            and not left_already_open
+        ):
             stage.left.pose = _pose_translate_copy(stage.left.pose, 0.0, 0.0, dz)
-        if stage.right is not None:
+        if (
+            stage.right is not None
+            and not (stage.right.skip_gripper_command and float(stage.right.gripper) < 0.5)
+            and not right_already_open
+        ):
             stage.right.pose = _pose_translate_copy(stage.right.pose, 0.0, 0.0, dz)
     logger.info("[Stage] %s hold_current_pose frame=%s", stage.name, stage.frame_id)
 
@@ -1773,11 +2025,11 @@ def _send_gripper_commands(
 ) -> None:
     if stage.skip_gripper_command:
         return
-    if stage.left and interface.left_gripper_handler:
+    if stage.left and not stage.left.skip_gripper_command and interface.left_gripper_handler:
         _send_one_gripper_command(
             interface.left_gripper_handler, stage.left.gripper, gripper_mode
         )
-    if stage.right and interface.right_gripper_handler:
+    if stage.right and not stage.right.skip_gripper_command and interface.right_gripper_handler:
         _send_one_gripper_command(
             interface.right_gripper_handler, stage.right.gripper, gripper_mode
         )
@@ -1864,7 +2116,7 @@ def _wait_gripper_open_barrier(
     open_indices = [
         idx
         for idx, arm_t in ((0, stage.left), (1, stage.right))
-        if arm_t is not None and float(arm_t.gripper) >= 0.5
+        if arm_t is not None and not arm_t.skip_gripper_command and float(arm_t.gripper) >= 0.5
     ]
     if not open_indices:
         sleep_fn(wait_s)
@@ -1923,13 +2175,14 @@ def execute_stage_sequence(
     ``pose_tol_ori`` 会换算成度再交给 handler（见 :func:`pose_tol_ori_to_orient_deg`）。
     """
     arm_orient_threshold = pose_tol_ori_to_orient_deg(pose_tol_ori)
+    last_stage_movel: float | None = None
     for stage in sequence:
         if stage.skip_if_grippers_open_min is not None:
             fr = _live_gripper_open_fractions(interface)
             req_idx = [
                 idx
                 for idx, arm_t in ((0, stage.left), (1, stage.right))
-                if arm_t is not None and float(arm_t.gripper) >= 0.5
+                if arm_t is not None and not arm_t.skip_gripper_command and float(arm_t.gripper) >= 0.5
             ]
             if req_idx and all(
                 fr[i] is not None and fr[i] >= float(stage.skip_if_grippers_open_min)
@@ -1949,6 +2202,18 @@ def execute_stage_sequence(
         _apply_hold_current_pose(interface, stage)
         if on_stage_start is not None:
             on_stage_start(stage.name, stage)
+
+        if stage.movel_duration is not None:
+            dur = float(stage.movel_duration)
+            if dur > 0.0 and dur != last_stage_movel:
+                arm_ctrl = str(getattr(interface, "arm_controller", "") or "").strip()
+                set_params = getattr(interface, "set_node_parameters", None)
+                if arm_ctrl and callable(set_params):
+                    try:
+                        set_params(full_node_name=arm_ctrl, parameters={"movel_duration": dur})
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[Stage] %s failed to set movel_duration=%.3f: %s", stage.name, dur, exc)
+                last_stage_movel = dur
 
         effective_frame_id = stage.frame_id if stage.frame_id is not None else frame_id
         _send_arm_targets(interface, stage, send_mode, effective_frame_id)
@@ -2037,7 +2302,13 @@ def execute_stage_sequence(
             )
         if (
             os.environ.get("RAC_STREAM_TRACE", "").strip().lower() in ("1", "true", "yes")
-            and (stage.name.startswith("PlaceRel") or "ParallelPick" in stage.name)
+            and (
+                stage.name.startswith("PlaceRel")
+                or stage.name.startswith("SlideIn")
+                or stage.name.startswith("TaskQ-Pick")
+                or stage.name.startswith("BimanualAlign")
+                or "ParallelPick" in stage.name
+            )
         ):
             def _fmt_ee(handler: Any) -> str:
                 p = handler.get_pose() if handler is not None else None
@@ -2047,7 +2318,10 @@ def execute_stage_sequence(
 
             l_str = _fmt_ee(getattr(interface, "left_arm_handler", None))
             r_str = _fmt_ee(getattr(interface, "right_arm_handler", None))
-            print(f"[StageTrace] {stage.name}: L_ee={l_str} R_ee={r_str}")
+            l_frac, r_frac = _live_gripper_open_fractions(interface)
+            l_g = f"{l_frac:.2f}" if l_frac is not None else "None"
+            r_g = f"{r_frac:.2f}" if r_frac is not None else "None"
+            print(f"[StageTrace] {stage.name}: L_ee={l_str} R_ee={r_str} L_grip={l_g} R_grip={r_g}")
         if on_stage_end is not None:
             on_stage_end(stage.name, left_arrive, right_arrive)
 
@@ -2077,6 +2351,7 @@ __all__ = [
     "build_single_arm_pick_sequence",
     "build_single_arm_place_sequence",
     "build_single_arm_return_home_sequence",
+    "build_single_arm_slide_in_sequence",
     "compose_bimanual_synchronized_sequence",
     "execute_stage_sequence",
     "pose_tol_ori_to_orient_deg",

@@ -47,16 +47,16 @@ BUILTIN_ROBOT_POSTURES: dict[str, RobotPosturesSpec] = {
         # G2 5-DOF torso [j1, j2, j3, j4, j5]: j1+j2+j3=0 keeps body_link5 upright
         # within limits j1[-1.082..0], j2[0..2.653], j3[-1.919..1.117].
         layer_body_positions={
-            0: (-1.02, 2.20, -1.18, 0.0, 0.0),
-            1: (-0.75, 1.50, -0.75, 0.0, 0.0),
-            2: (-0.35, 0.70, -0.35, 0.0, 0.0),
-            3: (-0.08, 0.16, -0.08, 0.0, 0.0),
+            0: (-0.98, 1.96, -0.98, 0.0, 0.0),
+            1: (-0.64, 1.28, -0.64, 0.0, 0.0),
+            2: (-0.14, 0.28, -0.14, 0.0, 0.0),
+            3: (-0.05, 0.10, -0.05, 0.0, 0.0),
         },
-        retract_body_positions=(-1.02, 2.20, -1.18, 0.0, 0.0),
-        # G2 compact high tuck: L4=[y=0.22,z=1.30], L_eef=[0.393,0.199,1.166] (L3),
-        # keeping the parked arm inside footprint and well above L3 crate tops (1.07m).
-        retract_left_arm_positions=(-0.2103, 1.6282, 1.783, -2.35, 0.3223, -0.7, 0.2119),
-        retract_right_arm_positions=(0.2103, 1.6282, -1.783, -2.35, -0.3223, -0.7, -0.2119),
+        retract_body_positions=(-0.98, 1.96, -0.98, 0.0, 0.0),
+        # G2 compact high tuck: L4=[-0.168,±0.280,1.293], L7=[0.093,±0.283,1.118], tip=[0.359,±0.251,1.180] (L3),
+        # inside G2 chassis (±0.318m) and laterally clear of pulled crate even with pick_lateral_offset=0.08m.
+        retract_left_arm_positions=(-0.25, 1.45, 1.45, -2.35, 0.30, -0.75, 0.21),
+        retract_right_arm_positions=(0.25, 1.45, -1.45, -2.35, -0.30, -0.75, -0.21),
         pre_pick_left_arm_positions=tuple(_PRE_PICK_LEFT_ARM),
         pre_pick_right_arm_positions=tuple(_PRE_PICK_RIGHT_ARM),
         # G2 3-DOF neck [yaw(Z), roll(X), pitch(Y)].
@@ -64,6 +64,9 @@ BUILTIN_ROBOT_POSTURES: dict[str, RobotPosturesSpec] = {
         retract_head_positions=(0.0, 0.0, 0.0),
         pick_approach_distance_l0=0.48,
         pick_approach_distance=0.52,
+        pick_approach_distance_bimanual=0.46,
+        pick_lateral_offset=0.08,
+        second_pick_offset_x=0.0095,
         bimanual_pick_offset_x=0.0095,
     ),
 }
@@ -97,6 +100,38 @@ def _body_positions_for_layer(layer: int, postures: RobotPosturesSpec | None = N
     return list(table[nearest])
 
 
+def _recenter_delta_for_layer(layer: int, postures: RobotPosturesSpec | None = None) -> list[float]:
+    """Resolve ``coupled_hands_recenter`` position delta for the pick layer."""
+    active = postures or BUILTIN_ROBOT_POSTURES["fiveages_w2"]
+    table = active.layer_recenter_deltas
+    if not table:
+        return list(active.recenter_position_delta)
+    max_layer = max(table.keys())
+    min_layer = min(table.keys())
+    clamped = max(min_layer, min(int(layer), max_layer))
+    if clamped in table:
+        return list(table[clamped])
+    nearest = min(table.keys(), key=lambda k: abs(k - clamped))
+    return list(table[nearest])
+
+
+def _recenter_body_position_for_layer(
+    layer: int, postures: RobotPosturesSpec | None = None,
+) -> list[float] | None:
+    """Resolve optional upright ``body_position`` held during ``coupled_hands_recenter``."""
+    active = postures or BUILTIN_ROBOT_POSTURES["fiveages_w2"]
+    table = active.layer_recenter_body_positions
+    if not table:
+        return None
+    max_layer = max(table.keys())
+    min_layer = min(table.keys())
+    clamped = max(min_layer, min(int(layer), max_layer))
+    if clamped in table:
+        return list(table[clamped])
+    nearest = min(table.keys(), key=lambda k: abs(k - clamped))
+    return list(table[nearest])
+
+
 def compute_bimanual_crate_pick_binding(
     *,
     pick_side: str,
@@ -116,6 +151,8 @@ def compute_bimanual_crate_pick_binding(
     sink_layout: tuple[int, int] = (2, 2),
     place_adjacent_occupied: bool = False,
     place_via_waypoints: list[list[float]] | tuple[tuple[float, ...], ...] | None = None,
+    pick_via_waypoints: list[list[float]] | tuple[tuple[float, ...], ...] | None = None,
+    should_retract_after_place: bool = True,
     postures: RobotPosturesSpec | None = None,
 ) -> dict[str, Any]:
     """Compute side- and slot-aware kinematic parameters for a single crate transfer job."""
@@ -180,6 +217,28 @@ def compute_bimanual_crate_pick_binding(
     place_slide_active = bool(place_adjacent_occupied and place_outer)
     slide_off = abs(float(active_postures.place_slide_in_offset))
     lat_off = abs(float(active_postures.place_lateral_offset))
+    pick_lat_off = abs(float(active_postures.pick_lateral_offset))
+    pick_lateral_offset = (
+        (pick_lat_off if first_arm == "left" else -pick_lat_off)
+        if needs_lateral_pull
+        else 0.0
+    )
+    nominal_pick_dist = (
+        float(active_postures.pick_approach_distance_l0)
+        if int(pick_layer) == 0
+        else float(active_postures.pick_approach_distance)
+    )
+    if can_bimanual_pick and active_postures.pick_approach_distance_bimanual is not None:
+        pick_dist = min(nominal_pick_dist, float(active_postures.pick_approach_distance_bimanual))
+    else:
+        pick_dist = nominal_pick_dist
+    recenter_delta = _recenter_delta_for_layer(pick_layer, active_postures)
+    if abs(nominal_pick_dist - pick_dist) > 1e-6:
+        recenter_delta = [
+            round(recenter_delta[0] + (nominal_pick_dist - pick_dist), 4),
+            recenter_delta[1],
+            recenter_delta[2],
+        ]
 
     return {
         "item_key": item_key,
@@ -198,6 +257,22 @@ def compute_bimanual_crate_pick_binding(
         "place_slide_in_arm": place_outer if place_slide_active else "",
         "place_slide_in_offset": slide_off if place_slide_active else 0.0,
         "place_lateral_offset": (lat_off if place_outer == "left" else -lat_off) if place_slide_active else 0.0,
+        "place_slide_hold_outer": place_slide_active,
+        "place_slide_retract_left_arm_positions": (
+            list(active_postures.retract_left_arm_positions)
+            if (place_slide_active and place_outer == "right")
+            else []
+        ),
+        "place_slide_retract_right_arm_positions": (
+            list(active_postures.retract_right_arm_positions)
+            if (place_slide_active and place_outer == "left")
+            else []
+        ),
+        "place_slide_mode_commands": (
+            (["RIGHT_ARM_DISABLE", "BODY_FREE"] if place_outer == "left" else ["LEFT_ARM_DISABLE", "BODY_FREE"])
+            if place_slide_active
+            else []
+        ),
         "retract_body_positions": list(active_postures.retract_body_positions),
         "retract_left_arm_positions": list(active_postures.retract_left_arm_positions),
         "retract_right_arm_positions": list(active_postures.retract_right_arm_positions),
@@ -214,11 +289,8 @@ def compute_bimanual_crate_pick_binding(
             if (can_bimanual_pick or first_arm == "right")
             else list(active_postures.retract_right_arm_positions)
         ),
-        "pick_approach_distance": (
-            float(active_postures.pick_approach_distance_l0)
-            if int(pick_layer) == 0
-            else float(active_postures.pick_approach_distance)
-        ),
+        "pick_approach_distance": pick_dist,
+        "pick_lateral_offset": pick_lateral_offset,
         "can_bimanual_pick": can_bimanual_pick,
         "left_grasp_id": arm_spec["left"]["grasp_id"],
         "left_object_offset": [
@@ -244,11 +316,50 @@ def compute_bimanual_crate_pick_binding(
         "enable_second_arm_commands": ["LEFT_ARM_ENABLE"] if first_arm == "right" else ["RIGHT_ARM_ENABLE"],
         "second_arm": second_arm,
         "second_grasp_id": second["grasp_id"],
-        "second_object_offset": list(second["offset"]),
+        "second_object_offset": [
+            math.copysign(float(active_postures.second_pick_offset_x), float(second["offset"][0])),
+            0.0,
+            0.0,
+        ],
         "second_prepare_offset": [math.copysign(0.12, float(second["prepare"][0])), 0.0, 0.14],
+        "recenter_position_delta": recenter_delta,
+        "recenter_body_position": _recenter_body_position_for_layer(pick_layer, active_postures),
         "place_fold_waist_positions": _body_positions_for_layer(place_layer, active_postures),
         "place_via_waypoints": [list(float(v) for v in wp) for wp in (place_via_waypoints or ())],
+        "pick_via_waypoints": [list(float(v) for v in wp) for wp in (pick_via_waypoints or ())],
+        "should_retract_after_place": bool(should_retract_after_place),
     }
+
+
+def _compute_pick_via_waypoints(
+    snapshot: WorldSnapshot,
+    src_occ: PalletOccupancy,
+    pick_side: str,
+) -> list[list[float]]:
+    if pick_side not in ("+y", "-y"):
+        return []
+    cx, cy = src_occ.geometry.frame.center
+    rx, ry = snapshot.robot_xy
+    target_y = float(cy) + 1.25 if pick_side == "+y" else float(cy) - 1.25
+    lo_y, hi_y = min(float(ry), target_y), max(float(ry), target_y)
+    blocking = [
+        occ
+        for occ in snapshot.pallets.values()
+        if lo_y + 0.35 < float(occ.geometry.frame.center[1]) < hi_y - 0.35
+        and abs(float(occ.geometry.frame.center[0]) - float(cx)) < 1.5
+    ]
+    if not blocking:
+        return []
+    aisle_x = (
+        min([float(cx)] + [float(o.geometry.frame.center[0]) for o in blocking])
+        - 1.65
+    )
+    transit_yaw = math.pi * 0.5 if target_y > float(ry) else -math.pi * 0.5
+    waypoints: list[list[float]] = []
+    if float(rx) > aisle_x + 0.45:
+        waypoints.append([aisle_x, float(ry), transit_yaw])
+    waypoints.append([aisle_x, target_y, 0.0])
+    return waypoints
 
 
 def _choose_approach_side(zone: PalletZoneSpec, slot: tuple[int, int]) -> str:
@@ -363,6 +474,32 @@ class StreamScheduler:
 
         return sorted(candidates, key=_sort_key)
 
+    def _should_retract_after_place(
+        self,
+        snapshot: WorldSnapshot,
+        *,
+        job_index: int,
+        sink_zone: PalletZoneSpec,
+    ) -> bool:
+        if self._config.policy.max_jobs is not None and int(job_index) >= int(self._config.policy.max_jobs):
+            return True
+        total_src_items = sum(
+            snapshot.pallets[z.zone_id].count
+            for z in self._config.sources
+            if z.zone_id in snapshot.pallets
+        )
+        if not self._config.world_flow.enabled and total_src_items <= 1:
+            return True
+        rem_sink_slots = 0
+        for z in self._config.sinks:
+            occ = snapshot.pallets.get(z.zone_id)
+            if occ is None:
+                continue
+            post_count = occ.count + (1 if z.zone_id == sink_zone.zone_id else 0)
+            cap = min(z.capacity, z.effective_recycle_at) if self._config.world_flow.enabled else z.capacity
+            rem_sink_slots += max(0, cap - post_count)
+        return rem_sink_slots <= 0
+
     def next_job(
         self,
         snapshot: WorldSnapshot,
@@ -436,6 +573,13 @@ class StreamScheduler:
             else:
                 place_via_waypoints = []
 
+            pick_via_waypoints = _compute_pick_via_waypoints(snapshot, src_occ, pick_side)
+            should_retract_after_place = self._should_retract_after_place(
+                snapshot,
+                job_index=job_index,
+                sink_zone=sink_zone,
+            )
+
             bindings = compute_bimanual_crate_pick_binding(
                 pick_side=pick_side,
                 pick_slot=pick_slot,
@@ -454,6 +598,8 @@ class StreamScheduler:
                 sink_layout=sink_zone.layout,
                 place_adjacent_occupied=place_adjacent_occupied,
                 place_via_waypoints=place_via_waypoints,
+                pick_via_waypoints=pick_via_waypoints,
+                should_retract_after_place=should_retract_after_place,
                 postures=self._postures,
             )
             return StreamJob(

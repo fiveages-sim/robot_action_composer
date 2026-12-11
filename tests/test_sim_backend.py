@@ -353,3 +353,64 @@ def test_isaac_sim_backend_stream_methods(monkeypatch: pytest.MonkeyPatch) -> No
             [{"prim": "/World/missing", "position": [0.0, 0.0, 0.0]}],
             settle_seconds=0.0,
         )
+
+
+def test_read_robot_description_returns_immediately_from_latched_topic(monkeypatch) -> None:
+    import time as time_mod
+    from types import SimpleNamespace
+    from robot_action_composer.hardware_detection import read_robot_description_from_ros
+
+    class _FakeNode:
+        def __init__(self) -> None:
+            self._cb = None
+            self.destroyed = False
+
+        def create_subscription(self, _msg_t, _topic, cb, _qos):
+            self._cb = cb
+            return "sub"
+
+        def create_client(self, _srv_t, _srv_name):
+            return SimpleNamespace(service_is_ready=lambda: False)
+
+        def destroy_subscription(self, _sub) -> None:
+            pass
+
+        def destroy_client(self, _cli) -> None:
+            pass
+
+        def destroy_node(self) -> None:
+            self.destroyed = True
+
+    fake_node = _FakeNode()
+
+    def _fake_spin_once(_node, timeout_sec=0.05):
+        if fake_node._cb is not None:
+            fake_node._cb(SimpleNamespace(data="<robot name='w2'/>"))
+
+    fake_rclpy = SimpleNamespace(
+        ok=lambda: True,
+        init=lambda: None,
+        create_node=lambda _name: fake_node,
+        spin_once=_fake_spin_once,
+    )
+    fake_qos_mod = SimpleNamespace(
+        DurabilityPolicy=SimpleNamespace(TRANSIENT_LOCAL=1),
+        HistoryPolicy=SimpleNamespace(KEEP_LAST=1),
+        QoSProfile=lambda **kw: kw,
+        ReliabilityPolicy=SimpleNamespace(RELIABLE=1),
+    )
+    fake_get_params = SimpleNamespace(
+        Request=lambda **kw: kw,
+    )
+    monkeypatch.setitem(sys.modules, "rclpy", fake_rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", fake_qos_mod)
+    monkeypatch.setitem(sys.modules, "rcl_interfaces", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "rcl_interfaces.srv", SimpleNamespace(GetParameters=fake_get_params))
+    monkeypatch.setitem(sys.modules, "std_msgs", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=object))
+
+    t0 = time_mod.monotonic()
+    xml = read_robot_description_from_ros(timeout_sec=2.0)
+    assert time_mod.monotonic() - t0 < 0.3
+    assert xml == "<robot name='w2'/>"
+    assert fake_node.destroyed is True

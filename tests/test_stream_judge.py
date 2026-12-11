@@ -524,7 +524,10 @@ def test_judge_phase_classification_l3_transit_and_spread_open() -> None:
 
     assert judge.on_block_end("retract_for_nav").phase == "pre_nav"
     assert judge.on_block_end("pre_pick_movej").phase == "pre_pick"
-    assert judge.on_block_end("bimanual_pick_handles").phase == "grasp"
+    iface.set_grippers(0.30, 0.30)
+    chk_grasp = judge.on_block_end("bimanual_pick_handles")
+    assert chk_grasp.phase == "grasp"
+    assert chk_grasp.status == "PASS"
 
     sim.poses["/World/crates/crate_a"] = ((0.3, 0.2, 0.96), (0.0, 0.0, 0.0, 1.0), 0.0)
     chk_lift = judge.on_block_end("coupled_hands_lift")
@@ -668,3 +671,363 @@ def test_run_stream_task_stops_immediately_on_judge_abort(
     assert loaded["failed_jobs"] == 1
     assert loaded["jobs"][0]["diagnosis"][0]["code"] == "GRIPPER_RECLOSED_BEFORE_SPREAD"
     assert loaded["jobs"][0]["diagnosis"][0]["advice"]
+
+
+def test_judge_hold_outer_two_phase_slide_in_placement() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_job_and_snapshot(sim)
+    job_slide = StreamJob(
+        job_index=2,
+        item=job.item,
+        source_zone=job.source_zone,
+        sink_zone=job.sink_zone,
+        pick_slot=(1, 1),
+        pick_layer=3,
+        place_slot=(0, 0),
+        place_layer=0,
+        bindings={
+            "can_bimanual_pick": True,
+            "place_slide_in_arm": "left",
+            "place_slide_hold_outer": True,
+        },
+    )
+    judge = StreamJobJudge(
+        job_idx=2,
+        job=job_slide,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=True),
+        item_height_m=0.23,
+        interface=iface,
+    )
+
+    sim.poses["/World/crates/crate_a"] = ((-0.52, 2.667, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+    # Place phase releases ONLY right (inner) gripper while keeping left (outer) closed (0.15).
+    iface.set_grippers(0.15, 1.0)
+    judge.on_stage_end("PlaceRel-2-ReleaseOpen", {"ok": True}, {"ok": True})
+    judge.on_stage_end("PlaceRel-3-SpreadClearOpen", {"ok": True}, {"ok": True})
+    chk_place = judge.on_block_end("place_on_pallet_01")
+    assert chk_place.phase == "place"
+    assert chk_place.status == "PASS"
+
+    # Slide-in phase: slow push (left still closed), then release left -> spread -> retreat.
+    # Passive -20mm ee_dz on disabled tucked right arm under BODY_FREE must NOT trigger plunge WARN.
+    iface.set_grippers(0.15, 1.0)
+    iface.left_arm_handler.z = 0.430
+    iface.right_arm_handler.z = 0.480
+    judge.on_stage_end("SlideIn-1-PushSlow", {"ok": True}, {"ok": True})
+    sim.poses["/World/crates/crate_a"] = ((-0.30, 2.667, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+    iface.set_grippers(1.0, 1.0)
+    judge.on_stage_end("SlideIn-2-ReleaseOpen", {"ok": True}, {"ok": True})
+    iface.left_arm_handler.z = 0.431
+    iface.right_arm_handler.z = 0.460
+    judge.on_stage_end("SlideIn-3-SpreadOpen", {"ok": True}, {"ok": True})
+    chk_slide = judge.on_block_end("slide_in_push_on_pallet")
+    assert chk_slide.phase == "slide_in_push"
+    assert chk_slide.status == "PASS"
+    assert chk_slide.metrics["spread_ee_dz_m"] == pytest.approx(0.001)
+
+    # Also verify SlideIn-3-SpreadOpen catches stuck sliding gripper (left=0.20 from PushSlow)
+    judge2 = StreamJobJudge(
+        job_idx=3,
+        job=job_slide,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=True),
+        item_height_m=0.23,
+        interface=iface,
+    )
+    iface.set_grippers(0.20, 1.0)
+    judge2.on_stage_end("SlideIn-2-ReleaseOpen", {"ok": True}, {"ok": True})
+    with pytest.raises(JudgeAbortError, match="GRIPPER_NOT_OPEN_BEFORE_SPREAD"):
+        judge2.on_stage_end("SlideIn-3-SpreadOpen", {"ok": True}, {"ok": True})
+
+
+def _make_lateral_pull_job(
+    sim: _JudgeSimBackend,
+    *,
+    first_arm: str = "right",
+    pull_delta: tuple[float, float, float] = (0.0, -0.16, 0.0),
+) -> tuple[StreamJob, WorldStateObserver, WorldSnapshot]:
+    job, obs, init_snap = _make_job_and_snapshot(sim)
+    pull_job = StreamJob(
+        job_index=job.job_index,
+        item=job.item,
+        source_zone=job.source_zone,
+        sink_zone=job.sink_zone,
+        pick_slot=job.pick_slot,
+        pick_layer=job.pick_layer,
+        place_slot=job.place_slot,
+        place_layer=job.place_layer,
+        bindings={
+            "pick_side": "+y",
+            "place_side": "-y",
+            "can_bimanual_pick": False,
+            "first_arm": first_arm,
+            "second_arm": "left" if first_arm == "right" else "right",
+            "needs_lateral_pull": True,
+            "first_pull_delta": list(pull_delta),
+            "place_slide_in_arm": "",
+        },
+    )
+    return pull_job, obs, init_snap
+
+
+def test_judge_grasp_missed_empty_aborts_first_pull_handle() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_lateral_pull_job(sim, first_arm="right")
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=True),
+        item_height_m=0.23,
+        interface=iface,
+    )
+
+    iface.set_grippers(1.0, 0.02)  # right closed empty
+    with pytest.raises(JudgeAbortError) as exc_info:
+        judge.on_block_end("first_pull_handle")
+    err = exc_info.value
+    assert err.failure_code == "GRASP_MISSED_EMPTY"
+    assert err.failure_category == "AGENT_LOGIC_ERROR"
+    assert err.route_action == "RETRY_OR_REPLAN"
+    assert judge.finalize(None, execution_ok=False, execution_reason="aborted").checks[0].metrics["missed_arms"] == [
+        "right"
+    ]
+
+
+def test_judge_grasp_gripper_not_closed_fails() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_lateral_pull_job(sim, first_arm="right")
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=False),
+        item_height_m=0.23,
+        interface=iface,
+    )
+
+    iface.set_grippers(1.0, 0.95)
+    chk = judge.on_block_end("first_pull_handle")
+    assert chk.status == "FAIL"
+    assert chk.failure_code == "GRASP_GRIPPER_NOT_CLOSED"
+    assert chk.metrics["unclosed_arms"] == ["right"]
+
+
+def test_judge_grasp_no_contact_fails_and_ignores_finger_side_token() -> None:
+    sim = _JudgeSimBackend()
+    contact_payload: dict[str, Any] = {"available": True, "in_contact": False, "matched_links": []}
+    sim.query_contacts = lambda _prim, **_kw: dict(contact_payload)  # type: ignore[attr-defined]
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_lateral_pull_job(sim, first_arm="right")
+
+    # Case 1: contact_available=True and in_contact=False -> GRASP_NO_CONTACT
+    judge1 = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=False),
+        item_height_m=0.23,
+        interface=iface,
+    )
+    iface.set_grippers(1.0, 0.30)
+    chk1 = judge1.on_block_end("first_pull_handle")
+    assert chk1.status == "FAIL"
+    assert chk1.failure_code == "GRASP_NO_CONTACT"
+    assert chk1.metrics["no_contact_arms"] == ["right"]
+
+    # Case 2: second_grasp_handle with matched_links=["right_gripper_left_finger"]
+    # Must recognize ONLY right arm, NOT falsely treat "left_finger" as left arm contact.
+    contact_payload.update({"in_contact": True, "matched_links": ["right_gripper_left_finger"]})
+    judge2 = StreamJobJudge(
+        job_idx=2,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=False),
+        item_height_m=0.23,
+        interface=iface,
+    )
+    iface.set_grippers(0.28, 0.30)
+    chk2 = judge2.on_block_end("second_grasp_handle")
+    assert chk2.status == "FAIL"
+    assert chk2.failure_code == "GRASP_NO_CONTACT"
+    assert chk2.metrics["no_contact_arms"] == ["left"]
+
+
+def test_judge_first_pull_out_missed_grasp_aborts_before_second_arm() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_lateral_pull_job(sim, first_arm="right", pull_delta=(0.0, -0.16, 0.0))
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=True),
+        item_height_m=0.23,
+        interface=iface,
+    )
+
+    iface.set_grippers(1.0, 0.28)
+    assert judge.on_block_end("first_pull_handle").status == "PASS"
+
+    # Crate moves only 2mm despite 160mm pull command -> FIRST_PULL_MISSED_GRASP
+    sim.poses["/World/crates/crate_a"] = ((0.3, 0.198, 0.38), (0.0, 0.0, 0.0, 1.0), 0.0)
+    with pytest.raises(JudgeAbortError) as exc_info:
+        judge.on_block_end("first_pull_out")
+    assert exc_info.value.failure_code == "FIRST_PULL_MISSED_GRASP"
+
+
+def test_judge_second_grasp_and_bimanual_detect_single_empty_arm() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_lateral_pull_job(sim, first_arm="right")
+
+    judge_seq = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=False),
+        item_height_m=0.23,
+        interface=iface,
+    )
+    iface.set_grippers(0.03, 0.28)
+    chk_sec = judge_seq.on_block_end("second_grasp_handle")
+    assert chk_sec.status == "FAIL"
+    assert chk_sec.failure_code == "GRASP_MISSED_EMPTY"
+    assert chk_sec.metrics["missed_arms"] == ["left"]
+
+    chk_bi = judge_seq.on_block_end("bimanual_pick_handles")
+    assert chk_bi.status == "FAIL"
+    assert chk_bi.failure_code == "GRASP_MISSED_EMPTY"
+    assert chk_bi.metrics["missed_arms"] == ["left"]
+
+
+def test_judge_coupled_lift_asymmetric_one_handed_empty_grip_fails() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_job_and_snapshot(sim)
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=False),
+        item_height_m=0.23,
+        interface=iface,
+    )
+
+    sim.poses["/World/crates/crate_a"] = ((0.3, 0.2, 0.52), (0.0, 0.0, 0.0, 1.0), 0.0)
+    iface.set_grippers(0.02, 0.30)
+    chk = judge.on_block_end("coupled_hands_lift")
+    assert chk.status == "FAIL"
+    assert chk.failure_code == "GRASP_MISSED_EMPTY"
+    assert chk.metrics["missed_arms"] == ["left"]
+
+
+def test_judge_lateral_pull_sequence_clean_pass() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_lateral_pull_job(sim, first_arm="right", pull_delta=(0.0, -0.16, 0.0))
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=True),
+        item_height_m=0.23,
+        interface=iface,
+    )
+
+    iface.set_grippers(1.0, 0.28)
+    assert judge.on_block_end("first_pull_handle").status == "PASS"
+
+    sim.poses["/World/crates/crate_a"] = ((0.3, 0.05, 0.38), (0.0, 0.0, 0.0, 1.0), 0.0)
+    chk_pull = judge.on_block_end("first_pull_out")
+    assert chk_pull.status == "PASS"
+    assert chk_pull.metrics["target_pull_dxy_m"] == pytest.approx(0.15, abs=1e-4)
+
+    iface.set_grippers(0.27, 0.28)
+    assert judge.on_block_end("second_grasp_handle").status == "PASS"
+
+    sim.poses["/World/crates/crate_a"] = ((0.3, 0.05, 0.52), (0.0, 0.0, 0.0, 1.0), 0.0)
+    assert judge.on_block_end("coupled_hands_lift").status == "PASS"
+
+
+def test_judge_pick_stage_end_wbc_conflict() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_job_and_snapshot(sim)
+    probe = SimpleNamespace(
+        sample=lambda **_kw: {
+            "ee_pos_error_m": 0.09,
+            "saturated_joints": ["left_arm_joint4"],
+            "fsm_in_hold": False,
+            "gripper_contact_active": None,
+            "sim_physics": {"contact_available": False},
+        }
+    )
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=True),
+        item_height_m=0.23,
+        interface=iface,
+        probe_collector=probe,  # type: ignore[arg-type]
+    )
+
+    iface.set_grippers(1.0, 0.30)
+    with pytest.raises(JudgeAbortError) as exc_info:
+        judge.on_stage_end("02-ParallelPickL-2-CloseIn|ParallelPickR-2-CloseIn", {"ok": False}, {"ok": True})
+    err = exc_info.value
+    assert err.failure_code == "WBC_TRACKING_CONFLICT"
+    assert err.failure_category == "WBC_OPT_CONFLICT"
+    assert err.route_action == "ADJUST_NAV_OR_WAIST"
+    assert judge._spread_drag_status == "PASS"
+
+
+def test_judge_hook_before_close_allows_open_pull_and_checks_bimanual_close() -> None:
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    iface.set_grippers(1.0, 1.0)
+    job, obs, init_snap = _make_job_and_snapshot(sim)
+    job = SimpleNamespace(
+        **{
+            **job.__dict__,
+            "bindings": {**job.bindings, "first_arm": "right", "first_pull_delta": [0.0, -0.16, 0.0]},
+        }
+    )
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=False),
+        item_height_m=0.23,
+        interface=iface,
+        hook_before_close=True,
+    )
+
+    assert judge.on_block_end("first_pull_handle").status == "PASS"
+    sim.poses["/World/crates/crate_a"] = ((0.15, 0.2, 0.41), (0.0, 0.0, 0.0, 1.0), 0.0)
+    assert judge.on_block_end("first_pull_out").status == "PASS"
+    assert judge.on_block_end("second_grasp_handle").status == "PASS"
+    assert judge.on_block_end("bimanual_pick_handles").status == "PASS"
+
+    iface.set_grippers(0.35, 0.35)
+    chk_close = judge.on_block_end("bimanual_close_grippers")
+    assert chk_close.phase == "grasp"
+    assert chk_close.status == "PASS"
+

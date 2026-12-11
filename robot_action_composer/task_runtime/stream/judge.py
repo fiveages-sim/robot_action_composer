@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 from robot_action_composer.task_runtime.pallet_grid import cell_center, parent_xy
@@ -30,6 +31,36 @@ _CATEGORY_PRIORITY: dict[FailureCategory, int] = {
     "WBC_OPT_CONFLICT": 2,
     "SIM_PHYSICS_ARTIFACT": 3,
 }
+_GRASP_BLOCK_IDS = frozenset(
+    {"first_pull_handle", "second_grasp_handle", "bimanual_pick_handles", "bimanual_close_grippers"}
+)
+_ACTIVE_MANIP_PHASES = frozenset(
+    {
+        "grasp",
+        "first_pull_handle",
+        "first_pull_out",
+        "second_grasp_handle",
+        "pick",
+        "place",
+        "slide_in_push",
+    }
+)
+_GRASP_FAILURE_CODES = frozenset(
+    {
+        "GRASP_MISSED_EMPTY",
+        "GRASP_GRIPPER_NOT_CLOSED",
+        "GRASP_NO_CONTACT",
+        "GRASP_TARGET_TIPPED",
+        "FIRST_PULL_MISSED_GRASP",
+    }
+)
+_FINGER_TOKEN_RE = re.compile(r"(?:left|right)_(?:finger|pad|knuckle|inner|outer)")
+_LEFT_ARM_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z])(?:left_gripper|left_arm|arm_l|arm_left|l_arm|l_gripper|left_hand|l_hand|left_rg75|l_rg75)(?:[^a-z]|$)"
+)
+_RIGHT_ARM_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z])(?:right_gripper|right_arm|arm_r|arm_right|r_arm|r_gripper|right_hand|r_hand|right_rg75|r_rg75)(?:[^a-z]|$)"
+)
 
 
 class JudgeAbortError(RuntimeError):
@@ -265,13 +296,16 @@ def classify_failure(
 
     if (
         failure_code == "WBC_TRACKING_CONFLICT"
-        or (fsm_hold and (phase in ("grasp", "pick", "place") or phase.startswith("stage:")))
+        or (fsm_hold and (phase in _ACTIVE_MANIP_PHASES or phase.startswith("stage:")))
         or (bool(sat_joints) and ee_or_ok_bad)
         or (
             ee_err is not None
             and ee_err >= max(0.08, cfg.ee_pos_conflict_m)
             and base_locked
-            and failure_code in ("TARGET_NOT_LIFTED", "PLACEMENT_OUT_OF_TOLERANCE")
+            and (
+                failure_code in ("TARGET_NOT_LIFTED", "PLACEMENT_OUT_OF_TOLERANCE")
+                or failure_code in _GRASP_FAILURE_CODES
+            )
         )
     ):
         ee_cm = f"{ee_err * 100.0:.1f}cm" if ee_err is not None else "NA"
@@ -529,7 +563,7 @@ def _classify_phase(block_id: str) -> str:
         return "pre_nav"
     if bid.startswith("pre_pick"):
         return "pre_pick"
-    if bid == "bimanual_pick_handles":
+    if bid in ("bimanual_pick_handles", "bimanual_close_grippers"):
         return "grasp"
     if bid in ("coupled_hands_lift", "bimanual_pick", "pick_crate"):
         return "pick"
@@ -539,6 +573,8 @@ def _classify_phase(block_id: str) -> str:
         return "approach"
     if bid.startswith("nav_to_place") or "to_place" in bid:
         return "transit"
+    if bid.startswith("slide_in_push"):
+        return "slide_in_push"
     if bid.startswith("place_on_pallet") or bid == "place":
         return "place"
     return bid or "block"
@@ -559,6 +595,47 @@ def _job_slide_in_arm(job: StreamJob) -> str:
     return str((job.bindings or {}).get("place_slide_in_arm") or "none")
 
 
+def _expected_grasp_arms(block_id: str, job: StreamJob) -> tuple[str, ...]:
+    """Return expected grasping arm sides for a grasp block."""
+    bid = block_id.strip().lower()
+    if bid == "first_pull_handle":
+        fa = str((job.bindings or {}).get("first_arm") or "").strip().lower()
+        return (fa,) if fa in ("left", "right") else ("left", "right")
+    if bid == "second_grasp_handle":
+        return ("left", "right")
+    return ("left", "right")
+
+
+def _contacting_arm_sides(links: Sequence[str]) -> set[str]:
+    """Extract unambiguous arm sides from contacting link names, ignoring finger sub-links."""
+    sides: set[str] = set()
+    for link in links:
+        cleaned = _FINGER_TOKEN_RE.sub("", str(link).lower())
+        if _LEFT_ARM_TOKEN_RE.search(cleaned):
+            sides.add("left")
+        if _RIGHT_ARM_TOKEN_RE.search(cleaned):
+            sides.add("right")
+    return sides
+
+
+def _sim_contact_info(evidence: Mapping[str, Any]) -> tuple[bool, bool | None, tuple[str, ...]]:
+    """Read (contact_available, gripper_contact_active, contacting_gripper_links) from probe evidence."""
+    sim_phys = evidence.get("sim_physics")
+    phys_map = sim_phys if isinstance(sim_phys, Mapping) else {}
+    contact_avail = bool(phys_map.get("contact_available", False))
+    contact_active = evidence.get("gripper_contact_active")
+    if contact_active is None:
+        contact_active = phys_map.get("gripper_contact_active")
+    links = tuple(str(x) for x in (phys_map.get("contacting_gripper_links") or ()))
+    return contact_avail, contact_active, links
+
+
+def _format_grip_pair(l_grip: float | None, r_grip: float | None) -> str:
+    l_s = "NA" if l_grip is None else f"{l_grip:.2f}"
+    r_s = "NA" if r_grip is None else f"{r_grip:.2f}"
+    return f"L_grip={l_s} R_grip={r_s}"
+
+
 class StreamJobJudge:
     """Tracks per-phase and per-stage ground-truth telemetry during one streaming job."""
 
@@ -573,6 +650,7 @@ class StreamJobJudge:
         item_height_m: float,
         interface: Any = None,
         probe_collector: DeterministicProbeCollector | None = None,
+        hook_before_close: bool = False,
     ) -> None:
         self._job_idx = int(job_idx)
         self._job = job
@@ -581,6 +659,9 @@ class StreamJobJudge:
         self._cfg = config
         self._item_height = float(item_height_m)
         self._interface = interface
+        self._hook_before_close = bool(
+            hook_before_close or (job.bindings or {}).get("pick_hook_before_close", False)
+        )
 
         if probe_collector is not None:
             self._probe = probe_collector
@@ -701,14 +782,48 @@ class StreamJobJudge:
             )
         return result
 
+    def _check_stage_wbc_conflict(
+        self,
+        stage_name: str,
+        *,
+        left_ok: bool,
+        right_ok: bool,
+        evidence: dict[str, Any],
+    ) -> None:
+        if (left_ok and right_ok) or not self._cfg.detect_wbc_conflict:
+            return
+        ee_err = evidence.get("ee_pos_error_m")
+        sat = evidence.get("saturated_joints") or []
+        if (
+            evidence.get("fsm_in_hold") is True
+            or (ee_err is not None and float(ee_err) >= self._cfg.ee_pos_conflict_m)
+            or bool(sat)
+        ):
+            self._record_check(
+                phase=f"stage:{stage_name}",
+                command_sent=stage_name,
+                status="FAIL",
+                summary=f"{stage_name} arrival failed (left_ok={left_ok}, right_ok={right_ok})",
+                metrics={
+                    "left_ok": left_ok,
+                    "right_ok": right_ok,
+                    "ee_pos_error_m": ee_err,
+                    "saturated_joints": list(sat),
+                },
+                failure_code="WBC_TRACKING_CONFLICT",
+                evidence=evidence,
+            )
+
     def on_stage_end(
         self,
         stage_name: str,
         left_arrive: Mapping[str, Any],
         right_arrive: Mapping[str, Any],
     ) -> None:
-        """Observe ``PlaceRel-*`` sub-stage gripper opening, spread drag, and Z plunge."""
-        if not stage_name.startswith("PlaceRel-"):
+        """Observe ``PlaceRel-*`` / ``SlideIn-*`` and ``*Pick*`` sub-stage telemetry."""
+        is_place_stage = stage_name.startswith("PlaceRel-") or stage_name.startswith("SlideIn-")
+        is_pick_stage = (not is_place_stage) and ("Pick" in stage_name)
+        if not (is_place_stage or is_pick_stage):
             return
 
         l_grip, r_grip = _gripper_open_fractions(self._interface)
@@ -721,6 +836,35 @@ class StreamJobJudge:
         )
         t_pos = t_pose[0] if t_pose is not None else None
         tilt = _tilt_deg(t_pose[1]) if t_pose is not None else None
+        left_ok = bool(left_arrive.get("ok", True)) if isinstance(left_arrive, Mapping) else True
+        right_ok = bool(right_arrive.get("ok", True)) if isinstance(right_arrive, Mapping) else True
+
+        if is_pick_stage:
+            pick_ev = (
+                self._sample_probe(f"stage:{stage_name}")
+                if (not left_ok or not right_ok)
+                else None
+            )
+            pick_row: dict[str, Any] = {
+                "stage": stage_name,
+                "l_grip": l_grip,
+                "r_grip": r_grip,
+                "l_ee_z_m": round(l_ee_z, 5) if l_ee_z is not None else None,
+                "r_ee_z_m": round(r_ee_z, 5) if r_ee_z is not None else None,
+                "target_tilt_deg": round(tilt, 2) if tilt is not None else None,
+                "left_ok": left_ok if isinstance(left_arrive, Mapping) else None,
+                "right_ok": right_ok if isinstance(right_arrive, Mapping) else None,
+            }
+            if pick_ev is not None:
+                pick_row["ee_pos_error_m"] = pick_ev.get("ee_pos_error_m")
+                pick_row["gripper_contact_active"] = pick_ev.get("gripper_contact_active")
+                self._stage_telemetry.append(pick_row)
+                self._check_stage_wbc_conflict(
+                    stage_name, left_ok=left_ok, right_ok=right_ok, evidence=pick_ev
+                )
+            else:
+                self._stage_telemetry.append(pick_row)
+            return
 
         drag_xy: float | None = None
         if t_pos is not None and self._prev_place_target_pos is not None:
@@ -735,9 +879,6 @@ class StreamJobJudge:
             ee_dz_l = float(l_ee_z) - float(self._prev_place_ee_z[0])
         if r_ee_z is not None and self._prev_place_ee_z[1] is not None:
             ee_dz_r = float(r_ee_z) - float(self._prev_place_ee_z[1])
-
-        left_ok = bool(left_arrive.get("ok", True)) if isinstance(left_arrive, Mapping) else True
-        right_ok = bool(right_arrive.get("ok", True)) if isinstance(right_arrive, Mapping) else True
 
         sample_stage = (
             any(tok in stage_name for tok in ("SpreadClearOpen", "SpreadOpen", "RetreatOpen"))
@@ -763,8 +904,8 @@ class StreamJobJudge:
             "ee_dz_r_m": round(ee_dz_r, 5) if ee_dz_r is not None else None,
             "target_drag_xy_m": round(drag_xy, 5) if drag_xy is not None else None,
             "target_tilt_deg": round(tilt, 2) if tilt is not None else None,
-            "left_ok": bool(left_arrive.get("ok", True)) if isinstance(left_arrive, Mapping) else None,
-            "right_ok": bool(right_arrive.get("ok", True)) if isinstance(right_arrive, Mapping) else None,
+            "left_ok": left_ok if isinstance(left_arrive, Mapping) else None,
+            "right_ok": right_ok if isinstance(right_arrive, Mapping) else None,
         }
         if stage_evidence_box[0] is not None:
             stage_row["ee_pos_error_m"] = stage_evidence_box[0].get("ee_pos_error_m")
@@ -773,33 +914,18 @@ class StreamJobJudge:
         self._stage_telemetry.append(stage_row)
 
         # Detect WBC/reachability conflict on failed stage arrival when controller probes concur.
-        if (not left_ok or not right_ok) and self._cfg.detect_wbc_conflict:
-            ev_arr = _get_stage_evidence()
-            ee_err = ev_arr.get("ee_pos_error_m")
-            sat = ev_arr.get("saturated_joints") or []
-            if (
-                ev_arr.get("fsm_in_hold") is True
-                or (ee_err is not None and float(ee_err) >= self._cfg.ee_pos_conflict_m)
-                or bool(sat)
-            ):
-                self._record_check(
-                    phase=f"stage:{stage_name}",
-                    command_sent=stage_name,
-                    status="FAIL",
-                    summary=f"{stage_name} arrival failed (left_ok={left_ok}, right_ok={right_ok})",
-                    metrics={
-                        "left_ok": left_ok,
-                        "right_ok": right_ok,
-                        "ee_pos_error_m": ee_err,
-                        "saturated_joints": list(sat),
-                    },
-                    failure_code="WBC_TRACKING_CONFLICT",
-                    evidence=ev_arr,
-                )
+        if not left_ok or not right_ok:
+            self._check_stage_wbc_conflict(
+                stage_name,
+                left_ok=left_ok,
+                right_ok=right_ok,
+                evidence=_get_stage_evidence(),
+            )
 
         # Detect workflow anomaly: gripper opened at release then re-closed before spreading outward.
-        if any(tok in stage_name for tok in ("OuterBumperClose", "BumperPush", "BumperClearOut")):
+        if any(tok in stage_name for tok in ("OuterBumperClose", "BumperPush", "BumperClearOut", "PushSlow")):
             self._release_open_phase_active = False
+            self._release_peak_grip = {"left": 0.0, "right": 0.0}
         elif any(tok in stage_name for tok in ("ReleaseOpen", "ReleaseUnclamp", "UnhookDrop", "Spread")):
             self._release_open_phase_active = True
 
@@ -841,7 +967,13 @@ class StreamJobJudge:
                 elif drag_xy >= self._cfg.spread_drag_warn_xy_m:
                     drag_status = "WARN"
 
-            dz_vals = [v for v in (ee_dz_l, ee_dz_r) if v is not None]
+            slide = _job_slide_in_arm(self._job).lower()
+            if stage_name.startswith("SlideIn-") and slide == "left":
+                dz_vals = [ee_dz_l] if ee_dz_l is not None else []
+            elif stage_name.startswith("SlideIn-") and slide == "right":
+                dz_vals = [ee_dz_r] if ee_dz_r is not None else []
+            else:
+                dz_vals = [v for v in (ee_dz_l, ee_dz_r) if v is not None]
             min_dz = min(dz_vals) if dz_vals else None
             plunge_warn = (
                 min_dz is not None and min_dz < -abs(self._cfg.max_z_plunge_during_spread_m)
@@ -849,13 +981,21 @@ class StreamJobJudge:
             if plunge_warn and drag_status == "PASS":
                 drag_status = "WARN"
 
-            # Check non-sliding hand opened during SpreadClearOpen (or both if slide=="none").
-            slide = _job_slide_in_arm(self._job).lower()
+            # Check non-sliding hand opened during PlaceRel-* SpreadClearOpen/SpreadOpen,
+            # or the sliding hand during SlideIn-* SpreadOpen.
             open_vals: list[float] = []
-            if slide != "left" and l_grip is not None:
-                open_vals.append(l_grip)
-            if slide != "right" and r_grip is not None:
-                open_vals.append(r_grip)
+            if stage_name.startswith("SlideIn-"):
+                if slide == "left" and l_grip is not None:
+                    open_vals.append(l_grip)
+                elif slide == "right" and r_grip is not None:
+                    open_vals.append(r_grip)
+                elif slide not in ("left", "right"):
+                    open_vals.extend(v for v in (l_grip, r_grip) if v is not None)
+            else:
+                if slide != "left" and l_grip is not None:
+                    open_vals.append(l_grip)
+                if slide != "right" and r_grip is not None:
+                    open_vals.append(r_grip)
             if open_vals:
                 min_open = min(open_vals)
                 if min_open < self._cfg.grip_open_fail_min:
@@ -933,6 +1073,9 @@ class StreamJobJudge:
 
         t_before = self._phase_start_poses.get(self._target_key)
         t_after = after_poses.get(self._target_key)
+        bid = block_id.strip().lower()
+        grasp_fail_code: str | None = None
+        grasp_fail_advice: str | None = None
 
         if phase == "approach" and t_before is not None and t_after is not None:
             t_dxy = math.hypot(
@@ -945,21 +1088,239 @@ class StreamJobJudge:
             elif t_dxy >= self._cfg.disturbance_warn_xy_m:
                 status = _worst_status(status, "WARN")
 
+        elif phase == "grasp" or bid in _GRASP_BLOCK_IDS:
+            l_grip, r_grip = _gripper_open_fractions(self._interface)
+            grip_by_side = {"left": l_grip, "right": r_grip}
+            expected_arms = _expected_grasp_arms(block_id, self._job)
+            metrics.update(
+                {
+                    "l_grip": l_grip,
+                    "r_grip": r_grip,
+                    "expected_grasp_arms": list(expected_arms),
+                }
+            )
+            grip_str = _format_grip_pair(l_grip, r_grip)
+            notes.append(grip_str)
+
+            missed_arms: list[str] = []
+            unclosed_arms: list[str] = []
+            skip_closed_check = bool(
+                self._hook_before_close
+                and bid in ("first_pull_handle", "second_grasp_handle", "bimanual_pick_handles")
+            )
+            if not skip_closed_check:
+                for side in expected_arms:
+                    val = grip_by_side.get(side)
+                    if val is None:
+                        continue
+                    if self._cfg.grasp_grip_min_closed > 0.0 and val < self._cfg.grasp_grip_min_closed:
+                        missed_arms.append(side)
+                    elif self._cfg.grasp_grip_max_closed < 1.0 and val > self._cfg.grasp_grip_max_closed:
+                        unclosed_arms.append(side)
+
+            contact_avail, contact_active, contact_links = _sim_contact_info(evidence)
+            no_contact_arms: list[str] = []
+            if contact_avail:
+                metrics["contact_available"] = True
+                metrics["gripper_contact_active"] = contact_active
+                if contact_active is False:
+                    no_contact_arms = list(expected_arms)
+                elif contact_active is True:
+                    sides = _contacting_arm_sides(contact_links)
+                    if sides:
+                        no_contact_arms = [s for s in expected_arms if s not in sides]
+
+            tipped = False
+            if t_after is not None:
+                up_cos = _upright_cos(t_after[1])
+                tilt = _tilt_deg(t_after[1])
+                metrics["target_upright_cos"] = round(up_cos, 4)
+                metrics["target_tilt_deg"] = round(tilt, 2)
+                notes.append(f"tilt={tilt:.1f}deg")
+                tipped = up_cos < self._cfg.target_upright_cos_min
+
+            if missed_arms:
+                metrics["missed_arms"] = missed_arms
+                status = _worst_status(status, "FAIL")
+                grasp_fail_code = "GRASP_MISSED_EMPTY"
+                grasp_fail_advice = (
+                    f"抓取阶段 {block_id} [{', '.join(missed_arms)}] 夹爪空闭未抓到提手 "
+                    f"({grip_str})；检查抓点偏移、底盘站位精度与提手高度对齐。"
+                )
+            elif unclosed_arms:
+                metrics["unclosed_arms"] = unclosed_arms
+                status = _worst_status(status, "FAIL")
+                grasp_fail_code = "GRASP_GRIPPER_NOT_CLOSED"
+                grasp_fail_advice = (
+                    f"抓取阶段 {block_id} [{', '.join(unclosed_arms)}] 夹爪未闭合 "
+                    f"({grip_str})；检查夹爪控制指令、碰撞卡滞或关节限位。"
+                )
+            elif no_contact_arms:
+                metrics["no_contact_arms"] = no_contact_arms
+                status = _worst_status(status, "FAIL")
+                grasp_fail_code = "GRASP_NO_CONTACT"
+                grasp_fail_advice = (
+                    f"抓取阶段 {block_id} [{', '.join(no_contact_arms)}] 未建立物理接触 "
+                    f"(contact={contact_active}, {grip_str})；检查抓点对齐与提手漏抓。"
+                )
+            elif tipped:
+                status = _worst_status(status, "FAIL")
+                grasp_fail_code = "GRASP_TARGET_TIPPED"
+                grasp_fail_advice = (
+                    f"抓取阶段 {block_id} 导致目标箱子倾倒 "
+                    f"(tilt={metrics.get('target_tilt_deg', 0.0):.1f}deg)；检查抓点偏移与接触推力。"
+                )
+
+        elif bid == "first_pull_out":
+            l_grip, r_grip = _gripper_open_fractions(self._interface)
+            grip_by_side = {"left": l_grip, "right": r_grip}
+            first_arm = str((self._job.bindings or {}).get("first_arm") or "").strip().lower()
+            pull_dxy = (
+                math.hypot(t_after[0][0] - t_before[0][0], t_after[0][1] - t_before[0][1])
+                if (t_before is not None and t_after is not None)
+                else None
+            )
+            raw_delta = (self._job.bindings or {}).get("first_pull_delta")
+            cmd_pull = (
+                math.hypot(float(raw_delta[0]), float(raw_delta[1]))
+                if (
+                    isinstance(raw_delta, Sequence)
+                    and not isinstance(raw_delta, (str, bytes))
+                    and len(raw_delta) >= 2
+                )
+                else 0.0
+            )
+            up_cos = _upright_cos(t_after[1]) if t_after is not None else 1.0
+            tilt = _tilt_deg(t_after[1]) if t_after is not None else 0.0
+            metrics.update(
+                {
+                    "target_pull_dxy_m": round(pull_dxy, 5) if pull_dxy is not None else None,
+                    "expected_pull_m": round(cmd_pull, 5),
+                    "first_arm": first_arm,
+                    "l_grip": l_grip,
+                    "r_grip": r_grip,
+                }
+            )
+            if t_after is not None:
+                metrics["target_upright_cos"] = round(up_cos, 4)
+                metrics["target_tilt_deg"] = round(tilt, 2)
+            grip_str = _format_grip_pair(l_grip, r_grip)
+            pull_str = "NA" if pull_dxy is None else f"{pull_dxy * 1000.0:.1f}mm"
+            notes.append(f"pull_dxy={pull_str} {grip_str}")
+            if t_after is not None:
+                notes.append(f"tilt={tilt:.1f}deg")
+
+            min_req = (
+                min(self._cfg.pull_min_displacement_m, 0.45 * cmd_pull)
+                if (cmd_pull >= 0.03 and self._cfg.pull_min_displacement_m > 0.0)
+                else 0.0
+            )
+            insufficient_pull = pull_dxy is not None and min_req > 0.0 and pull_dxy < min_req
+            grip_empty = False
+            grip_open = False
+            if (
+                not self._hook_before_close
+                and first_arm in ("left", "right")
+                and grip_by_side.get(first_arm) is not None
+            ):
+                fg = float(grip_by_side[first_arm])
+                grip_empty = self._cfg.grasp_grip_min_closed > 0.0 and fg < self._cfg.grasp_grip_min_closed
+                grip_open = self._cfg.grasp_grip_max_closed < 1.0 and fg > self._cfg.grasp_grip_max_closed
+            contact_avail, contact_active, _ = _sim_contact_info(evidence)
+            if contact_avail:
+                metrics["contact_available"] = True
+                metrics["gripper_contact_active"] = contact_active
+            no_contact = contact_avail and contact_active is False
+            tipped = t_after is not None and up_cos < self._cfg.target_upright_cos_min
+
+            if insufficient_pull or grip_empty or grip_open or no_contact or tipped:
+                status = _worst_status(status, "FAIL")
+                grasp_fail_code = "FIRST_PULL_MISSED_GRASP"
+                reasons: list[str] = []
+                if insufficient_pull:
+                    reasons.append(f"位移不足({pull_str} < {min_req * 1000.0:.1f}mm)")
+                if grip_empty:
+                    reasons.append(f"{first_arm}空闭")
+                elif grip_open:
+                    reasons.append(f"{first_arm}未闭合")
+                if no_contact:
+                    reasons.append("无物理接触")
+                if tipped:
+                    reasons.append(f"箱体倾倒({tilt:.1f}deg)")
+                grasp_fail_advice = (
+                    f"侧向拉出失败 [{first_arm or 'unknown'}] ({', '.join(reasons)}, {grip_str})；"
+                    "说明首臂未稳固抓住提手或发生滑脱，已提前中止避免第二臂误碰撞。"
+                )
+
         elif phase == "pick" and t_after is not None:
             lift_dz = float(t_after[0][2]) - float(self._target_initial_pos[2])
             self._pick_lifted_z = float(t_after[0][2])
             up_cos = _upright_cos(t_after[1])
             tilt = _tilt_deg(t_after[1])
+            l_grip, r_grip = _gripper_open_fractions(self._interface)
+            grip_str = _format_grip_pair(l_grip, r_grip)
             metrics.update(
                 {
                     "target_lift_dz_m": round(lift_dz, 5),
                     "target_upright_cos": round(up_cos, 4),
                     "target_tilt_deg": round(tilt, 2),
+                    "l_grip": l_grip,
+                    "r_grip": r_grip,
                 }
             )
-            notes.append(f"target_dz={lift_dz:+.3f}m tilt={tilt:.1f}deg")
+            notes.append(f"target_dz={lift_dz:+.3f}m tilt={tilt:.1f}deg {grip_str}")
+
+            # Asymmetric one-handed empty grip catches single-hand slip/miss even if partial lift occurred.
+            if (
+                l_grip is not None
+                and r_grip is not None
+                and self._cfg.grasp_grip_min_closed > 0.0
+                and min(l_grip, r_grip) < self._cfg.grasp_grip_min_closed
+                and max(l_grip, r_grip) >= 0.18
+            ):
+                empty_arms = [
+                    s
+                    for s, v in (("left", l_grip), ("right", r_grip))
+                    if v < self._cfg.grasp_grip_min_closed
+                ]
+                metrics["missed_arms"] = empty_arms
+                status = _worst_status(status, "FAIL")
+                grasp_fail_code = "GRASP_MISSED_EMPTY"
+                grasp_fail_advice = (
+                    f"抬升阶段单手空抓 ({', '.join(empty_arms)} 夹爪空闭，{grip_str})；"
+                    "检查该侧抓点对齐与提手碰撞。"
+                )
+
             if lift_dz < self._cfg.target_lift_min_m or up_cos < self._cfg.target_upright_cos_min:
                 status = _worst_status(status, "FAIL")
+                if grasp_fail_code is None:
+                    grip_pairs = [(s, v) for s, v in (("left", l_grip), ("right", r_grip)) if v is not None]
+                    unclosed = [
+                        s
+                        for s, v in grip_pairs
+                        if self._cfg.grasp_grip_max_closed < 1.0 and v > self._cfg.grasp_grip_max_closed
+                    ]
+                    missed = [
+                        s
+                        for s, v in grip_pairs
+                        if self._cfg.grasp_grip_min_closed > 0.0 and v < self._cfg.grasp_grip_min_closed
+                    ]
+                    contact_avail, contact_active, _ = _sim_contact_info(evidence)
+                    max_g = max((v for _, v in grip_pairs), default=0.0)
+                    if missed and (max_g >= 0.18 or (contact_avail and contact_active is False)):
+                        metrics["missed_arms"] = missed
+                        grasp_fail_code = "GRASP_MISSED_EMPTY"
+                        grasp_fail_advice = (
+                            f"抬升失败：[{', '.join(missed)}] 夹爪空闭未抓到提手 ({grip_str})；"
+                            "检查 grasp 偏移、夹爪闭合位置与提手对齐。"
+                        )
+                    elif unclosed:
+                        metrics["unclosed_arms"] = unclosed
+                        grasp_fail_code = "GRASP_GRIPPER_NOT_CLOSED"
+                        grasp_fail_advice = (
+                            f"抬升失败：[{', '.join(unclosed)}] 夹爪未闭合 ({grip_str})；"
+                            "检查夹爪指令或卡滞。"
+                        )
 
         elif phase == "transit" and t_after is not None:
             abs_z = float(t_after[0][2])
@@ -975,14 +1336,21 @@ class StreamJobJudge:
             if abs_z < 0.25 or up_cos < self._cfg.target_upright_cos_min:
                 status = _worst_status(status, "FAIL")
 
-        elif phase == "place":
+        elif phase in ("place", "slide_in_push"):
             l_grip, r_grip = _gripper_open_fractions(self._interface)
             metrics["l_grip"] = l_grip
             metrics["r_grip"] = r_grip
             metrics.update(self._spread_drag_metrics)
             status = _worst_status(status, self._spread_drag_status)
 
-            grip_vals = [g for g in (l_grip, r_grip) if g is not None]
+            hold_outer = bool((self._job.bindings or {}).get("place_slide_hold_outer", False))
+            slide = _job_slide_in_arm(self._job).lower()
+            if phase == "place" and hold_outer and slide in ("left", "right"):
+                # Outer arm stays intentionally closed here to hold crate for slide_in_push.
+                inner_grip = r_grip if slide == "left" else l_grip
+                grip_vals = [inner_grip] if inner_grip is not None else []
+            else:
+                grip_vals = [g for g in (l_grip, r_grip) if g is not None]
             if grip_vals:
                 min_grip = min(grip_vals)
                 if min_grip < self._cfg.grip_open_fail_min:
@@ -1017,7 +1385,7 @@ class StreamJobJudge:
         forced_hold_conflict = (
             status != "FAIL"
             and self._cfg.detect_wbc_conflict
-            and phase in ("grasp", "pick", "place")
+            and phase in _ACTIVE_MANIP_PHASES
             and evidence.get("fsm_in_hold") is True
         )
         if forced_hold_conflict:
@@ -1029,6 +1397,9 @@ class StreamJobJudge:
         if status == "FAIL":
             if forced_hold_conflict:
                 failure_code = "WBC_TRACKING_CONFLICT"
+            elif grasp_fail_code is not None:
+                failure_code = grasp_fail_code
+                advice = grasp_fail_advice
             elif phase == "pick" and (
                 metrics.get("target_lift_dz_m", 1.0) < self._cfg.target_lift_min_m
                 or metrics.get("target_upright_cos", 1.0) < self._cfg.target_upright_cos_min
@@ -1041,8 +1412,14 @@ class StreamJobJudge:
             ):
                 failure_code = "TARGET_DROPPED_IN_TRANSIT"
                 advice = "转运阶段箱子掉落或倾倒；检查夹持稳固性、coupled_hands_lift 高度及折腰轨迹。"
-            elif phase == "place":
-                grip_vals_chk = [g for g in (metrics.get("l_grip"), metrics.get("r_grip")) if g is not None]
+            elif phase in ("place", "slide_in_push"):
+                hold_outer_chk = bool((self._job.bindings or {}).get("place_slide_hold_outer", False))
+                slide_chk = _job_slide_in_arm(self._job).lower()
+                if phase == "place" and hold_outer_chk and slide_chk in ("left", "right"):
+                    inner_val = metrics.get("r_grip") if slide_chk == "left" else metrics.get("l_grip")
+                    grip_vals_chk = [inner_val] if inner_val is not None else []
+                else:
+                    grip_vals_chk = [g for g in (metrics.get("l_grip"), metrics.get("r_grip")) if g is not None]
                 if grip_vals_chk and min(grip_vals_chk) < self._cfg.grip_open_fail_min:
                     failure_code = "GRIPPER_STALLED_AT_PLACE"
                     advice = "放置结束时夹爪仍未完全打开；检查 PlaceRel 释放与退爪阶段的夹爪命令及 settle 等待。"
@@ -1079,6 +1456,9 @@ class StreamJobJudge:
                 failure_code = "NON_TARGET_DISTURBED"
                 advice = f"阶段 {phase} 碰动了周围箱子 [{moved}]；检查导航绕行路线、抬升高度 (coupled_hands_lift) 或后撤清理距离。"
 
+        if phase in ("place", "slide_in_push"):
+            self._spread_drag_status = "PASS"
+            self._spread_drag_metrics = {}
         self._phase_start_poses = after_poses
         return self._record_check(
             phase=phase,

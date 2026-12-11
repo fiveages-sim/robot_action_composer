@@ -127,7 +127,7 @@ flowchart LR
 - **条件块 `when: "${flag}"`**：解析后为假值（`False`、`0`、`""`、`"0"`、`"false"`、`"no"`、`"off"`）的块（或 `parallel` 内子块）会被裁掉；若 `parallel` 仅剩 1 个子块则自动拆包为顺序块。
 
 `StreamScheduler` 会根据层高、货位与可用接近侧计算绑定变量，常见包括：
-- 物体与托盘：`item_key`、`crate_height`、`source_object_key`、`sink_object_key`、`source_layout`、`sink_layout`、`pick_slot`、`place_slot`、`place_layer`、`pick_side`、`place_side`、`pick_approach_distance`、`place_via_waypoints`、`place_lateral_offset`、`place_slide_in_arm`、`place_slide_in_offset`
+- 物体与托盘：`item_key`、`crate_height`、`source_object_key`、`sink_object_key`、`source_layout`、`sink_layout`、`pick_slot`、`place_slot`、`place_layer`、`pick_side`、`place_side`、`pick_approach_distance`、`place_via_waypoints`、`place_lateral_offset`、`place_slide_in_arm`、`place_slide_in_offset`（配合 [`SKILLS_REFERENCE.md`](SKILLS_REFERENCE.md) 中的 `nav.navigate_to_pallet` `via_world_waypoints`/`direct_approach_max_dist_m` 与 `nav.navigate_relative` `mode: direct`，实现连续过点与短距 `cmd_vel_nav` 直驱贴靠/退离）
 - 单手先拖出 vs 双臂直抓分流：`needs_lateral_pull` / `can_bimanual_pick`、`first_arm`、`second_arm`、`first_grasp_id`、`second_grasp_id`、`left_grasp_id`、`right_grasp_id`、`*_object_offset`、`*_prepare_offset`、`first_pull_delta`、`enable_second_arm_commands`
 - 机器人姿态表：`retract_*`、`pre_pick_*`、`place_fold_waist_positions`
 
@@ -183,7 +183,7 @@ motion-generation --robot fiveages_w2 --task-key stream_pallet_transfer --scene 
 
 > **后端兼容性提示**：
 > - `MotrixSocketBackend`（`--sim motrix` / `motrix-headless`）完整实现了 `list_prims`、批量读位姿与批量传送刚体，可直接配合 `prim_prefix` 与 `world_flow` 使用。
-> - `IsaacSimBackend` 当前未实现 `list_prims`；在 Isaac Sim 上运行 `stream` 任务需在 `stream.items` 中改用 `explicit_items` 显式列出箱体 prim 路径。
+> - `IsaacSimBackend` 已通过 Isaac 实体服务实现 `list_prims`、`get_entity_poses_world` 与 `set_body_poses_world`；若部分简化环境缺少对应服务，仍可在 `stream.items` 中使用 `explicit_items` 显式列出箱体 prim 路径。
 
 ### 3.5 相关模块位置
 

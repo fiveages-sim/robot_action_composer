@@ -1189,6 +1189,12 @@ def test_stream_scheduler_agibot_g2_and_yaml_posture_overrides() -> None:
     assert w2_job.bindings["pick_approach_distance"] == 0.52
     assert abs(w2_job.bindings["left_object_offset"][0]) == pytest.approx(0.0125)
     assert abs(w2_job.bindings["right_object_offset"][0]) == pytest.approx(0.0125)
+    assert abs(w2_job.bindings["first_object_offset"][0]) == pytest.approx(0.011)
+    assert abs(w2_job.bindings["second_object_offset"][0]) == pytest.approx(0.011)
+    assert w2_job.bindings["pick_lateral_offset"] == pytest.approx(0.0)
+    assert abs(w2_job.bindings["second_prepare_offset"][0]) == pytest.approx(0.12)
+    assert w2_job.bindings["recenter_position_delta"] == pytest.approx([-0.12, 0.0, 0.11])
+    assert w2_job.bindings["recenter_body_position"] is None
 
     g2_sched = StreamScheduler(cfg, robot_key="agibot_g2")
     g2_job = g2_sched.next_job(snap, 1)
@@ -1205,8 +1211,139 @@ def test_stream_scheduler_agibot_g2_and_yaml_posture_overrides() -> None:
     # G2 torso pitch sum j1+j2+j3 == 0 keeps torso upright
     b = g2_job.bindings["pre_pick_body_positions"]
     assert sum(b[:3]) == pytest.approx(0.0, abs=1e-6)
+    assert b == pytest.approx([-0.05, 0.10, -0.05, 0.0, 0.0])
+    assert g2_job.bindings["retract_body_positions"] == pytest.approx([-0.98, 1.96, -0.98, 0.0, 0.0])
+    assert g2_job.bindings["pick_approach_distance"] == pytest.approx(0.52)
+    assert g2_job.bindings["pick_lateral_offset"] == pytest.approx(-0.08)
+    assert abs(g2_job.bindings["second_prepare_offset"][0]) == pytest.approx(0.12)
     assert abs(g2_job.bindings["left_object_offset"][0]) == pytest.approx(0.0095)
     assert abs(g2_job.bindings["right_object_offset"][0]) == pytest.approx(0.0095)
+    assert abs(g2_job.bindings["first_object_offset"][0]) == pytest.approx(0.011)
+    assert abs(g2_job.bindings["second_object_offset"][0]) == pytest.approx(0.0095)
+    assert g2_job.bindings["recenter_position_delta"] == pytest.approx([-0.12, 0.0, 0.11])
+    assert g2_job.bindings["recenter_body_position"] is None
+
+    from robot_action_composer.task_runtime.stream.scheduler import BUILTIN_ROBOT_POSTURES
+    from robot_action_composer.task_runtime.stream.template import render_template_value
+
+    g2_postures = BUILTIN_ROBOT_POSTURES["agibot_g2"]
+    for layer_idx in (0, 1, 2, 3):
+        b_layer = compute_bimanual_crate_pick_binding(
+            pick_side="+y",
+            pick_slot=(0, 1),
+            source_layout=(2, 2),
+            pick_layer=layer_idx,
+            place_side="-y",
+            place_slot=(0, 0),
+            place_layer=0,
+            item_key="crate_gray_04",
+            source_object_key="pallet",
+            sink_object_key="pallet_01",
+            source_layout_str="2x2",
+            sink_layout_str="2x2",
+            item_height=0.23,
+            adjacent_occupied=True,
+            sink_layout=(2, 2),
+            place_adjacent_occupied=False,
+            postures=g2_postures,
+        )
+        assert b_layer["recenter_position_delta"] == pytest.approx([-0.12, 0.0, 0.11])
+        assert b_layer["recenter_body_position"] is None
+
+    # G2 lateral-pull navigation offset shifts +0.08m toward first_arm (+Y_base for left, -Y_base for right)
+    for pick_side, pick_slot, expected_first_arm, expected_lat in (
+        ("+y", (0, 1), "right", -0.08),
+        ("+y", (1, 1), "left", 0.08),
+        ("-y", (0, 0), "left", 0.08),
+        ("-y", (1, 0), "right", -0.08),
+    ):
+        b_side = compute_bimanual_crate_pick_binding(
+            pick_side=pick_side,
+            pick_slot=pick_slot,
+            source_layout=(2, 2),
+            pick_layer=3,
+            place_side="-y",
+            place_slot=(0, 0),
+            place_layer=0,
+            item_key="crate_gray_04",
+            source_object_key="pallet",
+            sink_object_key="pallet_01",
+            source_layout_str="2x2",
+            sink_layout_str="2x2",
+            item_height=0.23,
+            adjacent_occupied=True,
+            sink_layout=(2, 2),
+            place_adjacent_occupied=False,
+            postures=g2_postures,
+        )
+        assert b_side["first_arm"] == expected_first_arm
+        assert b_side["pick_lateral_offset"] == pytest.approx(expected_lat)
+
+    # G2 bimanual (adjacent_occupied=False): zero lateral offset, closer pick_approach_distance_bimanual and compensates recenter dx
+    for layer_idx, expected_bi_delta in (
+        (0, [-0.10, 0.0, 0.11]),
+        (3, [-0.06, 0.0, 0.11]),
+    ):
+        b_bi = compute_bimanual_crate_pick_binding(
+            pick_side="+y",
+            pick_slot=(1, 1),
+            source_layout=(2, 2),
+            pick_layer=layer_idx,
+            place_side="-y",
+            place_slot=(0, 0),
+            place_layer=0,
+            item_key="crate_yellow_04",
+            source_object_key="pallet",
+            sink_object_key="pallet_01",
+            source_layout_str="2x2",
+            sink_layout_str="2x2",
+            item_height=0.23,
+            adjacent_occupied=False,
+            sink_layout=(2, 2),
+            place_adjacent_occupied=False,
+            postures=g2_postures,
+        )
+        assert b_bi["pick_approach_distance"] == pytest.approx(0.46)
+        assert b_bi["pick_lateral_offset"] == pytest.approx(0.0)
+        assert b_bi["recenter_position_delta"] == pytest.approx(expected_bi_delta)
+
+    # W2 bimanual keeps pick_approach_distance=0.52 and recenter=[-0.12, 0.0, 0.11]
+    w2_bi = compute_bimanual_crate_pick_binding(
+        pick_side="+y",
+        pick_slot=(1, 1),
+        source_layout=(2, 2),
+        pick_layer=3,
+        place_side="-y",
+        place_slot=(0, 0),
+        place_layer=0,
+        item_key="crate_yellow_04",
+        source_object_key="pallet",
+        sink_object_key="pallet_01",
+        source_layout_str="2x2",
+        sink_layout_str="2x2",
+        item_height=0.23,
+        adjacent_occupied=False,
+        sink_layout=(2, 2),
+        place_adjacent_occupied=False,
+        postures=BUILTIN_ROBOT_POSTURES["fiveages_w2"],
+    )
+    assert w2_bi["pick_approach_distance"] == pytest.approx(0.52)
+    assert w2_bi["pick_lateral_offset"] == pytest.approx(0.0)
+    assert w2_bi["recenter_position_delta"] == pytest.approx([-0.12, 0.0, 0.11])
+
+    rendered_none = render_template_value({"body_position": "${recenter_body_position}"}, w2_job.bindings)
+    assert rendered_none["body_position"] is None
+    rendered_g2 = render_template_value(
+        {
+            "body_position": "${recenter_body_position}",
+            "nav_to_pallet_align": {"lateral_offset_m": "${pick_lateral_offset}"},
+            "nav_to_pallet": {"lateral_offset_m": "${pick_lateral_offset}"},
+        },
+        g2_job.bindings,
+    )
+    assert rendered_g2["body_position"] is None
+    assert rendered_g2["nav_to_pallet_align"]["lateral_offset_m"] == pytest.approx(-0.08)
+    assert rendered_g2["nav_to_pallet"]["lateral_offset_m"] == pytest.approx(-0.08)
 
     # Explicit YAML stream.robot_postures overrides built-in table
     override_task = {
@@ -1230,6 +1367,15 @@ def test_stream_scheduler_agibot_g2_and_yaml_posture_overrides() -> None:
                     "bimanual_pick_offset_x": 0.010,
                     "place_slide_in_offset": 0.25,
                     "place_lateral_offset": 0.21,
+                    "recenter_position_delta": [-0.09, 0.0, 0.02],
+                    "layer_recenter_deltas": {
+                        0: [-0.11, 0.0, 0.15],
+                        3: [-0.07, 0.0, -0.02],
+                    },
+                    "layer_recenter_body_positions": {
+                        0: [0.12, 0.0, 0.75],
+                        3: [0.10, 0.0, 1.07],
+                    },
                 }
             },
         },
@@ -1240,6 +1386,26 @@ def test_stream_scheduler_agibot_g2_and_yaml_posture_overrides() -> None:
     assert g2_override.bindings["pre_pick_body_positions"] == [-0.1, 0.2, -0.1, 0.0, 0.0]
     assert g2_override.bindings["pick_approach_distance"] == 0.55
     assert abs(g2_override.bindings["left_object_offset"][0]) == pytest.approx(0.010)
+    assert g2_override.bindings["recenter_position_delta"] == pytest.approx([-0.07, 0.0, -0.02])
+    assert g2_override.bindings["recenter_body_position"] == pytest.approx([0.10, 0.0, 1.07])
+
+    # Single-vector YAML recenter_position_delta without layer_recenter_deltas also works
+    override_single = {
+        "task_key": "stream_test",
+        "stream": {
+            **base_task["stream"],
+            "robot_postures": {
+                "agibot_g2": {
+                    **override_task["stream"]["robot_postures"]["agibot_g2"],
+                    "layer_recenter_deltas": None,
+                }
+            },
+        },
+    }
+    cfg3 = parse_stream_config(override_single)
+    g2_single = StreamScheduler(cfg3, robot_key="agibot_g2").next_job(snap, 1)
+    assert g2_single is not None
+    assert g2_single.bindings["recenter_position_delta"] == pytest.approx([-0.09, 0.0, 0.02])
 
     # Custom place_slide_in_offset & place_lateral_offset apply only when place_adjacent_occupied=True
     custom_postures = cfg2.robot_postures["agibot_g2"]
@@ -1312,3 +1478,214 @@ def test_stream_scheduler_agibot_g2_and_yaml_posture_overrides() -> None:
     )
     assert b_clear["place_slide_in_offset"] == pytest.approx(0.0)
     assert b_clear["place_lateral_offset"] == pytest.approx(0.0)
+    assert b_clear["place_slide_hold_outer"] is False
+    assert b_clear["place_slide_retract_left_arm_positions"] == []
+    assert b_clear["place_slide_retract_right_arm_positions"] == []
+    assert b_clear["place_slide_mode_commands"] == []
+
+    # Verify hold-outer retract arm & mode bindings for slide=left and slide=right
+    assert b_left["place_slide_hold_outer"] is True
+    assert b_left["place_slide_retract_left_arm_positions"] == []
+    assert b_left["place_slide_retract_right_arm_positions"] == list(custom_postures.retract_right_arm_positions)
+    assert b_left["place_slide_mode_commands"] == ["RIGHT_ARM_DISABLE", "BODY_FREE"]
+
+    assert b_right["place_slide_hold_outer"] is True
+    assert b_right["place_slide_retract_left_arm_positions"] == list(custom_postures.retract_left_arm_positions)
+    assert b_right["place_slide_retract_right_arm_positions"] == []
+    assert b_right["place_slide_mode_commands"] == ["LEFT_ARM_DISABLE", "BODY_FREE"]
+
+
+def test_ee_tip_pose_cache_shared_across_contexts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shared ee_tip_pose_cache prevents re-querying moving finger prims across stream jobs."""
+    from types import SimpleNamespace
+
+    from geometry_msgs.msg import Pose
+    from robot_action_composer.motion_generation.sequence.cartesian_stages import (
+        ArmSide,
+        ArmTarget,
+        StageTarget,
+    )
+    from robot_action_composer.task_runtime.placement import frames as frames_mod
+    from robot_action_composer.task_runtime.runner import build_queue_runtime_context
+
+    shared_tip_cache: dict[tuple[str, str], Any] = {}
+    calls: list[tuple[str, str]] = []
+    finger_offset_z = 0.0
+
+    def fake_resolve_prim_relative_pose(
+        parent_prim_path: str,
+        tip_prim_path: str,
+        *,
+        cache: dict[tuple[str, str], Any] | None = None,
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        key = (parent_prim_path, tip_prim_path)
+        if cache is not None and key in cache:
+            return cache[key]
+        calls.append(key)
+        val = ((0.0, 0.0, 0.095 + finger_offset_z), (0.0, 0.0, 0.0, 1.0))
+        if cache is not None:
+            cache[key] = val
+        return val
+
+    monkeypatch.setattr(frames_mod, "resolve_prim_relative_pose", fake_resolve_prim_relative_pose)
+
+    pair_left = SimpleNamespace(
+        parent_prim="/World/G2/Left/tcp_origin",
+        tip_prim="/World/G2/Left/RG75/left_finger/pad_tcp",
+        parent_frame="{arm}_tcp",
+    )
+    robot_cfg = SimpleNamespace(
+        gripper_control_mode="target_command",
+        base_link_entity_path="/World/G2/G2_Chassis/base_footprint",
+        ee_tip={"left": pair_left},
+    )
+    runtime = SimpleNamespace(
+        single_arm=SimpleNamespace(
+            common=SimpleNamespace(arm="left", gripper_open=1.0, gripper_closed=0.0)
+        ),
+        carry=None,
+        place=None,
+        handover=None,
+        drawer=None,
+        objects=None,
+        active_object="",
+        frame_id="base_footprint",
+        base_link_entity_path="",
+    )
+    ctx1 = build_queue_runtime_context(
+        interface=SimpleNamespace(),
+        robot_cfg=robot_cfg,
+        sim_time=SimpleNamespace(),
+        runtime=runtime,
+        use_stamped=True,
+        use_isaac_base_pose=False,
+        ee_tip_pose_cache=shared_tip_cache,
+    )
+    ctx2 = build_queue_runtime_context(
+        interface=SimpleNamespace(),
+        robot_cfg=robot_cfg,
+        sim_time=SimpleNamespace(),
+        runtime=runtime,
+        use_stamped=True,
+        use_isaac_base_pose=False,
+        ee_tip_pose_cache=shared_tip_cache,
+    )
+    assert ctx1.ee_tip_pose_cache is shared_tip_cache
+    assert ctx2.ee_tip_pose_cache is shared_tip_cache
+
+    target_pose = Pose()
+    target_pose.position.x = 0.72
+    target_pose.position.y = 0.30
+    target_pose.position.z = 1.02
+    target_pose.orientation.w = 1.0
+    stages = [StageTarget(name="S1", left=ArmTarget(pose=target_pose, gripper=0.0))]
+
+    out1 = frames_mod.stages_in_command_ee_frame_from_usd(
+        ctx1, stages, arm_side=ArmSide.LEFT, label="job1",
+    )
+    assert len(calls) == 1
+    assert out1[0].left is not None
+    assert out1[0].left.pose.position.z == pytest.approx(1.02 - 0.095)
+
+    # Simulate gripper left open (+38mm) at start of Job #2: ctx2 must still use cached closed offset.
+    finger_offset_z = 0.0384
+    out2 = frames_mod.stages_in_command_ee_frame_from_usd(
+        ctx2, stages, arm_side=ArmSide.LEFT, label="job2",
+    )
+    assert len(calls) == 1
+    assert out2[0].left is not None
+    assert out2[0].left.pose.position.z == pytest.approx(1.02 - 0.095)
+
+
+def test_should_retract_after_place_and_pick_via_waypoints() -> None:
+    import math
+
+    # 1) max_jobs=2: Job #1 skips retract_after_place, Job #2 keeps it; build_job_runtime filters accordingly.
+    entry = _sample_task_entry()
+    entry["task_queue"] = [
+        {"skill": "nav.navigate_to_pallet", "id": "nav_to_pallet"},
+        {"skill": "single_arm.pick", "id": "first_pick"},
+        {"skill": "dual_arm.place_on_pallet", "id": "place_on_sink"},
+        {
+            "skill": "joint.movej_to_config",
+            "id": "retract_after_place",
+            "when": "${should_retract_after_place}",
+        },
+    ]
+    entry["skill_defaults"]["retract_after_place"] = {
+        "body_positions": "${retract_body_positions}",
+    }
+    entry["stream"]["policy"]["max_jobs"] = 2
+
+    cfg = parse_stream_config(entry, scene="default")
+    sim = FakeSimBackend()
+    obs = WorldStateObserver(cfg, objects=entry["objects"], base_link_entity_path=sim.robot_prim, backend=sim)
+    sched = StreamScheduler(cfg)
+
+    j1 = sched.next_job(obs.observe(), 1)
+    assert j1 is not None
+    assert j1.bindings["should_retract_after_place"] is False
+    _rt1, q1 = build_job_runtime(entry, scene="default", job=j1, item_pool=cfg.items)
+    assert [b["id"] for b in q1] == ["nav_to_pallet", "first_pick", "place_on_sink"]
+
+    sim.poses["/World/default/crates/crate_gray_04"] = ((0.3, 2.667, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+    j2 = sched.next_job(obs.observe(), 2)
+    assert j2 is not None
+    assert j2.bindings["should_retract_after_place"] is True
+    _rt2, q2 = build_job_runtime(entry, scene="default", job=j2, item_pool=cfg.items)
+    assert [b["id"] for b in q2] == [
+        "nav_to_pallet",
+        "first_pick",
+        "place_on_sink",
+        "retract_after_place",
+    ]
+
+    # 2) Drained sources (world_flow disabled, 1 item left) -> True
+    entry_last_src = _sample_task_entry()
+    entry_last_src["stream"]["world_flow"]["enabled"] = False
+    entry_last_src["stream"]["policy"]["max_jobs"] = None
+    cfg_last_src = parse_stream_config(entry_last_src, scene="default")
+    sim_last_src = FakeSimBackend()
+    for p in list(sim_last_src.crate_links)[1:]:
+        sim_last_src.poses[p] = ((8.0, 8.0, 0.02), (0.0, 0.0, 0.0, 1.0), 0.0)
+    sim_last_src.poses[sim_last_src.crate_links[0]] = ((0.3, 0.2, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+    obs_last_src = WorldStateObserver(
+        cfg_last_src, objects=entry_last_src["objects"], base_link_entity_path=sim_last_src.robot_prim, backend=sim_last_src
+    )
+    j_last_src = StreamScheduler(cfg_last_src).next_job(obs_last_src.observe(), 1)
+    assert j_last_src is not None
+    assert j_last_src.bindings["should_retract_after_place"] is True
+
+    # 3) Sink reaches recycle_at_count with world_flow enabled -> True
+    entry_sink_full = _sample_task_entry()
+    entry_sink_full["stream"]["world_flow"]["enabled"] = True
+    entry_sink_full["stream"]["sinks"][0]["recycle_at_count"] = 2
+    cfg_sink_full = parse_stream_config(entry_sink_full, scene="default")
+    sim_sink_full = FakeSimBackend()
+    sim_sink_full.poses["/World/default/crates/crate_gray_04"] = ((0.3, 2.667, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+    obs_sink_full = WorldStateObserver(
+        cfg_sink_full, objects=entry_sink_full["objects"], base_link_entity_path=sim_sink_full.robot_prim, backend=sim_sink_full
+    )
+    j_sink_full = StreamScheduler(cfg_sink_full).next_job(obs_sink_full.observe(), 2)
+    assert j_sink_full is not None
+    assert j_sink_full.bindings["should_retract_after_place"] is True
+
+    # 4) pick_via_waypoints: clear corridor vs blocking pallet between robot_xy and -y pick_side
+    sim_wp = FakeSimBackend()
+    obs_wp = WorldStateObserver(cfg, objects=entry["objects"], base_link_entity_path=sim_wp.robot_prim, backend=sim_wp)
+    sched_wp = StreamScheduler(cfg)
+    # Default robot at (-2.3, 1.3), +y pick_side -> clear corridor
+    sim_wp.poses[sim_wp.robot_prim] = ((0.3, 1.44, 0.04), (0.0, 0.0, 0.0, 1.0), 0.0)
+    assert sched_wp.next_job(obs_wp.observe(), 1).bindings["pick_via_waypoints"] == []
+
+    # Force -y pick (empty +y L3) while robot is at +Y side (0.3, 1.44) -> pallet at (0, 0) blocks path to -y!
+    sim_wp.poses["/World/default/crates/crate_gray_04"] = ((7.5, 8.0, 0.02), (0.0, 0.0, 0.0, 1.0), 0.0)
+    sim_wp.poses["/World/default/crates/crate_yellow_04"] = ((8.4, 8.0, 0.02), (0.0, 0.0, 0.0, 1.0), 0.0)
+    j_blocked = sched_wp.next_job(obs_wp.observe(), 3)
+    assert j_blocked is not None
+    assert j_blocked.bindings["pick_side"] == "-y"
+    assert j_blocked.bindings["pick_via_waypoints"] == [
+        pytest.approx([-1.65, 1.44, -math.pi * 0.5]),
+        pytest.approx([-1.65, -1.25, 0.0]),
+    ]
+

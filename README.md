@@ -2,13 +2,14 @@
 
 在 ROS 2 上编排机器人任务。任务写成 YAML，支持原子队列（`task_queue`）、声明式/交互式多段链（`chain`）与状态驱动连续搬运（`stream`），通过 `ROS2RobotInterface` 与仿真后端接口驱动机器人执行。
 
-这个包有三条命令，可以分开用：
+这个包有四条主要命令，可以分开用：
 
 | 命令 | 做什么 |
 |------|--------|
+| `fasim-launch` | 在项目目录下交互选择 `env/*.usd(a)` 与仿真后端（Motrix / Isaac PhysX / Isaac Newton），前台常驻运行；底层分别调用 `fasim-motrix` 与 `FaSim-Isaac/tools/launch_scene.sh` |
 | `ros2-stack` | 按机器人配置启动运控和导航。不负责任务内容 |
-| `motion-generation` | 选择机器人、任务（`task_queue` / `chain` / `stream`）和场景，支持直连或自动拉起 Motrix / Isaac Sim 执行 |
-| `grasp-generation` | 可选。头相机灵巧手抓取的调试界面。没装也不影响前面两条 |
+| `motion-generation` | 选择机器人、任务（`task_queue` / `chain` / `stream`）和场景，支持自动附着已运行的仿真或按需拉起执行 |
+| `grasp-generation` | 可选。头相机灵巧手抓取的调试界面。没装也不影响前面三条 |
 
 底层控制器、Nav2 服务器和仿真场景不在这个包里。这里只调用已经起来的 ROS 2 接口和 Isaac 的实体服务。
 
@@ -63,7 +64,12 @@ uv pip install -e submodules/robot_action_composer --no-deps
 ```bash
 cd examples/IsaacSim
 
-# 交互选择机器人、任务、场景
+# 在 fa-project-usd 项目目录内交互式启动仿真（常驻前台，支持历史记录与 `--` 透传参数）
+fasim-launch
+fasim-launch --sim motrix -- --render-quality performance --no-pip
+fasim-launch --sim isaac-newton -- --show-ui --no-autoplay
+
+# 交互选择机器人、任务、场景（若仿真已通过 fasim-launch 启动会自动附着）
 motion-generation
 
 # 指定原子任务 / 声明式 chain / 流式任务（可按需传 --sim 与 --max-jobs）
@@ -78,7 +84,7 @@ ros2-stack logs --robot fiveages_w2 -f
 ros2-stack stop --robot fiveages_w2
 ```
 
-`motion-generation` 扫描 `robots/` 下的 `robot.yaml` 和 `task_configs/`，一层厂商目录也可以。语言用 `--lang zh` 或环境变量 `MOTION_GENERATION_LANG`。上次的选择记在工作区的 `.motion_last.json`。
+`motion-generation` 扫描 `robots/` 下的 `robot.yaml` 和 `task_configs/`，一层厂商目录也可以。语言用 `--lang zh` 或环境变量 `MOTION_GENERATION_LANG`。上次的选择记在工作区的 `.motion_last.json`。`fasim-launch` 的上次场景/后端记录在 `.sim_last.json`，`fasim-motrix` 继续保留作为 Motrix 引擎的独立底层 CLI。
 
 可选抓取界面：
 
@@ -155,7 +161,7 @@ flowchart TB
 | `dataset_recording/` | 可选录制。运动仍走 `ROS2RobotInterface` |
 | `cli/` | 上面几条命令的入口 |
 
-导航技能在 `task_runtime/skills/navigation.py`，调用接口上的 `send_nav_goal` 和 `wait_nav_arrived`。纯编排不依赖 LeRobot 的 `ROS2Robot` 类。
+导航技能在 `task_runtime/skills/navigation.py`，封装 `NavigateToPose` / `NavigateThroughPoses` 与短距 `cmd_vel_nav`（无订阅者时回退 `cmd_vel`）闭环伺服。纯编排不依赖 LeRobot 的 `ROS2Robot` 类。
 
 ## 技能
 
@@ -181,7 +187,8 @@ flowchart TB
 | `nav.wait_nav_arrived` | `navigation.py` | 等待导航结束 |
 | `nav.navigate_to_pose` | `navigation.py` | 导航到给定位姿 |
 | `nav.navigate_to_object` | `navigation.py` | 导航到物体附近 |
-| `nav.navigate_relative` | `navigation.py` | 相对当前底盘移动 |
+| `nav.navigate_to_pallet` | `navigation.py` | 按托盘网格货位停靠（支持过点/直驱/精对准） |
+| `nav.navigate_relative` | `navigation.py` | 相对当前底盘移动（支持 `mode: direct`） |
 | `dex_hand.auto_grasp` | `dex_hand.py` | 头相机灵巧手抓取 |
 | `joint.movej_to_config` | `joint.py` | 关节运动到给定角度 |
 | `joint.goto_cached_joints` | `joint.py` | 回到缓存关节角 |

@@ -129,6 +129,7 @@ class ManagedIsaacProcess:
         headless: bool = False,
         physics: str | None = None,
         asset_region: str | None = None,
+        no_atm: bool = False,
         startup_timeout_sec: float | None = None,
         keep_alive: bool = False,
     ) -> None:
@@ -144,6 +145,7 @@ class ManagedIsaacProcess:
             else os.environ.get("FASIM_ISAAC_ASSET_REGION", "").strip().lower()
         )
         self.asset_region = raw_region or None
+        self.no_atm = bool(no_atm)
         self.keep_alive = bool(keep_alive)
         self._proc: subprocess.Popen | None = None
         self._log_file: TextIO | None = None
@@ -166,6 +168,8 @@ class ManagedIsaacProcess:
             cmd.extend(["--physics", self.physics])
         if self.asset_region:
             cmd.extend(["--asset-region", self.asset_region])
+        if self.no_atm:
+            cmd.append("--no-atm")
 
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_file = open(self.log_path, "w", encoding="utf-8", buffering=1)

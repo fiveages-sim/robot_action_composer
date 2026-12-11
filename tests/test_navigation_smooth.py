@@ -255,3 +255,39 @@ def test_navigate_relative_direct_vs_nav2_fallback(monkeypatch) -> None:
     )
     assert servo_calls == []
     assert ctx.interface.navigate_to_pose.call_count == 2
+
+
+def test_world_nav_quick_reject_retries_at_250ms(monkeypatch) -> None:
+    calls = {"n": 0}
+
+    def _fake_nav(*_args, **_kwargs):
+        calls["n"] += 1
+        return calls["n"] >= 3
+
+    warnings: list[str] = []
+    monkeypatch.setattr(nav_mod, "log_warn", lambda msg: warnings.append(msg))
+    monkeypatch.setattr(nav_mod, "_refresh_base_pose", lambda _ctx: None)
+
+    ctx = _make_ctx()
+    ctx.interface.navigate_to_pose = _fake_nav
+    slept: list[float] = []
+    ctx.sim_time = SimpleNamespace(
+        now_seconds=lambda: 0.0,
+        sleep=lambda dt: slept.append(dt),
+    )
+
+    nav_mod._execute_world_nav(
+        ctx,
+        nav_x=1.0,
+        nav_y=2.0,
+        yaw=0.0,
+        frame_id="map",
+        timeout=10.0,
+        poll_period=0.1,
+        label="test",
+        log_context="pallet",
+    )
+    assert calls["n"] == 3
+    assert slept == [0.25, 0.25]
+    assert len(warnings) == 1
+    assert "0.25s" in warnings[0]

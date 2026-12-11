@@ -1783,6 +1783,7 @@ def run_motion_generation(
                     socket_path=socket_path,
                     headless=(sim_mode == "motrix-headless"),
                     robot_key=robot_key,
+                    no_atm=True,
                 )
             active_backend = MotrixSocketBackend(socket_path)
             motion_environment: Literal["sim", "real"] = "sim"
@@ -1805,6 +1806,7 @@ def run_motion_generation(
                     usd_path=env_scene_path,
                     headless=sim_mode.endswith("-headless"),
                     physics=resolved_isaac_physics,
+                    no_atm=True,
                     keep_alive=keep_sim,
                 )
             active_backend = IsaacSimBackend()

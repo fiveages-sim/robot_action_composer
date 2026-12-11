@@ -451,6 +451,12 @@ https://github.com/user-attachments/assets/db2da0f2-961a-4607-866d-6c431db5126f
 
 ## 3. 导航技能（`nav.*`）
 
+导航技能共享以下底层机制（见 [`navigation.py`](../robot_action_composer/task_runtime/skills/navigation.py)）：
+
+- **Action Server 发现等待**（`_ensure_nav_action_server_ready`）：发送目标前短暂等待 `wait_for_server` 完成 DDS 发现，避免首条目标冷启动超时。
+- **激活期快速拒绝重试**（`_run_with_quick_reject_retry`）：若 Nav2 刚拉起尚未完成生命周期激活导致目标在 `< 1.5s` 内被立即拒绝，则每 `0.25s` 自动重试（最多 `12` 次，仅首次打印告警）。
+- **短距闭环伺服**（`_servo_base_to_world_pose`）：短距贴靠/退离与精对准优先发布 `cmd_vel_nav`（经 Nav2 `velocity_smoother` 平滑；当 `cmd_vel_nav` 无订阅者时自动回退 `cmd_vel`），并在 `0.05s` 控制步内施加加速度斜率限制与低速退出门控（`hypot(vx, vy) <= 0.12 m/s`）。
+
 ### 3.1 `nav.send_nav_goal`
 
 - **效果**：非阻塞发送导航目标。
@@ -505,7 +511,7 @@ https://github.com/user-attachments/assets/db2da0f2-961a-4607-866d-6c431db5126f
 
 ### 3.5 `nav.navigate_relative`
 
-- **效果**：按基座当前朝向做相对导航位移。
+- **效果**：按基座当前朝向做相对导航位移；可选 `mode: direct` 在短距范围内直接闭环伺服移动，超限或失败时自动回退 Nav2。
 - **参数**：
   - **目标位姿配置**
     - `relative_position`（`[float,float,float]`，必填）：相对运动三元组 `[dx, dy, dyaw]`。
@@ -513,9 +519,39 @@ https://github.com/user-attachments/assets/db2da0f2-961a-4607-866d-6c431db5126f
       - `dy`：沿当前左向(+) / 右向(-)位移（米）。
       - `dyaw`：在当前偏航基础上叠加的旋转量（弧度）。
     - `frame_id`（`str`，默认 `map`）：目标坐标系。
+  - **短距直驱与回退**
+    - `mode`（`str`，默认 `"nav2"`）：`"nav2"` 走 Nav2 `navigate_to_pose`；`"direct"` 在距离 ≤ `direct_max_dist_m` 且 `|dyaw|` ≤ `direct_max_yaw_rad` 时直接通过 `_servo_base_to_world_pose` 伺服到位，否则回退 Nav2。
+    - `direct_max_dist_m`（`float`，默认 `1.0`）：允许直驱的最大平移距离（米）。
+    - `direct_max_yaw_rad`（`float`，默认 `π/4` ≈ `45°`）：允许直驱的最大偏航变化（弧度）。
+    - `pos_tol_m`（`float`，默认 `0.03`）、`yaw_tol_rad`（`float`，默认 `0.05`）：直驱收敛容差。
+    - `direct_timeout`（`float`，默认 `min(timeout, 10.0)`）：直驱超时（秒）。
+    - `max_v_xy`（`float`，默认 `0.42`）、`max_w_z`（`float`，默认 `0.60`）：直驱线速度与角速度上限。
   - **执行控制**
     - `timeout`（`float`，默认 `60.0`）：最大等待时间（秒）。
     - `poll_period`（`float`，默认 `0.1`）：轮询周期（秒）。
+
+### 3.6 `nav.navigate_to_pallet`
+
+- **效果**：查询托盘四条边中线（`edge_mid_pos_x` / `edge_mid_neg_x` / `edge_mid_pos_y` / `edge_mid_neg_y`）构建托盘网格坐标系，导航停靠到指定货位（`slot`）外侧；支持中继路径点 `NavigateThroughPoses` 连续过点、外侧对齐→内侧直驱贴靠、以及到达后精对准。
+- **参数**：
+  - **目标托盘与货位**
+    - `object_prim_path` / `object_key`（必填其一）：托盘根 prim 路径或对象键（不要指到边中线本身）。
+    - `approach_side`（`str`，必填）：接近边 `+x` / `-x` / `+y` / `-y`。
+    - `approach_distance`（`float`，必填）：最终停靠时底盘中心到所选边中线的向外距离（米）。
+    - `align_distance`（`float`，可选）：先停到更外侧预对准距离（须严格大于 `approach_distance`），再接近至 `approach_distance`。
+    - `layout`（`str`，必填）：网格布局，如 `2x2` 或 `3x3`。
+    - `slot`（`[int, int]`，可选）：显式 `[col, row]`；省略时按 `align_object_key`（缺省为当前 `active_object`）自动推算。
+    - `align_object_key`（`str`，可选）：未传 `slot` 时用于落格的物体键。
+    - `yaw`（`float`，可选）：覆盖默认面向托盘边的世界系偏航（弧度）。
+    - `lateral_offset_m`（`float`，可选，默认 `0.0`）：沿目标朝向 `+Y_base`（左正右负）横向平移停靠点（米）。
+  - **连续过点与短距直驱**
+    - `via_world_waypoints`（`list[[x, y] | [x, y, yaw]]`，可选）：世界系中继路径点；与首个托盘停靠点合并，通过 Nav2 `NavigateThroughPoses` 一次性连续通过（不可用时自动回退逐点 `NavigateToPose`）。
+    - `direct_approach_max_dist_m`（`float`，默认 `0.0`）：开启后（`> 0`），当 `approach` 段位置误差 ≤ 该阈值且偏航误差 ≤ `direct_approach_max_yaw_rad` 时，跳过 Nav2 改用 `_servo_base_to_world_pose` 直驱贴靠，并免去冗余的 `fine_align`。
+    - `direct_approach_max_yaw_rad`（`float`，默认 `35°` 对应弧度）、`direct_approach_max_v_xy`（`0.35`）、`direct_approach_max_w_z`（`0.55`）、`direct_approach_timeout`（`8.0`）。
+  - **精对准与执行控制**
+    - `fine_align_tol_m`（`float`，可选）：`> 0` 且未走直驱贴靠时，到达后用 `cmd_vel_nav`（回退 `cmd_vel`）精对准至该位置容差（米）。
+    - `fine_align_yaw_tol_rad`（`float`，默认 `0.035`）、`fine_align_timeout`（`float`，默认 `4.0`）：精对准偏航容差与超时。
+    - `frame_id`（`str`，默认 `map`）、`timeout`（`float`，默认 `60.0`）、`poll_period`（`float`，默认 `0.1`）：与 `nav.navigate_to_object` 相同。
 
 ---
 

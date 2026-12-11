@@ -49,6 +49,7 @@ class ParallelPickArmConfig:
     motion_frame_id: str | None = None
     tf_lookup_timeout: float | None = None
     arm_movel_duration: float | None = None
+    close_gripper: bool = True
     # 标定语义：ee_base / 工具系偏移按标称机物相对朝向标定；object 时按相对偏差左乘。
     ee_orientation_frame: str | None = None
     object_orientation_mode: str | None = None
@@ -214,6 +215,7 @@ def build_bimanual_parallel_pick_record_sequence(
         gripper_open=gripper_open,
         gripper_closed=gripper_closed,
         stage_prefix="ParallelPickL",
+        close_gripper=left.close_gripper,
     )
     right_seq = build_single_arm_pick_sequence(
         target_pose=right_target_pose,
@@ -226,6 +228,7 @@ def build_bimanual_parallel_pick_record_sequence(
         gripper_open=gripper_open,
         gripper_closed=gripper_closed,
         stage_prefix="ParallelPickR",
+        close_gripper=right.close_gripper,
     )
     if stagger_gripper_close:
         grasp_idx = next(

@@ -384,6 +384,7 @@ def build_queue_runtime_context(
     scene: str = "",
     object_resolution: Any | None = None,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
+    ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
 ) -> QueueRuntimeContext:
     """FSM / connect 之后构造 :class:`QueueRuntimeContext`。"""
     queue_task = runtime.single_arm
@@ -443,6 +444,7 @@ def build_queue_runtime_context(
         objects=objs,
         active_object=runtime.active_object,
         grasp_offset_cache=grasp_offset_cache if grasp_offset_cache is not None else {},
+        ee_tip_pose_cache=ee_tip_pose_cache if ee_tip_pose_cache is not None else {},
     )
 
 
@@ -572,6 +574,7 @@ def run_task_queue(
     object_resolution: Any | None = None,
     use_isaac_base_pose: bool = True,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
+    ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
 ) -> None:
     """Single entry: connect → FSM → execute ``task_queue`` blocks (and parallel groups)."""
     queue_tc = runtime.single_arm
@@ -617,6 +620,7 @@ def run_task_queue(
             scene=scene,
             object_resolution=object_resolution,
             grasp_offset_cache=grasp_offset_cache,
+            ee_tip_pose_cache=ee_tip_pose_cache,
         )
 
         for idx, spec in enumerate(specs):
@@ -677,6 +681,7 @@ def run_task_queue_on_connected_interface(
     scene: str = "",
     object_resolution: Any | None = None,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
+    ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
     hold_on_finish: bool = True,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
@@ -702,6 +707,7 @@ def run_task_queue_on_connected_interface(
         scene=scene,
         object_resolution=object_resolution,
         grasp_offset_cache=grasp_offset_cache,
+        ee_tip_pose_cache=ee_tip_pose_cache,
     )
 
     for idx, spec in enumerate(specs):
@@ -824,6 +830,7 @@ def run_task_queue_interactive_on_connected_interface(
     scene: str = "",
     object_resolution: Any | None = None,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
+    ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
     hold_on_finish: bool = True,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
@@ -849,6 +856,7 @@ def run_task_queue_interactive_on_connected_interface(
         scene=scene,
         object_resolution=object_resolution,
         grasp_offset_cache=grasp_offset_cache,
+        ee_tip_pose_cache=ee_tip_pose_cache,
     )
 
     total = len(specs)

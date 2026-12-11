@@ -178,6 +178,23 @@ def _navigate_to_world_park_pose(
     )
 
 
+def _queue_has_block_id(blocks: Any, target_id: str) -> bool:
+    for b in blocks or ():
+        if isinstance(b, Mapping):
+            if str(b.get("id") or "").strip() == target_id:
+                return True
+            par = b.get("parallel")
+            if isinstance(par, list) and _queue_has_block_id(par, target_id):
+                return True
+        else:
+            if str(getattr(b, "id", "") or "").strip() == target_id:
+                return True
+            par = getattr(b, "parallel", None)
+            if isinstance(par, list) and _queue_has_block_id(par, target_id):
+                return True
+    return False
+
+
 def run_stream_task(
     *,
     robot_cfg: Any,
@@ -291,6 +308,7 @@ def run_stream_task(
         flow_ctrl = world_flow or WorldFlowController(config)
         scheduler = StreamScheduler(config, robot_key=robot_key)
         grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
+        ee_tip_pose_cache: dict[tuple[str, str], Any] = {}
         if job_executor is not None:
             execute_fn = job_executor
         else:
@@ -378,7 +396,9 @@ def run_stream_task(
 
             idle_started_at = None
             attempt_counter += 1
-            if job_executor is None:
+            nav_align_cfg = (task_entry.get("skill_defaults") or {}).get("nav_to_pallet_align")
+            nav_align_handles_via = isinstance(nav_align_cfg, Mapping) and bool(nav_align_cfg.get("via_world_waypoints"))
+            if job_executor is None and not nav_align_handles_via:
                 src_occ = snapshot.pallets.get(job.source_zone.zone_id)
                 if src_occ is not None:
                     cx, cy = src_occ.geometry.frame.center
@@ -444,6 +464,7 @@ def run_stream_task(
                     config=judge_policy,
                     item_height_m=float(config.items.item_height),
                     interface=interface,
+                    hook_before_close=_queue_has_block_id(merged_queue, "bimanual_close_grippers"),
                 )
                 if judge_policy.enabled
                 else None
@@ -464,6 +485,8 @@ def run_stream_task(
                     grasp_offset_cache=grasp_offset_cache,
                     hold_on_finish=False,
                 )
+                if job_executor is None:
+                    exec_kwargs["ee_tip_pose_cache"] = ee_tip_pose_cache
                 trace_block_fn = None
                 trace_stage_fn = None
                 if job_executor is None and trace_enabled:
@@ -474,6 +497,8 @@ def run_stream_task(
                         "first_pull_handle",
                         "first_pull_out",
                         "second_grasp_handle",
+                        "bimanual_pick_handles",
+                        "bimanual_close_grippers",
                         "coupled_hands_lift",
                         "coupled_hands_recenter",
                         "base_back_out",

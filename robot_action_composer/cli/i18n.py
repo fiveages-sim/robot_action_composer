@@ -647,6 +647,47 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
         "en": "[ros2-stack] Tip: ros2-stack stop --robot {robot}",
         "zh": "[ros2-stack] 停止栈: ros2-stack stop --robot {robot}",
     },
+    "sim_launch.title": {"en": "FaSim Launcher", "zh": "FaSim 仿真启动器"},
+    "sim_launch.select_scene": {"en": "Select USD scene", "zh": "选择 USD 场景"},
+    "sim_launch.select_mode": {"en": "How to launch?", "zh": "启动方式："},
+    "sim_launch.recent_item": {
+        "en": "  {index}. {scene}  [{sim}]{extra}",
+        "zh": "  {index}. {scene}  [{sim}]{extra}",
+    },
+    "sim_launch.new_launch": {
+        "en": "  {index}. New — pick scene & backend",
+        "zh": "  {index}. 新建 — 选择场景与后端",
+    },
+    "sim_launch.select_prompt": {
+        "en": "Select [1-{max_n}] (Enter = 1): ",
+        "zh": "请选择 [1-{max_n}]（回车=1）: ",
+    },
+    "sim_launch.only_scene": {
+        "en": "[scene] Auto-selected only scene: {scene}",
+        "zh": "[scene] 自动选择唯一场景: {scene}",
+    },
+    "sim_launch.no_scenes": {
+        "en": (
+            "No USD scenes found under {env_dir}. "
+            "Run inside a fa-project-usd directory (contains env/) or pass --usd <path>."
+        ),
+        "zh": (
+            "未在 {env_dir} 下找到 USD 场景。"
+            "请在 fa-project-usd 项目目录（含 env/）下运行，或显式传入 --usd <路径>。"
+        ),
+    },
+    "sim_launch.motrix_socket_warn": {
+        "en": "[warn] SceneBridge socket already active at {socket}; another Motrix instance may be running.",
+        "zh": "[warn] 检测到 SceneBridge socket 已激活（{socket}），可能已有 Motrix 实例在运行。",
+    },
+    "sim_launch.attach_hint": {
+        "en": "[fasim-launch] Simulator running in foreground (Ctrl+C to stop). Run `motion-generation` in another terminal to auto-attach.",
+        "zh": "[fasim-launch] 仿真已在前台运行（Ctrl+C 停止）。可在另一终端直接运行 `motion-generation` 自动附着。",
+    },
+    "sim_launch.stopping": {
+        "en": "\n[fasim-launch] Stopping simulator...",
+        "zh": "\n[fasim-launch] 正在停止仿真...",
+    },
 }
 
 

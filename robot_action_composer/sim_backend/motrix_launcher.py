@@ -62,6 +62,7 @@ class ManagedMotrixProcess:
         socket_path: Path | str | None = None,
         headless: bool = False,
         robot_key: str | None = None,
+        no_atm: bool = False,
         startup_timeout_sec: float = 180.0,
     ) -> None:
         self.usd_path = Path(usd_path).expanduser().resolve()
@@ -75,6 +76,7 @@ class ManagedMotrixProcess:
         )
         self.headless = bool(headless)
         self.robot_key = str(robot_key or "").strip() or None
+        self.no_atm = bool(no_atm)
         self._proc: subprocess.Popen | None = None
         self._log_file: TextIO | None = None
         self.log_path: Path = _default_log_path()
@@ -91,6 +93,8 @@ class ManagedMotrixProcess:
         ]
         if self.robot_key:
             cmd.extend(["--robot", self.robot_key])
+        if self.no_atm:
+            cmd.append("--ros2-no-atm")
         if self.headless:
             cmd.append("--headless")
 
@@ -117,7 +121,8 @@ class ManagedMotrixProcess:
     def _wait_ready(self, *, timeout_sec: float) -> None:
         from robot_action_composer.hardware_detection import read_robot_description_from_ros
 
-        deadline = time.monotonic() + max(5.0, float(timeout_sec))
+        t0 = time.monotonic()
+        deadline = t0 + max(5.0, float(timeout_sec))
         while time.monotonic() < deadline:
             if self._proc is not None and self._proc.poll() is not None:
                 tail = _tail_text(self.log_path)
@@ -127,13 +132,17 @@ class ManagedMotrixProcess:
                 )
             if probe_motrix_socket(self.socket_path, timeout=0.3) is not None:
                 try:
-                    desc = read_robot_description_from_ros(timeout_sec=1.0)
+                    desc = read_robot_description_from_ros(timeout_sec=0.5)
                     if desc.strip():
-                        print(f"[Motrix] ready (socket={self.socket_path})", flush=True)
+                        elapsed = time.monotonic() - t0
+                        print(
+                            f"[Motrix] ready (socket={self.socket_path}, {elapsed:.1f}s)",
+                            flush=True,
+                        )
                         return
                 except Exception:
                     pass
-            time.sleep(0.25)
+            time.sleep(0.10)
         tail = _tail_text(self.log_path)
         raise TimeoutError(
             f"Timed out after {timeout_sec:.1f}s waiting for fasim-motrix at {self.socket_path}. "

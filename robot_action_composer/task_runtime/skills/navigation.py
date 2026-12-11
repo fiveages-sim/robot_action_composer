@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ros2_robot_interface.utils.quat_pose import quat_multiply, quat_conjugate  # pyright: ignore[reportMissingImports]
@@ -359,16 +359,13 @@ def skill_navigate_relative(
     ):
         return mode_res
 
-    _ensure_nav_action_server_ready(ctx.interface)
     log_detail(
         f"[Nav] Relative move (dx={relative_x:.3f}, dy={relative_y:.3f}, dyaw={relative_yaw:.3f}) "
         f"from ({bx:.3f},{by:.3f}) → ({gx:.3f},{gy:.3f}) yaw={yaw:.3f}"
     )
     _ensure_nav_action_server_ready(ctx.interface)
-    success = False
-    for attempt in range(3):
-        t0 = time.monotonic()
-        success = bool(
+    success = _run_with_quick_reject_retry(
+        lambda: bool(
             ctx.interface.navigate_to_pose(
                 gx,
                 gy,
@@ -379,11 +376,10 @@ def skill_navigate_relative(
                 time_now_fn=time_now_fn,
                 sleep_fn=sleep_fn,
             )
-        )
-        if success or (time.monotonic() - t0) >= 1.5 or attempt == 2:
-            break
-        log_warn("[Nav] Goal rejected quickly (Nav2 may still be activating); retrying in 1.5s...")
-        _sleep(1.5)
+        ),
+        warn_msg="[Nav] Goal rejected quickly (Nav2 may still be activating); retrying every 0.25s...",
+        sleep_fn=sleep_fn,
+    )
     if not success:
         raise RuntimeError(
             "nav.navigate_relative failed "
@@ -1104,14 +1100,11 @@ def _execute_world_nav_through_poses(
         return False
 
     _ensure_nav_action_server_ready(ctx.interface)
-    success = False
-    for attempt in range(3):
-        t0 = time.monotonic()
-        success = _run_once()
-        if success or (time.monotonic() - t0) >= 1.5 or attempt == 2:
-            break
-        log_warn("[Nav] NavigateThroughPoses rejected quickly; retrying in 1.5s...")
-        sleep_fn(1.5)
+    success = _run_with_quick_reject_retry(
+        _run_once,
+        warn_msg="[Nav] NavigateThroughPoses rejected quickly; retrying every 0.25s...",
+        sleep_fn=sleep_fn,
+    )
 
     if not success:
         last_w = waypoints_world[-1]
@@ -1129,6 +1122,37 @@ def _execute_world_nav_through_poses(
     )
     _refresh_base_pose(ctx)
     return [], _default_meta(ctx)
+
+
+_NAV_QUICK_REJECT_MAX_ATTEMPTS = 12
+_NAV_QUICK_REJECT_MAX_ELAPSED_S = 1.5
+_NAV_QUICK_REJECT_RETRY_SLEEP_S = 0.25
+
+
+def _run_with_quick_reject_retry(
+    call_fn: Callable[[], bool],
+    *,
+    warn_msg: str,
+    sleep_fn: Callable[[float], None] | None,
+) -> bool:
+    """Retry quickly when Nav2 rejects a goal immediately while still activating."""
+    success = False
+    for attempt in range(_NAV_QUICK_REJECT_MAX_ATTEMPTS):
+        t0 = time.monotonic()
+        success = bool(call_fn())
+        if (
+            success
+            or (time.monotonic() - t0) >= _NAV_QUICK_REJECT_MAX_ELAPSED_S
+            or attempt == _NAV_QUICK_REJECT_MAX_ATTEMPTS - 1
+        ):
+            break
+        if attempt == 0:
+            log_warn(warn_msg)
+        if sleep_fn is not None:
+            sleep_fn(_NAV_QUICK_REJECT_RETRY_SLEEP_S)
+        else:
+            time.sleep(_NAV_QUICK_REJECT_RETRY_SLEEP_S)
+    return success
 
 
 def _ensure_nav_action_server_ready(iface: Any, timeout_s: float = 10.0) -> None:
@@ -1172,30 +1196,23 @@ def _execute_world_nav(
     time_now_fn = sim_time.now_seconds if sim_time is not None else None
     sleep_fn = sim_time.sleep if sim_time is not None else None
 
-    def _sleep(sec: float) -> None:
-        if sleep_fn is not None:
-            sleep_fn(sec)
-        else:
-            time.sleep(sec)
-
     _ensure_nav_action_server_ready(ctx.interface)
-    success = False
-    for attempt in range(3):
-        t0 = time.monotonic()
-        success = bool(
+    success = _run_with_quick_reject_retry(
+        lambda: bool(
             ctx.interface.navigate_to_pose(
-                goal_x, goal_y, goal_yaw,
+                goal_x,
+                goal_y,
+                goal_yaw,
                 frame_id=send_frame,
                 timeout=timeout,
                 poll_period=poll_period,
                 time_now_fn=time_now_fn,
                 sleep_fn=sleep_fn,
             )
-        )
-        if success or (time.monotonic() - t0) >= 1.5 or attempt == 2:
-            break
-        log_warn("[Nav] Goal rejected quickly (Nav2 may still be activating); retrying in 1.5s...")
-        _sleep(1.5)
+        ),
+        warn_msg="[Nav] Goal rejected quickly (Nav2 may still be activating); retrying every 0.25s...",
+        sleep_fn=sleep_fn,
+    )
     if not success:
         raise RuntimeError(
             f"{label} failed "

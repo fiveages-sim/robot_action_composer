@@ -8,12 +8,18 @@ import pytest
 from geometry_msgs.msg import Pose
 
 from robot_action_composer.motion_generation.sequence.cartesian_stages import (
+    ArmSide,
     ArmTarget,
+    GripperMode,
+    SendMode,
     StageTarget,
     _apply_hold_current_pose,
     build_bimanual_place_relative_sequence,
+    build_single_arm_slide_in_sequence,
+    execute_stage_sequence,
 )
 from robot_action_composer.task_runtime.skills.dual_arm import _pallet_hand_mid_target
+from robot_action_composer.task_runtime.skills.single_arm import skill_slide_in_on_pallet
 
 
 def _pose(x: float, y: float, z: float) -> Pose:
@@ -148,13 +154,13 @@ def test_bimanual_place_release_unclamp_half_inserts_live_pose_stages() -> None:
         "PlaceRel-2a-ReleaseUnclamp1",
         "PlaceRel-2b-ReleaseUnclamp2",
         "PlaceRel-2c-ReleaseUnclamp3",
+        "PlaceRel-2c1-ReleaseUnclamp4",
+        "PlaceRel-2c2-ReleaseUnclamp5",
         "PlaceRel-3-SpreadOpen",
         "PlaceRel-4-RetreatOpen",
     ]
-    unclamp1 = stages[3]
-    unclamp2 = stages[4]
-    unclamp3 = stages[5]
-    for stg in (unclamp1, unclamp2, unclamp3):
+    unclamp1, unclamp2, unclamp3, unclamp4, unclamp5 = stages[3:8]
+    for stg in (unclamp1, unclamp2, unclamp3, unclamp4, unclamp5):
         assert stg.hold_current_pose is True
         assert stg.wait_gripper_settle is True
         assert stg.skip_arrival_check is True
@@ -167,6 +173,8 @@ def test_bimanual_place_release_unclamp_half_inserts_live_pose_stages() -> None:
     assert unclamp1.hold_current_pose_spread_half == pytest.approx(-0.002)
     assert unclamp2.hold_current_pose_spread_half == pytest.approx(0.002)
     assert unclamp3.hold_current_pose_spread_half == pytest.approx(0.002)
+    assert unclamp4.hold_current_pose_spread_half == pytest.approx(-0.004)
+    assert unclamp5.hold_current_pose_spread_half == pytest.approx(-0.004)
 
 
 def test_apply_hold_current_pose_with_spread_half_offsets_xy_preserving_z_and_ori() -> None:
@@ -238,6 +246,8 @@ def test_bimanual_place_slide_in_left_and_right_sequences() -> None:
         "PlaceRel-2a-ReleaseUnclamp1",
         "PlaceRel-2b-ReleaseUnclamp2",
         "PlaceRel-2c-ReleaseUnclamp3",
+        "PlaceRel-2c1-ReleaseUnclamp4",
+        "PlaceRel-2c2-ReleaseUnclamp5",
         "PlaceRel-3-SpreadClearOpen",
         "PlaceRel-4-InnerRetreatOuterBumperLower",
         "PlaceRel-4a-OuterBumperClose",
@@ -260,32 +270,34 @@ def test_bimanual_place_slide_in_left_and_right_sequences() -> None:
     assert stages_l[3].hold_current_pose_spread_half == pytest.approx(-0.002)
     assert stages_l[4].hold_current_pose_spread_half == pytest.approx(0.002)
     assert stages_l[5].hold_current_pose_spread_half == pytest.approx(0.002)
-    for stg in (stages_l[3], stages_l[4], stages_l[5]):
+    assert stages_l[6].hold_current_pose_spread_half == pytest.approx(-0.004)
+    assert stages_l[7].hold_current_pose_spread_half == pytest.approx(-0.004)
+    for stg in stages_l[3:8]:
         assert stg.skip_if_grippers_open_min == pytest.approx(0.98)
         assert stg.wait_gripper_open_min == pytest.approx(0.98)
     # SpreadClearOpen exits both handles cleanly while open
-    assert stages_l[6].left.gripper == pytest.approx(1.0)
-    assert stages_l[6].left.pose.position.y == pytest.approx(0.31 + 0.15 + 0.10)
-    assert stages_l[6].right.gripper == pytest.approx(1.0)
-    assert stages_l[6].right.pose.position.y == pytest.approx(-0.31 + 0.15 - 0.055)
+    assert stages_l[8].left.gripper == pytest.approx(1.0)
+    assert stages_l[8].left.pose.position.y == pytest.approx(0.31 + 0.15 + 0.10)
+    assert stages_l[8].right.gripper == pytest.approx(1.0)
+    assert stages_l[8].right.pose.position.y == pytest.approx(-0.31 + 0.15 - 0.055)
     # InnerRetreatOuterBumperLower drops outer 5cm while STILL open; OuterBumperClose then closes
-    assert stages_l[7].left.gripper == pytest.approx(1.0)
-    assert stages_l[7].left.pose.position.z == pytest.approx(0.60 - 0.05)
-    assert stages_l[7].right.pose.position.x == pytest.approx(0.7 - 0.2)
-    assert stages_l[7].right.pose.position.z == pytest.approx(0.60 + 0.15)
-    assert stages_l[8].left.gripper == pytest.approx(0.0)
-    assert stages_l[8].hold_current_pose is True
-    assert stages_l[8].skip_arrival_check is True
-    # BumperPushMid -> BumperPushEnd -> BumperClearOut -> RetreatOuterOpen
-    assert stages_l[9].left.pose.position.y == pytest.approx(0.31 + 0.08)
-    assert stages_l[9].left.pose.position.z == pytest.approx(0.55)
-    assert stages_l[10].left.pose.position.y == pytest.approx(0.31 + 0.01)
+    assert stages_l[9].left.gripper == pytest.approx(1.0)
+    assert stages_l[9].left.pose.position.z == pytest.approx(0.60 - 0.05)
+    assert stages_l[9].right.pose.position.x == pytest.approx(0.7 - 0.2)
+    assert stages_l[9].right.pose.position.z == pytest.approx(0.60 + 0.15)
     assert stages_l[10].left.gripper == pytest.approx(0.0)
-    assert stages_l[11].left.pose.position.y == pytest.approx(0.31 + 0.01 + 0.13)
-    assert stages_l[11].left.gripper == pytest.approx(0.0)
-    assert stages_l[12].left.gripper == pytest.approx(1.0)
-    assert stages_l[12].left.pose.position.x == pytest.approx(0.5)
-    assert stages_l[12].left.pose.position.z == pytest.approx(0.75)
+    assert stages_l[10].hold_current_pose is True
+    assert stages_l[10].skip_arrival_check is True
+    # BumperPushMid -> BumperPushEnd -> BumperClearOut -> RetreatOuterOpen
+    assert stages_l[11].left.pose.position.y == pytest.approx(0.31 + 0.08)
+    assert stages_l[11].left.pose.position.z == pytest.approx(0.55)
+    assert stages_l[12].left.pose.position.y == pytest.approx(0.31 + 0.01)
+    assert stages_l[12].left.gripper == pytest.approx(0.0)
+    assert stages_l[13].left.pose.position.y == pytest.approx(0.31 + 0.01 + 0.13)
+    assert stages_l[13].left.gripper == pytest.approx(0.0)
+    assert stages_l[14].left.gripper == pytest.approx(1.0)
+    assert stages_l[14].left.pose.position.x == pytest.approx(0.5)
+    assert stages_l[14].left.pose.position.z == pytest.approx(0.75)
 
     # Mirror: slide_in_arm="right" pushes outward along -Y (without prepare_offset/unclamp)
     stages_r = build_bimanual_place_relative_sequence(
@@ -618,6 +630,8 @@ def test_release_unhook_drop_z_emits_stage_and_shifts_live_z() -> None:
         assert unhook.hold_current_pose_dz == pytest.approx(-0.024)
         assert unhook.skip_arrival_check is False
         assert unhook.wait_gripper_settle is True
+        assert unhook.wait_gripper_open_min == pytest.approx(0.98)
+        assert unhook.skip_if_grippers_open_min == pytest.approx(0.98)
         if slide_arm:
             retreat_outer = next(s for s in stages if s.name == "PlaceRel-8-RetreatOuterOpen")
             assert retreat_outer.wait_gripper_settle is True
@@ -751,3 +765,336 @@ def test_execute_stage_sequence_skips_unclamp_when_grippers_already_open() -> No
     assert "PlaceRel-2a-ReleaseUnclamp1" in executed_partial
     assert "PlaceRel-2b-ReleaseUnclamp2" in executed_partial
     assert "PlaceRel-2c-ReleaseUnclamp3" in executed_partial
+
+
+def test_bimanual_place_slide_in_hold_outer_and_single_arm_slide_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import robot_action_composer.task_runtime.skills.dual_arm as dual_arm_mod
+    import robot_action_composer.task_runtime.skills.single_arm as single_arm_mod
+
+    # 1) Hold-outer left: keeps left gripper closed (skip_gripper_command=True) and clears/retreats right only.
+    stages_l = build_bimanual_place_relative_sequence(
+        left_current=_pose(0.5, 0.31, 1.0),
+        right_current=_pose(0.5, -0.31, 1.0),
+        translation_xyz=(0.2, 0.0, -0.4),
+        spread_half=0.095,
+        post_release_lower_xyz=None,
+        retreat_xyz=(-0.2, 0.0, 0.15),
+        gripper_open=1.0,
+        gripper_closed=0.0,
+        release_unclamp_half=0.006,
+        slide_in_arm="left",
+        slide_in_offset=0.22,
+        slide_in_margin=0.008,
+        slide_in_inner_clear=0.032,
+        slide_in_hold_outer=True,
+    )
+    assert [s.name for s in stages_l] == [
+        "PlaceRel-1-TranslateClosed",
+        "PlaceRel-2-ReleaseOpen",
+        "PlaceRel-2a-ReleaseUnclamp1",
+        "PlaceRel-2b-ReleaseUnclamp2",
+        "PlaceRel-2c-ReleaseUnclamp3",
+        "PlaceRel-2c1-ReleaseUnclamp4",
+        "PlaceRel-2c2-ReleaseUnclamp5",
+        "PlaceRel-3-SpreadClearOpen",
+        "PlaceRel-4-InnerRetreatOpen",
+    ]
+    by_name = {s.name: s for s in stages_l}
+    for st_name in (
+        "PlaceRel-2-ReleaseOpen",
+        "PlaceRel-2a-ReleaseUnclamp1",
+        "PlaceRel-2b-ReleaseUnclamp2",
+        "PlaceRel-2c-ReleaseUnclamp3",
+        "PlaceRel-2c1-ReleaseUnclamp4",
+        "PlaceRel-2c2-ReleaseUnclamp5",
+        "PlaceRel-3-SpreadClearOpen",
+        "PlaceRel-4-InnerRetreatOpen",
+    ):
+        st = by_name[st_name]
+        assert st.left.gripper == pytest.approx(0.0)
+        assert st.left.skip_gripper_command is True
+        assert st.right.gripper == pytest.approx(1.0)
+        assert st.right.skip_gripper_command is False
+    assert by_name["PlaceRel-3-SpreadClearOpen"].left.pose.position.y == pytest.approx(0.31 + 0.22)
+    assert by_name["PlaceRel-3-SpreadClearOpen"].right.pose.position.y == pytest.approx(-0.31 + 0.22 - 0.032)
+    assert by_name["PlaceRel-4-InnerRetreatOpen"].right.pose.position.x == pytest.approx(0.7 - 0.2)
+    assert by_name["PlaceRel-4-InnerRetreatOpen"].right.pose.position.z == pytest.approx(0.60 + 0.15)
+    assert by_name["PlaceRel-4-InnerRetreatOpen"].left.pose.position.x == pytest.approx(0.7)
+
+    # Hold-current unclamp under hold_outer only shifts the opening right arm and leaves left unchanged.
+    class _ArmH:
+        def __init__(self, p: Pose) -> None:
+            self._p = p
+
+        def get_pose(self) -> Pose:
+            return self._p
+
+        def get_frame_id(self) -> str:
+            return "base_footprint"
+
+    class _GripH:
+        def __init__(self) -> None:
+            self.cmds: list[float] = []
+            self.config = SimpleNamespace(gripper_min_position=0.0, gripper_max_position=0.04)
+            self.target_percent_pub = object()
+
+        def send_position_percent(self, val: float) -> None:
+            self.cmds.append(float(val))
+
+    iface_hold = SimpleNamespace(
+        left_arm_handler=_ArmH(_pose(0.7, 0.53, 0.60)),
+        right_arm_handler=_ArmH(_pose(0.7, -0.09, 0.60)),
+        left_gripper_handler=_GripH(),
+        right_gripper_handler=_GripH(),
+        latest_joint_state={"names": ["left_gripper_joint", "right_gripper_joint"], "positions": [0.0, 0.02]},
+    )
+    unclamp1 = StageTarget(
+        name=by_name["PlaceRel-2a-ReleaseUnclamp1"].name,
+        left=ArmTarget(pose=_pose(0.0, 0.0, 0.0), gripper=0.0, skip_gripper_command=True),
+        right=ArmTarget(pose=_pose(0.0, 0.0, 0.0), gripper=1.0),
+        hold_current_pose=True,
+        hold_current_pose_spread_half=-0.002,
+    )
+    _apply_hold_current_pose(iface_hold, unclamp1)
+    assert unclamp1.left.pose.position.y == pytest.approx(0.53)
+    assert unclamp1.right.pose.position.y == pytest.approx(-0.09 + 0.002)
+
+    # Mirror hold-outer right: left releases/retreats, right stays held closed.
+    stages_r = build_bimanual_place_relative_sequence(
+        left_current=_pose(0.5, 0.31, 1.0),
+        right_current=_pose(0.5, -0.31, 1.0),
+        translation_xyz=(0.2, 0.0, -0.4),
+        spread_half=0.095,
+        post_release_lower_xyz=None,
+        retreat_xyz=(-0.2, 0.0, 0.15),
+        gripper_open=1.0,
+        gripper_closed=0.0,
+        slide_in_arm="right",
+        slide_in_offset=0.22,
+        slide_in_margin=0.008,
+        slide_in_inner_clear=0.032,
+        slide_in_hold_outer=True,
+    )
+    assert stages_r[-1].name == "PlaceRel-4-InnerRetreatOpen"
+    assert stages_r[-1].right.skip_gripper_command is True
+    assert stages_r[-1].right.gripper == pytest.approx(0.0)
+    assert stages_r[-1].left.gripper == pytest.approx(1.0)
+    assert stages_r[-1].left.pose.position.y == pytest.approx(0.31 - 0.22 + 0.032)
+
+    # 2) Single-arm slide-in builder (LEFT & RIGHT) + execute_stage_sequence skips gripper cmd during PushSlow.
+    slide_stages_l = build_single_arm_slide_in_sequence(
+        arm_side=ArmSide.LEFT,
+        current_pose=_pose(0.75, 0.33, 0.42),
+        push_delta_xyz=(0.01, -0.21, 0.0),
+        spread_half=0.095,
+        retreat_xyz=(-0.20, 0.0, 0.15),
+        gripper_open=1.0,
+        gripper_closed=0.0,
+        release_unclamp_half=0.0045,
+        release_drop_z=0.006,
+        push_movel_duration=2.0,
+        release_movel_duration=0.4,
+        output_frame_id="base_footprint",
+    )
+    assert [s.name for s in slide_stages_l] == [
+        "SlideIn-1-PushSlow",
+        "SlideIn-2-ReleaseOpen",
+        "SlideIn-2a-ReleaseUnclamp1",
+        "SlideIn-2b-ReleaseUnclamp2",
+        "SlideIn-2c-ReleaseUnclamp3",
+        "SlideIn-3-SpreadOpen",
+        "SlideIn-4-RetreatOpen",
+    ]
+    assert slide_stages_l[0].skip_gripper_command is True
+    assert slide_stages_l[0].right is None
+    assert slide_stages_l[0].left.pose.position.x == pytest.approx(0.76)
+    assert slide_stages_l[0].left.pose.position.y == pytest.approx(0.12)
+    assert slide_stages_l[0].movel_duration == pytest.approx(2.0)
+    assert slide_stages_l[1].hold_current_pose_spread_half == pytest.approx(0.0045)
+    assert slide_stages_l[1].hold_current_pose_dz == pytest.approx(-0.006)
+    assert slide_stages_l[1].movel_duration == pytest.approx(0.4)
+    # 3-direction micro-unclamp: +spread, +spread & -5mm z, +8mm z
+    assert slide_stages_l[2].hold_current_pose_spread_half == pytest.approx(0.0045)
+    assert slide_stages_l[2].hold_current_pose_dz == pytest.approx(0.0)
+    assert slide_stages_l[3].hold_current_pose_spread_half == pytest.approx(0.0045)
+    assert slide_stages_l[3].hold_current_pose_dz == pytest.approx(-0.005)
+    assert slide_stages_l[4].hold_current_pose_spread_half == pytest.approx(0.0)
+    assert slide_stages_l[4].hold_current_pose_dz == pytest.approx(0.008)
+    assert slide_stages_l[5].hold_current_z is True
+    assert slide_stages_l[5].left.pose.position.y == pytest.approx(0.12 + 0.095)
+    assert slide_stages_l[5].movel_duration == pytest.approx(0.4)
+    assert slide_stages_l[6].left.pose.position.x == pytest.approx(0.56)
+    assert slide_stages_l[6].left.pose.position.z == pytest.approx(0.57)
+    assert slide_stages_l[6].movel_duration == pytest.approx(0.4)
+
+    # Execute PushSlow + ReleaseOpen with left gripper initially 0.20 -> PushSlow skips gripper cmd & updates movel_duration!
+    left_arm_calls: list[Pose] = []
+    stage_movel_writes: list[float] = []
+    iface_exec = SimpleNamespace(
+        left_arm_handler=SimpleNamespace(
+            get_pose=lambda: _pose(0.76, 0.12, 0.42),
+            get_frame_id=lambda: "base_footprint",
+            send_target_stamped=lambda _f, p: left_arm_calls.append(p),
+        ),
+        right_arm_handler=None,
+        left_gripper_handler=_GripH(),
+        right_gripper_handler=None,
+        arm_controller="/ocs2_wbc_controller",
+        set_node_parameters=lambda *, full_node_name, parameters: stage_movel_writes.append(float(parameters["movel_duration"])) or True,
+        latest_joint_state={"names": ["left_gripper_joint"], "positions": [0.008]},
+        wait_until_arrive=lambda **_kw: {"arrived": True, "result": {}},
+    )
+    execute_stage_sequence(
+        interface=iface_exec,
+        sequence=slide_stages_l[:2],
+        send_mode=SendMode.STAMPED,
+        gripper_mode=GripperMode.TARGET_COMMAND,
+        arrival_timeout=1.0,
+        arrival_poll=0.05,
+        time_now_fn=lambda: 0.0,
+        sleep_fn=lambda _s: None,
+        gripper_action_wait=0.05,
+    )
+    assert len(left_arm_calls) == 2
+    assert iface_exec.left_gripper_handler.cmds == [pytest.approx(1.0)]
+    assert stage_movel_writes == pytest.approx([2.0, 0.4])
+
+    slide_stages_r = build_single_arm_slide_in_sequence(
+        arm_side=ArmSide.RIGHT,
+        current_pose=_pose(0.75, -0.33, 0.42),
+        push_delta_xyz=(0.0, 0.21, 0.0),
+        spread_half=0.095,
+        retreat_xyz=(-0.20, 0.0, 0.15),
+        gripper_open=1.0,
+        gripper_closed=0.0,
+        release_unclamp_half=0.0,
+        output_frame_id="base_footprint",
+    )
+    assert [s.name for s in slide_stages_r] == [
+        "SlideIn-1-PushSlow",
+        "SlideIn-2-ReleaseOpen",
+        "SlideIn-3-SpreadOpen",
+        "SlideIn-4-RetreatOpen",
+    ]
+    assert slide_stages_r[0].left is None
+    assert slide_stages_r[1].hold_current_pose_spread_half == pytest.approx(0.0)
+    assert slide_stages_r[1].hold_current_pose_dz == pytest.approx(0.0)
+    assert slide_stages_r[2].right.pose.position.y == pytest.approx(-0.12 - 0.095)
+
+    # 3) skill_slide_in_on_pallet computes horizontal delta from pallet slot + crate bottom & sets slow movel_duration
+    poses_closed = {
+        "/World/pallet_01/edge_mid_pos_x": _pose(1.6, 0.0, 0.15),
+        "/World/pallet_01/edge_mid_neg_x": _pose(0.4, 0.0, 0.15),
+        "/World/pallet_01/edge_mid_pos_y": _pose(1.0, 0.4, 0.15),
+        "/World/pallet_01/edge_mid_neg_y": _pose(1.0, -0.4, 0.15),
+        "/World/crate_y/bottom": _pose(0.69, 0.02, 0.15),  # slot [0, 0] is (0.70, -0.20)
+    }
+    monkeypatch.setattr(
+        dual_arm_mod,
+        "_pose_in_motion_frame",
+        lambda _ctx, *, prim_path, **_kw: poses_closed[prim_path],
+    )
+    monkeypatch.setattr(single_arm_mod, "_refresh_live_base_pose_if_available", lambda _ctx: None)
+    param_writes: list[dict[str, float]] = []
+    ctx = SimpleNamespace(
+        interface=SimpleNamespace(
+            left_arm_handler=_ArmH(_pose(0.69, 0.32, 0.42)),
+            right_arm_handler=_ArmH(_pose(0.69, -0.28, 0.42)),
+            arm_controller="/ocs2_wbc_controller",
+            set_node_parameters=lambda *, full_node_name, parameters: param_writes.append(dict(parameters)) or True,
+        ),
+        frame_id="base_footprint",
+        use_stamped=True,
+        gripper_open=1.0,
+        gripper_closed=0.0,
+        active_object="crate_y",
+        objects={
+            "pallet_01": {"object_prim_path": "/World/pallet_01"},
+            "crate_y": {"object_prim_path": "/World/crate_y"},
+        },
+    )
+    res_stages, res_meta = skill_slide_in_on_pallet(
+        ctx,
+        {
+            "arm": "left",
+            "object_key": "pallet_01",
+            "crate_object_key": "crate_y",
+            "layout": "2x2",
+            "slot": [0, 0],
+            "slide_in_margin": 0.008,
+            "motion_frame_id": "base_footprint",
+            "arm_movel_duration": 2.0,
+            "release_movel_duration": 0.4,
+        },
+    )
+    assert res_meta.frame_id == "base_footprint"
+    assert param_writes[-1]["movel_duration"] == pytest.approx(2.0)
+    assert res_stages[0].movel_duration == pytest.approx(2.0)
+    assert res_stages[1].movel_duration == pytest.approx(0.4)
+    # target_x = 0.70 (+0.01), target_y = -0.20 + 0.008 = -0.192 -> dy = -0.212
+    assert res_stages[0].left.pose.position.x == pytest.approx(0.69 + 0.01)
+    assert res_stages[0].left.pose.position.y == pytest.approx(0.32 - 0.212)
+    assert res_stages[0].left.pose.position.z == pytest.approx(0.42)
+
+    # Guard against bogus large slide delta
+    poses_closed["/World/crate_y/bottom"] = _pose(0.69, 0.60, 0.15)
+    with pytest.raises(RuntimeError, match="exceeds limit"):
+        skill_slide_in_on_pallet(
+            ctx,
+            {
+                "arm": "left",
+                "object_key": "pallet_01",
+                "crate_object_key": "crate_y",
+                "layout": "2x2",
+                "slot": [0, 0],
+                "motion_frame_id": "base_footprint",
+            },
+        )
+
+
+def test_apply_hold_current_pose_skips_shift_for_already_open_arm() -> None:
+    from robot_action_composer.motion_generation.sequence.cartesian_stages import (
+        ArmTarget,
+        StageTarget,
+        _apply_hold_current_pose,
+    )
+
+    class _ArmH:
+        def __init__(self, p: Pose) -> None:
+            self._p = p
+
+        def get_pose(self) -> Pose:
+            return self._p
+
+        def get_frame_id(self) -> str:
+            return "base_footprint"
+
+    class _GripH:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(gripper_min_position=0.0, gripper_max_position=0.04)
+            self.position_history: list[float] = []
+
+    iface = SimpleNamespace(
+        left_arm_handler=_ArmH(_pose(0.8, 0.30, 0.42)),
+        right_arm_handler=_ArmH(_pose(0.8, -0.30, 0.42)),
+        left_gripper_handler=_GripH(),
+        right_gripper_handler=_GripH(),
+        latest_joint_state={
+            "names": ["left_gripper_joint", "right_gripper_joint"],
+            "positions": [0.014, 0.04],  # left=0.35 (still clamped), right=1.00 (already open)
+        },
+    )
+    stg = StageTarget(
+        name="PlaceRel-2c1-ReleaseUnclamp4",
+        left=ArmTarget(pose=_pose(0.8, 0.30, 0.42), gripper=1.0),
+        right=ArmTarget(pose=_pose(0.8, -0.30, 0.42), gripper=1.0),
+        hold_current_pose=True,
+        hold_current_pose_spread_half=-0.003,
+        skip_if_grippers_open_min=0.98,
+    )
+    _apply_hold_current_pose(iface, stg)
+    assert stg.left is not None and stg.right is not None
+    assert stg.left.pose.position.y == pytest.approx(0.30 - 0.003)
+    assert stg.right.pose.position.y == pytest.approx(-0.30)

@@ -176,7 +176,7 @@ ros2_stack:
     profile: default
     headless: true
 ```
-`Wind turbo blade/.meta/ros2_stack.yaml`：
+`World turbo blade/.meta/ros2_stack.yaml`：
 
 ```yaml
 navigation:
@@ -184,3 +184,15 @@ navigation:
   args:
     map: wind_turbo_task1
 ```
+
+## MotrixSim 与仿真并行启动加速机制
+
+在 Motrix 仿真工作流中，`fasim-launch` 负责交互式前台常驻拉起仿真；`motion-generation --sim motrix|motrix-headless` 优先附着已存在的 `--motrix-socket`，未检测到运行中实例时再通过 `ManagedMotrixProcess` 自动托管拉起 `fasim-motrix`（详见 [`sim_backend/motrix_launcher.py`](../robot_action_composer/sim_backend/motrix_launcher.py)）。
+
+为压缩冷启动耗时，当前启动链路做了如下并行与缓存优化：
+
+1. **主机 ROS 2 环境进程内缓存**：`fasim-motrix` 通过 `resolve_host_ros_env()` 单次执行 `source` 与 `env -0` 并按 `(setup_bash, ROS_DOMAIN_ID, ...)` 缓存在进程内，供 `emit_control`、`chassis_bridge_host`、Nav2 状态检测与 `ros2 launch` 直接复用环境字典，避免多次 fork `bash` 重复加载。
+2. **按机器人传递包指纹缓存**：`emit_control` 配置缓存在计算依赖指纹时，按目标机器人及其 `.xacro`/`.urdf`/`.yaml` 中的 `$(find <pkg>)` 与 `package:` 引用做传递 BFS 收窄，跳过无关的 `*_description` 包。
+3. **底盘桥接与 Nav2 并行预启动**：`session.py` 在 `load_prepared()` 模型加载之前即并行拉起 `prestart_chassis_host()` 与 `Nav2HostProcess(..., async_start=True)`，让主机节点与 Nav2 生命周期启动和模型加载、控制器初始化重叠执行；异常提前退出时通过锁保护取消流程避免孤儿进程。
+4. **`/robot_description` 并发探测**：[`hardware_detection.py`](../robot_action_composer/hardware_detection.py) 的 `read_robot_description_from_ros()` 在入口同时建立 `TRANSIENT_LOCAL` `/robot_description` 订阅与 `/robot_state_publisher/get_parameters` 服务探测，任一先返回即退出（不再先阻塞 `0.8s` 等待参数服务）；`ManagedMotrixProcess._wait_ready()` 轮询间隔为 `0.10s`。
+5. **Nav2 激活期快速重试**：并行启动后若首个导航目标发出时 Nav2 仍在激活末尾，`navigation.py` 以 `0.25s` 步长快速重试（上限 12 次），替代固定 `1.5s` 盲等。

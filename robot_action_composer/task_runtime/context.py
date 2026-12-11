@@ -100,6 +100,8 @@ class QueueRuntimeContext:
     active_object: str | None = None
     #: 跨 skill / chain segment 复用的 grasp local-offset 缓存
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] = field(default_factory=dict)
+    #: 跨 skill / stream job 复用的 USD ee_tip 相对偏移缓存（固定在闭爪初始状态）
+    ee_tip_pose_cache: dict[tuple[str, str], Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.gripper_for_return_home == 0.0:

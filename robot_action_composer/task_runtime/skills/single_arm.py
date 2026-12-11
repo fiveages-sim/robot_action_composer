@@ -30,6 +30,7 @@ from robot_action_composer.motion_generation.sequence.cartesian_stages import ( 
     build_single_arm_pick_sequence,
     build_single_arm_place_sequence,
     build_single_arm_return_home_sequence,
+    build_single_arm_slide_in_sequence,
 )
 
 from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingImports]
@@ -49,7 +50,16 @@ from robot_action_composer.task_runtime.log_utils import (
 from robot_action_composer.task_runtime.object_binding import (
     resolve_grasp_prim_path,
     resolve_object_local_orient_from_grasp_prim,
+    resolve_object_prim_path,
     resolve_pick_object_binding,
+)
+from robot_action_composer.task_runtime.pallet_grid import (
+    cell_center,
+    edge_prim_path,
+    pallet_frame_from_edges,
+    parent_xy,
+    parse_layout,
+    parse_slot,
 )
 from robot_action_composer.task_runtime.object_resolution_replay import resolve_object_pose_for_task
 
@@ -459,6 +469,7 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
         gripper_closed=gripper_closed,
         stage_prefix="TaskQ-Pick",
         hold_current_pose_on_grasp=pk.hold_current_pose_on_grasp,
+        close_gripper=pk.close_gripper,
     )
     stages = _stages_in_command_ee_frame(
         ctx,
@@ -470,7 +481,7 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
         label="single_arm.pick",
     )
     ctx.task_cfg = replace(ctx.task_cfg, common=qt.common, pick=pk)
-    ctx.gripper_for_return_home = gripper_open if pk.retreat_open_gripper else gripper_closed
+    ctx.gripper_for_return_home = gripper_open if (pk.retreat_open_gripper or not pk.close_gripper) else gripper_closed
     return stages, ExecutionMeta(
         send_mode=_stamped_mode(ctx),
         frame_id=exec_f,
@@ -1475,6 +1486,158 @@ def skill_move_relative(
     )
 
 
+def skill_slide_in_on_pallet(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any],
+) -> tuple[list[StageTarget], ExecutionMeta]:
+    """Single-arm horizontal slide-in of an offset-placed crate, then open, spread, and retreat."""
+    label = "single_arm.slide_in_on_pallet"
+    arm = str(params.get("arm", "")).strip().lower()
+    if arm not in ("left", "right"):
+        raise ValueError(f"{label}: 'arm' must be 'left' or 'right', got {params.get('arm')!r}")
+
+    iface = ctx.interface
+    handler = iface.right_arm_handler if arm == "right" else iface.left_arm_handler
+    if handler is None:
+        raise TypeError(f"{label}: {arm} arm handler is not available")
+    base_f = str(ctx.frame_id).strip() or "base_link"
+    p0, motion_frame = read_current_ee_pose_in_motion_frame(
+        iface, handler, base_f, params, label=label
+    )
+
+    out_y = 1.0 if arm == "left" else -1.0
+    slide_s = abs(float(params.get("slide_in_offset", 0.0) or 0.0))
+    margin = max(0.0, float(params.get("slide_in_margin", 0.008)))
+    has_pallet_ref = bool(
+        (params.get("object_key") or params.get("reference_object_key") or params.get("object_prim_path"))
+        and params.get("layout") is not None
+        and params.get("slot") is not None
+    )
+
+    if has_pallet_ref:
+        from robot_action_composer.task_runtime.skills.dual_arm import (
+            _PLACE_EDGE_ROLE,
+            _pose_in_motion_frame,
+            _surface_child,
+        )
+
+        pallet_path = resolve_object_prim_path(
+            params,
+            objects=ctx.objects,
+            prim_param="object_prim_path",
+            key_params=("object_key", "reference_object_key"),
+            required=True,
+            label=label,
+        )
+        assert pallet_path
+        layout = parse_layout(str(params["layout"]))
+        slot = parse_slot(params.get("slot"))
+        if slot is None:
+            raise ValueError(f"{label} requires slot: [col, row]")
+
+        _refresh_live_base_pose_if_available(ctx)
+        edge_pose: dict[str, Pose] = {}
+        for side, role in _PLACE_EDGE_ROLE.items():
+            edge_pose[side] = _pose_in_motion_frame(
+                ctx,
+                prim_path=edge_prim_path(pallet_path, side),
+                motion_frame=motion_frame,
+                object_role=role,
+                label=label,
+                params=params,
+            )
+        frame = pallet_frame_from_edges(
+            (float(edge_pose["+x"].position.x), float(edge_pose["+x"].position.y)),
+            (float(edge_pose["-x"].position.x), float(edge_pose["-x"].position.y)),
+            (float(edge_pose["+y"].position.x), float(edge_pose["+y"].position.y)),
+            (float(edge_pose["-y"].position.x), float(edge_pose["-y"].position.y)),
+        )
+        cx, cy = parent_xy(frame, cell_center(frame, layout, slot))
+
+        crate_key = str(params.get("crate_object_key") or "").strip()
+        if not crate_key:
+            crate_key = str(getattr(ctx, "active_object", "") or "").strip()
+        if not crate_key and not str(params.get("crate_object_prim_path") or "").strip():
+            raise ValueError(
+                f"{label} requires crate_object_key or crate_object_prim_path"
+            )
+        crate_params: dict[str, Any] = {}
+        if params.get("crate_object_prim_path"):
+            crate_params["object_prim_path"] = params.get("crate_object_prim_path")
+        if crate_key:
+            crate_params["object_key"] = crate_key
+        crate_path = resolve_object_prim_path(
+            crate_params,
+            objects=ctx.objects,
+            prim_param="object_prim_path",
+            key_params="object_key",
+            required=True,
+            label=f"{label} crate",
+        )
+        assert crate_path
+        bottom_pose = _pose_in_motion_frame(
+            ctx,
+            prim_path=_surface_child(crate_path, "bottom"),
+            motion_frame=motion_frame,
+            object_role="slide_crate_bottom",
+            label=label,
+            params=params,
+        )
+        bot_x = float(bottom_pose.position.x)
+        bot_y = float(bottom_pose.position.y)
+        target_x = cx
+        target_y = cy + out_y * margin
+        dx = target_x - bot_x
+        dy = target_y - bot_y
+        max_slide = float(params.get("max_slide_distance", 0.45))
+        slide_dist = math.hypot(dx, dy)
+        if slide_dist > max_slide:
+            raise RuntimeError(
+                f"{label}: crate {crate_path!r} slide delta {slide_dist:.2f}m exceeds limit {max_slide:.2f}m"
+            )
+    else:
+        clamped_margin = min(slide_s * 0.5, margin) if slide_s > 0.0 else margin
+        dx = 0.0
+        dy = -out_y * max(0.0, slide_s - clamped_margin)
+        margin = clamped_margin
+
+    push_movel = params.get("push_movel_duration", params.get("arm_movel_duration", 2.0))
+    release_movel = params.get("release_movel_duration", 0.4)
+    push_movel_f = float(push_movel) if push_movel is not None else None
+    release_movel_f = float(release_movel) if release_movel is not None else None
+
+    _apply_arm_movel_duration(
+        ctx, duration=push_movel_f, label=label
+    )
+
+    spread_half = float(params.get("spread_half", 0.095))
+    release_unclamp_half = float(params.get("release_unclamp_half", 0.0))
+    release_drop_z = float(params.get("release_drop_z", 0.0) or 0.0)
+    retreat_xyz = param_vec3(params, "retreat_xyz", (-0.20, 0.0, 0.15))
+    arm_side = ArmSide.RIGHT if arm == "right" else ArmSide.LEFT
+
+    stages = build_single_arm_slide_in_sequence(
+        arm_side=arm_side,
+        current_pose=p0,
+        push_delta_xyz=(dx, dy, 0.0),
+        spread_half=spread_half,
+        retreat_xyz=retreat_xyz,
+        gripper_open=ctx.gripper_open,
+        gripper_closed=ctx.gripper_closed,
+        release_unclamp_half=release_unclamp_half,
+        release_drop_z=release_drop_z,
+        push_movel_duration=push_movel_f,
+        release_movel_duration=release_movel_f,
+        stage_prefix="SlideIn",
+        output_frame_id=motion_frame,
+    )
+    log_sub(f"slide_in {arm}: delta=({dx:+.3f}, {dy:+.3f}, +0.000) margin={margin:.3f} ({motion_frame})")
+    return stages, ExecutionMeta(
+        send_mode=_stamped_mode(ctx),
+        frame_id=motion_frame,
+        warn_prefix="TaskQ single_arm slide_in_on_pallet timeout",
+    )
+
+
 def register_single_arm_skills() -> None:
     register_skill("single_arm.pick", skill_pick)
     register_skill("single_arm.move_to_object", skill_move_to_object)
@@ -1483,6 +1646,7 @@ def register_single_arm_skills() -> None:
     register_skill("single_arm.goto_cache_pose", skill_goto_cache_pose)
     register_skill("single_arm.move_to_pose", skill_move_to_pose)
     register_skill("single_arm.move_relative", skill_move_relative)
+    register_skill("single_arm.slide_in_on_pallet", skill_slide_in_on_pallet)
 
 
 register_single_arm_skills()
