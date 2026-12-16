@@ -436,12 +436,12 @@ def test_interactive_stream_task_and_sim_selection_and_history_replay(
     # Configure flow:
     # 1 -> Single task (no history yet)
     # "" -> Default robot fiveages_w2
-    # "2" -> Select stream_transfer
+    # "1" -> Select stream_transfer (orchestrated tasks appear first)
     # "2" -> Select preset fast_cycle
     # "5" -> Max jobs = 5
     # "" -> Reset env yes (default)
     # "2" -> Sim backend = motrix-headless (options: 1=motrix, 2=motrix-headless, 3=isaac, 4=isaac-headless)
-    prompts = _fake_inputs(monkeypatch, ["1", "", "2", "2", "5", "", "2"])
+    prompts = _fake_inputs(monkeypatch, ["1", "", "1", "2", "5", "", "2"])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
 
     out = capsys.readouterr().out
@@ -582,11 +582,11 @@ def test_interactive_regular_task_preserves_all_scenes_and_num_runs(
 
     # 1 -> Single task
     # "" -> Robot
-    # "1" -> carry_crate (regular)
+    # "2" -> carry_crate (regular; orchestrated stream_transfer is #1)
     # "1" -> default scene
     # "2" -> 2 runs (auto sets reset_env=True without asking reset prompt)
     # "1" -> sim backend = motrix
-    prompts = _fake_inputs(monkeypatch, ["1", "", "1", "1", "2", "1"])
+    prompts = _fake_inputs(monkeypatch, ["1", "", "2", "1", "2", "1"])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
 
     out = capsys.readouterr().out
@@ -814,11 +814,11 @@ def test_multi_robot_scene_project_selects_robot_first_and_shows_per_robot_histo
     # - how_to_run: "0" (back to robot picker)
     # - pick robot: "1" (agibot_g2)
     # - how_to_run (agibot_g2 has 2 history items -> 1..2 recent, 3=New single): "3"
-    # - select task: "1" (carry_crate)
+    # - select task: "2" (carry_crate; stream_transfer is #1)
     # - select scene: "1" (default)
     # - num runs: "1"
     # - reset env: "" (yes)
-    prompts2 = _fake_inputs(monkeypatch, ["2", "0", "1", "3", "1", "1", "1", ""])
+    prompts2 = _fake_inputs(monkeypatch, ["2", "0", "1", "3", "2", "1", "1", ""])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
     out2 = capsys.readouterr().out
     assert out2.count("选择机器人") == 2  # initial + after "0" back; NOT repeated after choosing "New - single task"
@@ -1136,5 +1136,97 @@ def test_declarative_chain_ros2_stack_ensure_sees_nav_in_later_segment(
 
     assert task_queue_needs_navigation(captured_ensure[0]["task_cfg"]["task_queue"]) is True
     assert len(recorded["chain_segment_calls"]) == 2
+
+
+def test_interactive_task_selection_separates_orchestrated_from_atomic_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    set_language("zh")
+    registry = _make_chain_test_registry(tmp_path)
+    registry["fiveages_w2"]["tasks"]["demo_chain"] = {
+        "task_key": "demo_chain",
+        "label": "组合流程",
+        "env_scene": "env/default.usda",
+        "default_scene": "full",
+        "chain": {"steps": [{"task_key": "task_a", "scene": "s1"}]},
+        "scene_presets": {"full": {}},
+    }
+    registry["fiveages_w2"]["task_groups"][""].append("demo_chain")
+
+    recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
+
+    # - mode: "1" (single / existing config)
+    # - robot: "" (default fiveages_w2)
+    # - task: "2" (demo_chain under orchestrated section; stream_transfer is #1)
+    # - chain preset: "1" (full)
+    # - num runs: "1"
+    # - reset env: "" (yes)
+    _fake_inputs(monkeypatch, ["1", "", "2", "1", "1", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out = capsys.readouterr().out
+
+    orch_hdr = "── 高层编排任务（链式 / 流式） ──"
+    atomic_hdr = "── 单段原子任务 ──"
+    assert orch_hdr in out
+    assert atomic_hdr in out
+    assert (
+        out.index(orch_hdr)
+        < out.index("stream_transfer")
+        < out.index("demo_chain")
+        < out.index(atomic_hdr)
+        < out.index("task_a")
+        < out.index("task_b")
+    )
+    assert "  1. 流式托盘循环搬运 [流式] [stream_transfer]" in out
+    assert "  2. 组合流程 [链式方案] [demo_chain]" in out
+    assert "  3. Task A [task_a]" in out
+    assert [(c["task_key"], c["scene"]) for c in recorded["chain_segment_calls"]] == [("task_a", "s1")]
+
+
+def test_select_task_with_optional_group_sections_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from robot_action_composer.cli.interactive import select_task_with_optional_group
+
+    set_language("zh")
+
+    # 1. Single category (atomic-only) -> no section headers printed
+    _fake_inputs(monkeypatch, ["2"])
+    picked = select_task_with_optional_group(
+        title_group="选择任务文件夹",
+        title_task="选择任务",
+        tasks={
+            "t1": {"label": "任务1", "section": "单段原子任务"},
+            "t2": {"label": "任务2", "section": "单段原子任务"},
+        },
+        task_groups={"": ["t1", "t2"]},
+        default_task_key="t1",
+    )
+    assert picked == "t2"
+    out_single = capsys.readouterr().out
+    assert "──" not in out_single
+
+    # 2. Multi-group with mixed orchestrated + atomic in folder "siemens"
+    _fake_inputs(monkeypatch, ["2", "1"])
+    picked_multi = select_task_with_optional_group(
+        title_group="选择任务文件夹",
+        title_task="选择任务",
+        tasks={
+            "combo": {"label": "组合流程 [链式方案]", "section": "高层编排任务（链式 / 流式）"},
+            "a": {"label": "原子A", "section": "单段原子任务"},
+            "b": {"label": "原子B", "section": "单段原子任务"},
+        },
+        task_groups={"other": ["b"], "siemens": ["a", "combo"]},
+        default_task_key="a",
+    )
+    assert picked_multi == "combo"
+    out_multi = capsys.readouterr().out
+    assert "── 高层编排任务（链式 / 流式） ──" in out_multi
+    assert "── 单段原子任务 ──" in out_multi
+    assert out_multi.index("combo") < out_multi.index("a")
+
 
 

@@ -1555,19 +1555,29 @@ def run_motion_generation(
                     )
             else:
                 tasks_map = robot_entry["tasks"]
-                task_options = {
-                    key: {
-                        "label": (
-                            f"{meta.get('label', key)} {t('motion.stream.badge')}"
-                            if _is_stream_task(meta)
-                            else (
-                                f"{meta.get('label', key)} {t('motion.chain_task.badge')}"
-                                if is_chain_task(meta)
-                                else str(meta.get("label", key))
-                            )
-                        )
+
+                def _task_option_entry(key: str, meta: Mapping[str, Any]) -> dict[str, Any]:
+                    if _is_stream_task(meta):
+                        return {
+                            "label": f"{meta.get('label', key)} {t('motion.stream.badge')}",
+                            "section": t("motion.task_section.orchestrated"),
+                        }
+                    if is_chain_task(meta):
+                        return {
+                            "label": f"{meta.get('label', key)} {t('motion.chain_task.badge')}",
+                            "section": t("motion.task_section.orchestrated"),
+                        }
+                    return {
+                        "label": str(meta.get("label", key)),
+                        "section": t("motion.task_section.atomic"),
                     }
-                    for key, meta in tasks_map.items()
+
+                ordered_items = sorted(
+                    tasks_map.items(),
+                    key=lambda kv: 0 if (_is_stream_task(kv[1]) or is_chain_task(kv[1])) else 1,
+                )
+                task_options = {
+                    key: _task_option_entry(key, meta) for key, meta in ordered_items
                 }
                 default_task_key = "pick_place" if "pick_place" in task_options else next(iter(task_options))
                 while True:

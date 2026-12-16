@@ -60,11 +60,13 @@ _NavContext = QueueRuntimeContext
 
 
 def _refresh_base_pose(ctx: _NavContext) -> None:
-    """导航完成后，从 Isaac Sim 重新获取机器人基座世界坐标。
+    """导航完成后，从 Isaac Sim 重新获取机器人基座世界坐标（``world`` 帧下保持零位）。
 
     更新 ctx.base_world_pos / ctx.base_world_quat，
     后续 pick/place skill 的相对位置计算将使用新坐标。
     """
+    if str(getattr(ctx, "frame_id", "") or "").strip().lower() == "world":
+        return
     base_world_pos, base_world_quat = get_entity_pose_world_service(ctx.base_link_entity_path)
     ctx.base_world_pos = base_world_pos
     ctx.base_world_quat = base_world_quat

@@ -212,6 +212,14 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
     },
     "motion.select_task_folder": {"en": "Select task folder", "zh": "选择任务文件夹"},
     "motion.select_task": {"en": "Select task", "zh": "选择任务"},
+    "motion.task_section.orchestrated": {
+        "en": "Orchestrated tasks (chain / stream)",
+        "zh": "高层编排任务（链式 / 流式）",
+    },
+    "motion.task_section.atomic": {
+        "en": "Single-stage tasks",
+        "zh": "单段原子任务",
+    },
     "motion.select_scene_config": {"en": "Select config", "zh": "选择场景配置"},
     "motion.motion_runs": {
         "en": "How many motion runs? (Enter = 1): ",

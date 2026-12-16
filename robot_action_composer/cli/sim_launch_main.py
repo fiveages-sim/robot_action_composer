@@ -22,7 +22,7 @@ from robot_action_composer.cli.i18n import (
 from robot_action_composer.cli.interactive import select_from_list, select_option
 from robot_action_composer.sim_backend import (
     default_motrix_scene_socket,
-    find_fasim_isaac_runner,
+    find_fasim_isaac_full_runner,
     find_fasim_motrix_bin,
     probe_motrix_socket,
 )
@@ -247,7 +247,8 @@ def build_sim_launch_command(
 
     if sim_mode in ("isaac", "isaac-headless", "isaac-newton", "isaac-newton-headless"):
         cmd = [
-            str(find_fasim_isaac_runner()),
+            str(find_fasim_isaac_full_runner()),
+            "-y",
             "--usd",
             str(resolved_usd),
         ]
@@ -470,8 +471,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace, 
     parser = argparse.ArgumentParser(
         prog="fasim-launch",
         description=(
-            "Interactive project-level simulator launcher for Motrix & FaSim-Isaac. "
-            "Pass `-- <backend flags>` to forward extra flags directly to fasim-motrix or launch_scene.sh."
+            "Interactive project-level simulator launcher for Motrix & full FaSim-Isaac. "
+            "Pass `-- <backend flags>` to forward extra flags directly to fasim-motrix or FaSim-Isaac/run.sh."
         ),
     )
     parser.add_argument(

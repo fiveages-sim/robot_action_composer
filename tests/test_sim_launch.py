@@ -52,7 +52,7 @@ def test_build_sim_launch_command_motrix_and_isaac(
     sock = tmp_path / "scene.sock"
 
     monkeypatch.setattr(sim_launch_main, "find_fasim_motrix_bin", lambda: Path("/opt/bin/fasim-motrix"))
-    monkeypatch.setattr(sim_launch_main, "find_fasim_isaac_runner", lambda: Path("/opt/FaSim-Isaac/tools/launch_scene.sh"))
+    monkeypatch.setattr(sim_launch_main, "find_fasim_isaac_full_runner", lambda: Path("/opt/FaSim-Isaac/run.sh"))
     monkeypatch.delenv("FASIM_ISAAC_ASSET_REGION", raising=False)
 
     cmd_motrix = sim_launch_main.build_sim_launch_command(
@@ -109,10 +109,11 @@ def test_build_sim_launch_command_motrix_and_isaac(
         usd_path=usd,
         sim="isaac-newton-headless",
         socket_path=sock,
-        extra_args=["--show-ui"],
+        extra_args=["--autoplay"],
     )
     assert cmd_isaac == [
-        "/opt/FaSim-Isaac/tools/launch_scene.sh",
+        "/opt/FaSim-Isaac/run.sh",
+        "-y",
         "--usd",
         str(usd.resolve()),
         "--headless",
@@ -120,7 +121,7 @@ def test_build_sim_launch_command_motrix_and_isaac(
         "newton",
         "--asset-region",
         "china",
-        "--show-ui",
+        "--autoplay",
     ]
 
     # Passthrough --physics=physx suppresses duplicate --physics
@@ -128,10 +129,11 @@ def test_build_sim_launch_command_motrix_and_isaac(
         usd_path=usd,
         sim="isaac-newton",
         socket_path=sock,
-        extra_args=["--physics=physx", "--show-ui"],
+        extra_args=["--physics=physx", "--no-atm"],
     )
     assert cmd_isaac_override.count("--physics") == 0
     assert "--physics=physx" in cmd_isaac_override
+    assert "--no-atm" in cmd_isaac_override
 
 
 def test_sim_last_history_dedup_cap_and_prune(tmp_path: Path) -> None:
@@ -187,7 +189,7 @@ def test_run_sim_launch_interactive_and_history_replay(
 
     launched: list[tuple[list[str], Path]] = []
     monkeypatch.setattr(sim_launch_main, "find_fasim_motrix_bin", lambda: Path("/opt/bin/fasim-motrix"))
-    monkeypatch.setattr(sim_launch_main, "find_fasim_isaac_runner", lambda: Path("/opt/FaSim-Isaac/tools/launch_scene.sh"))
+    monkeypatch.setattr(sim_launch_main, "find_fasim_isaac_full_runner", lambda: Path("/opt/FaSim-Isaac/run.sh"))
     monkeypatch.setattr(sim_launch_main, "probe_motrix_socket", lambda _p: None)
     monkeypatch.setattr(
         sim_launch_main,
@@ -199,10 +201,12 @@ def test_run_sim_launch_interactive_and_history_replay(
     _fake_inputs(monkeypatch, ["2", "5"])
     rc1 = sim_launch_main.run_sim_launch(
         workspace_dir=tmp_path,
-        extra_args=["--show-ui"],
+        extra_args=["--autoplay"],
     )
     assert rc1 == 0
-    assert launched[-1][0][-1] == "--show-ui"
+    assert launched[-1][0][0] == "/opt/FaSim-Isaac/run.sh"
+    assert "-y" in launched[-1][0]
+    assert launched[-1][0][-1] == "--autoplay"
     assert str(s2.resolve()) in launched[-1][0]
     assert "--physics" in launched[-1][0] and "newton" in launched[-1][0]
     assert launched[-1][1] == s2.parent.resolve()
@@ -210,7 +214,7 @@ def test_run_sim_launch_interactive_and_history_replay(
     saved = json.loads((tmp_path / ".sim_last.json").read_text(encoding="utf-8"))
     assert saved["history"][0]["usd"] == "env/Anigon/default_v2.usda"
     assert saved["history"][0]["sim"] == "isaac-newton"
-    assert saved["history"][0]["extra_args"] == ["--show-ui"]
+    assert saved["history"][0]["extra_args"] == ["--autoplay"]
 
     # 2. Re-run with no args -> shows history, Enter ("") replays entry 1 with saved extra_args
     _fake_inputs(monkeypatch, [""])
@@ -223,10 +227,10 @@ def test_run_sim_launch_interactive_and_history_replay(
 
     # 3. Re-run with new CLI extra_args overrides saved extra_args on replay
     _fake_inputs(monkeypatch, [""])
-    rc3 = sim_launch_main.run_sim_launch(workspace_dir=tmp_path, extra_args=["--no-autoplay"])
+    rc3 = sim_launch_main.run_sim_launch(workspace_dir=tmp_path, extra_args=["--no-atm"])
     assert rc3 == 0
-    assert "--no-autoplay" in launched[-1][0]
-    assert "--show-ui" not in launched[-1][0]
+    assert "--no-atm" in launched[-1][0]
+    assert "--autoplay" not in launched[-1][0]
 
 
 def test_run_sim_launch_single_scene_partial_flags_and_missing_scenes(

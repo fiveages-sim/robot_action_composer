@@ -11,6 +11,7 @@ from robot_action_composer.sim_backend.base import (
 from robot_action_composer.sim_backend.isaac import IsaacSimBackend, probe_isaac_sim
 from robot_action_composer.sim_backend.isaac_launcher import (
     ManagedIsaacProcess,
+    find_fasim_isaac_full_runner,
     find_fasim_isaac_root,
     find_fasim_isaac_runner,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "ManagedIsaacProcess",
     "find_fasim_isaac_root",
     "find_fasim_isaac_runner",
+    "find_fasim_isaac_full_runner",
     "MotrixSocketBackend",
     "default_motrix_scene_socket",
     "probe_motrix_socket",

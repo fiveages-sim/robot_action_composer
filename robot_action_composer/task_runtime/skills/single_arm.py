@@ -298,7 +298,14 @@ def _resolve_object_target_pose_from_pick_like_params(
 
 
 def _refresh_live_base_pose_if_available(ctx: QueueRuntimeContext) -> None:
-    """Refresh ``ctx.base_world_pos/quat`` from live sim pose unless replaying recorded poses."""
+    """Refresh ``ctx.base_world_pos/quat`` from live sim pose unless replaying or in ``world`` frame.
+
+    When ``ctx.frame_id == "world"``, ``ctx.base_world_pos/quat`` is intentionally kept at
+    identity ``((0,0,0), (0,0,0,1))`` so ``get_object_pose_from_service`` returns world
+    coordinates matching ``runner.build_queue_runtime_context``.
+    """
+    if str(getattr(ctx, "frame_id", "") or "").strip().lower() == "world":
+        return
     obj_res = getattr(ctx, "object_resolution", None)
     if obj_res is not None and getattr(obj_res, "mode", None) == "replay":
         return

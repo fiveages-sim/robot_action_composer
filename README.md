@@ -6,7 +6,7 @@
 
 | 命令 | 做什么 |
 |------|--------|
-| `fasim-launch` | 在项目目录下交互选择 `env/*.usd(a)` 与仿真后端（Motrix / Isaac PhysX / Isaac Newton），前台常驻运行；底层分别调用 `fasim-motrix` 与 `FaSim-Isaac/tools/launch_scene.sh` |
+| `fasim-launch` | 在项目目录下交互选择 `env/*.usd(a)` 与仿真后端（Motrix / 完整版 Isaac Sim），前台常驻运行；底层分别调用 `fasim-motrix` 与 `FaSim-Isaac/run.sh` |
 | `ros2-stack` | 按机器人配置启动运控和导航。不负责任务内容 |
 | `motion-generation` | 选择机器人、任务（`task_queue` / `chain` / `stream`）和场景，支持自动附着已运行的仿真或按需拉起执行 |
 | `grasp-generation` | 可选。头相机灵巧手抓取的调试界面。没装也不影响前面三条 |
@@ -67,7 +67,7 @@ cd examples/IsaacSim
 # 在 fa-project-usd 项目目录内交互式启动仿真（常驻前台，支持历史记录与 `--` 透传参数）
 fasim-launch
 fasim-launch --sim motrix -- --render-quality performance --no-pip
-fasim-launch --sim isaac-newton -- --show-ui --no-autoplay
+fasim-launch --sim isaac-newton -- --autoplay
 
 # 交互选择机器人、任务、场景（若仿真已通过 fasim-launch 启动会自动附着）
 motion-generation

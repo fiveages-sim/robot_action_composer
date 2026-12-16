@@ -86,11 +86,32 @@ def select_option(
     default_key: str,
     allow_back: bool = False,
 ) -> str:
-    keys = list(options.keys())
+    raw_keys = list(options.keys())
+    distinct_sections = list(
+        dict.fromkeys(
+            sec for sec in (str(options[k].get("section") or "") for k in raw_keys) if sec
+        )
+    )
+    use_sections = len(distinct_sections) >= 2
+    if use_sections:
+        section_order = {sec: i for i, sec in enumerate(distinct_sections)}
+        keys = sorted(
+            raw_keys,
+            key=lambda k: section_order.get(str(options[k].get("section") or ""), len(section_order)),
+        )
+    else:
+        keys = raw_keys
+
     print(f"\n{title}")
     if allow_back:
         print(t("option.back"))
+    last_section: str | None = None
     for idx, key in enumerate(keys, start=1):
+        if use_sections:
+            sec = str(options[key].get("section") or "")
+            if sec and sec != last_section:
+                print(f"  ── {sec} ──")
+            last_section = sec
         label = options[key].get("label", key)
         suffix = t("option.default_suffix") if key == default_key else ""
         bracket = key if key else "top-level"
@@ -327,8 +348,15 @@ def select_task_with_optional_group(
     if not filtered:
         raise ValueError("select_task_with_optional_group: no task keys overlap task_groups and tasks")
 
+    def _opt_entry(k: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {"label": str(tasks[k].get("label", k))}
+        sec = tasks[k].get("section")
+        if sec:
+            entry["section"] = str(sec)
+        return entry
+
     if len(filtered) <= 1:
-        options = {k: {"label": str(tasks[k].get("label", k))} for k in tasks}
+        options = {k: _opt_entry(k) for k in tasks}
         default = default_task_key if default_task_key in options else next(iter(options))
         return select_option(title=title_task, options=options, default_key=default, allow_back=False)
 
@@ -344,9 +372,9 @@ def select_task_with_optional_group(
             title=title_group,
             default_group=default_group,
         )
-        subset = filtered[chosen_group]
-        sub = {k: tasks[k] for k in subset}
-        options = {k: {"label": str(sub[k].get("label", k))} for k in subset}
+        subset_set = set(filtered[chosen_group])
+        subset = [k for k in tasks if k in subset_set]
+        options = {k: _opt_entry(k) for k in subset}
         sub_default = default_task_key if default_task_key in subset else subset[0]
         while True:
             task_key = select_option(

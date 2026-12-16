@@ -76,6 +76,16 @@ def find_fasim_isaac_runner() -> Path:
     return find_fasim_isaac_root() / "tools" / "launch_scene.sh"
 
 
+def find_fasim_isaac_full_runner() -> Path:
+    """Return path to ``FaSim-Isaac/run.sh`` (full Isaac Sim editor)."""
+    runner = find_fasim_isaac_root() / "run.sh"
+    if not runner.is_file():
+        raise FileNotFoundError(
+            f"Could not locate full Isaac runner 'run.sh' under {runner.parent}."
+        )
+    return runner
+
+
 def _default_log_path() -> Path:
     dom = os.environ.get("ROS_DOMAIN_ID", "0").strip() or "0"
     return Path(f"/tmp/rac_fasim_isaac_d{dom}_{os.getpid()}.log")

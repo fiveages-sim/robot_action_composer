@@ -19,6 +19,9 @@ def _make_fake_isaac_root(root: Path) -> Path:
     runner.parent.mkdir(parents=True, exist_ok=True)
     runner.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
     runner.chmod(0o755)
+    full_runner = root / "run.sh"
+    full_runner.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    full_runner.chmod(0o755)
     return root
 
 
@@ -26,6 +29,7 @@ def test_find_fasim_isaac_root_env_and_fa_env(tmp_path: Path, monkeypatch: pytes
     env_root = _make_fake_isaac_root(tmp_path / "env_isaac")
     monkeypatch.setenv("FASIM_ISAAC_ROOT", str(env_root))
     assert isaac_launcher.find_fasim_isaac_root() == env_root.resolve()
+    assert isaac_launcher.find_fasim_isaac_full_runner() == (env_root / "run.sh").resolve()
 
     # Without FASIM_ISAAC_ROOT, resolve from .fa-env.toml / .fa-env.local.toml in cwd ancestry
     monkeypatch.delenv("FASIM_ISAAC_ROOT", raising=False)
