@@ -862,6 +862,54 @@ def build_bimanual_carry_sequence(
         carry_right_orientation=carry_right_orientation,
     )
     has_prepare = carry_prepare_offset_is_active(carry_prepare_offset)
+    return _assemble_bimanual_carry_stages(
+        pl_close=pl_close,
+        pr_close=pr_close,
+        pl_fwd=pl_fwd,
+        pr_fwd=pr_fwd,
+        pl_app=pl_app,
+        pr_app=pr_app,
+        has_prepare=has_prepare,
+        emit_forward=True,
+        carry_left_orientation=carry_left_orientation,
+        carry_right_orientation=carry_right_orientation,
+        ee_pregrasp_lift_offset=ee_pregrasp_lift_offset,
+        ee_lift_offset=ee_lift_offset,
+        ee_retreat_offset=ee_retreat_offset,
+        carry_linear_displacement_frame=carry_linear_displacement_frame,
+        carry_lift_motion_delta=carry_lift_motion_delta,
+        carry_retreat_motion_delta=carry_retreat_motion_delta,
+        gripper_open=gripper_open,
+        gripper_closed=gripper_closed,
+        stage_prefix=stage_prefix,
+        output_frame_id=output_frame_id,
+    )
+
+
+def _assemble_bimanual_carry_stages(
+    *,
+    pl_close: tuple[float, float, float],
+    pr_close: tuple[float, float, float],
+    pl_fwd: tuple[float, float, float],
+    pr_fwd: tuple[float, float, float],
+    pl_app: tuple[float, float, float],
+    pr_app: tuple[float, float, float],
+    has_prepare: bool,
+    emit_forward: bool,
+    carry_left_orientation: tuple[float, float, float, float],
+    carry_right_orientation: tuple[float, float, float, float],
+    ee_pregrasp_lift_offset: tuple[float, float, float] | None,
+    ee_lift_offset: tuple[float, float, float] | None,
+    ee_retreat_offset: tuple[float, float, float] | None,
+    carry_linear_displacement_frame: str,
+    carry_lift_motion_delta: tuple[float, float, float] | None,
+    carry_retreat_motion_delta: tuple[float, float, float] | None,
+    gripper_open: float,
+    gripper_closed: float,
+    stage_prefix: str,
+    output_frame_id: str | None,
+) -> list[StageTarget]:
+    """Assemble Approach/Forward/CloseIn/PregraspLift/Grasp/Lift/Retreat carry stages."""
     closein_l, closein_r = _lr_poses_from_xyz_pair(
         pl_close, pr_close, carry_left_orientation, carry_right_orientation,
     )
@@ -970,14 +1018,15 @@ def build_bimanual_carry_sequence(
                 right=ArmTarget(pose=approach_r, gripper=gripper_open),
             ),
         )
-    si += 1
-    stages.append(
-        StageTarget(
-            name=_stage_name(stage_prefix, si, CARRY_STAGE_SUFFIXES[1]),
-            left=ArmTarget(pose=forward_l, gripper=gripper_open),
-            right=ArmTarget(pose=forward_r, gripper=gripper_open),
-        ),
-    )
+    if emit_forward:
+        si += 1
+        stages.append(
+            StageTarget(
+                name=_stage_name(stage_prefix, si, CARRY_STAGE_SUFFIXES[1]),
+                left=ArmTarget(pose=forward_l, gripper=gripper_open),
+                right=ArmTarget(pose=forward_r, gripper=gripper_open),
+            ),
+        )
     si += 1
     stages.append(
         StageTarget(
@@ -1029,6 +1078,82 @@ def build_bimanual_carry_sequence(
             ),
         )
     return _stages_with_output_frame_id(stages, output_frame_id)
+
+
+def build_bimanual_carry_sequence_from_handles(
+    *,
+    left_target_pose: Pose,
+    right_target_pose: Pose,
+    carry_left_orientation: tuple[float, float, float, float],
+    carry_right_orientation: tuple[float, float, float, float],
+    arm_merge_distance_y: float = 0.0,
+    pick_clearance: float = 0.0,
+    carry_prepare_offset: tuple[float, float, float] | None = None,
+    ee_pregrasp_lift_offset: tuple[float, float, float] | None = None,
+    ee_lift_offset: tuple[float, float, float] | None = None,
+    ee_retreat_offset: tuple[float, float, float] | None = None,
+    carry_linear_displacement_frame: str = "tool",
+    gripper_open: float,
+    gripper_closed: float,
+    stage_prefix: str = "Carry",
+    output_frame_id: str | None = None,
+) -> list[StageTarget]:
+    """Build synchronized bimanual carry stages from resolved left/right handle poses."""
+    cdx_l, cdy_l, cdz_l = rotate_vector_by_quat((0.0, 0.0, float(pick_clearance)), carry_left_orientation)
+    cdx_r, cdy_r, cdz_r = rotate_vector_by_quat((0.0, 0.0, float(pick_clearance)), carry_right_orientation)
+    pl_close = (
+        float(left_target_pose.position.x) + cdx_l,
+        float(left_target_pose.position.y) + cdy_l,
+        float(left_target_pose.position.z) + cdz_l,
+    )
+    pr_close = (
+        float(right_target_pose.position.x) + cdx_r,
+        float(right_target_pose.position.y) + cdy_r,
+        float(right_target_pose.position.z) + cdz_r,
+    )
+    merge_d = float(arm_merge_distance_y)
+    vx = pl_close[0] - pr_close[0]
+    vy = pl_close[1] - pr_close[1]
+    vz = pl_close[2] - pr_close[2]
+    dist = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if abs(merge_d) > 1e-12 and dist > 1e-6:
+        ux, uy, uz = vx / dist, vy / dist, vz / dist
+        pl_fwd = (pl_close[0] + merge_d * ux, pl_close[1] + merge_d * uy, pl_close[2] + merge_d * uz)
+        pr_fwd = (pr_close[0] - merge_d * ux, pr_close[1] - merge_d * uy, pr_close[2] - merge_d * uz)
+    else:
+        pl_fwd, pr_fwd = pl_close, pr_close
+
+    has_prepare = carry_prepare_offset_is_active(carry_prepare_offset)
+    if has_prepare and carry_prepare_offset is not None:
+        al = rotate_vector_by_quat(carry_prepare_offset, carry_left_orientation)
+        ar = rotate_vector_by_quat(carry_prepare_offset, carry_right_orientation)
+        pl_app = (pl_fwd[0] + al[0], pl_fwd[1] + al[1], pl_fwd[2] + al[2])
+        pr_app = (pr_fwd[0] + ar[0], pr_fwd[1] + ar[1], pr_fwd[2] + ar[2])
+    else:
+        pl_app, pr_app = pl_fwd, pr_fwd
+
+    return _assemble_bimanual_carry_stages(
+        pl_close=pl_close,
+        pr_close=pr_close,
+        pl_fwd=pl_fwd,
+        pr_fwd=pr_fwd,
+        pl_app=pl_app,
+        pr_app=pr_app,
+        has_prepare=has_prepare,
+        emit_forward=has_prepare or abs(merge_d) > 1e-12,
+        carry_left_orientation=carry_left_orientation,
+        carry_right_orientation=carry_right_orientation,
+        ee_pregrasp_lift_offset=ee_pregrasp_lift_offset,
+        ee_lift_offset=ee_lift_offset,
+        ee_retreat_offset=ee_retreat_offset,
+        carry_linear_displacement_frame=carry_linear_displacement_frame,
+        carry_lift_motion_delta=None,
+        carry_retreat_motion_delta=None,
+        gripper_open=gripper_open,
+        gripper_closed=gripper_closed,
+        stage_prefix=stage_prefix,
+        output_frame_id=output_frame_id,
+    )
 
 
 def build_bimanual_place_sequence(

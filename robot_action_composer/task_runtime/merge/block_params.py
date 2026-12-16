@@ -37,6 +37,15 @@ def _is_parallel_pick_skill(skill: str) -> bool:
     return skill == "dual_arm.parallel_pick" or skill.startswith("dual_arm.parallel_pick_")
 
 
+def _inherits_dual_arm_parallel_place_block(param_key: str) -> bool:
+    """``dual_arm.parallel_place`` / ``parallel_place_*`` 共用 ``dual_arm.parallel_place`` 默认。"""
+    return param_key == "dual_arm.parallel_place" or param_key.startswith("dual_arm.parallel_place_")
+
+
+def _is_parallel_place_skill(skill: str) -> bool:
+    return skill == "dual_arm.parallel_place" or skill.startswith("dual_arm.parallel_place_")
+
+
 def _deep_merge_mapping(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = dict(base)
     for k, v in overlay.items():
@@ -72,6 +81,11 @@ def _skill_defaults_for_param_key(param_key: str, skill_defaults: dict[str, Any]
     if _inherits_dual_arm_parallel_pick_block(param_key):
         return {
             **dict(skill_defaults.get("dual_arm.parallel_pick") or {}),
+            **dict(skill_defaults.get(param_key) or {}),
+        }
+    if _inherits_dual_arm_parallel_place_block(param_key):
+        return {
+            **dict(skill_defaults.get("dual_arm.parallel_place") or {}),
             **dict(skill_defaults.get(param_key) or {}),
         }
     if _inherits_dual_arm_place_block(param_key):
@@ -122,6 +136,11 @@ def _skill_defaults_for_block(skill: str, param_key: str, skill_defaults: dict[s
         return merged
     if skill == "dual_arm.parallel_pick" or skill.startswith("dual_arm.parallel_pick_"):
         merged = dict(skill_defaults.get("dual_arm.parallel_pick") or {})
+        if param_key != skill:
+            merged.update(skill_defaults.get(param_key) or {})
+        return merged
+    if _is_parallel_place_skill(skill):
+        merged = dict(skill_defaults.get("dual_arm.parallel_place") or {})
         if param_key != skill:
             merged.update(skill_defaults.get(param_key) or {})
         return merged
@@ -180,6 +199,11 @@ def _scene_params_for_param_key(param_key: str, scene_skill_params: dict[str, An
             **dict(scene_skill_params.get("dual_arm.parallel_pick") or {}),
             **dict(scene_skill_params.get(param_key) or {}),
         }
+    if _inherits_dual_arm_parallel_place_block(param_key):
+        return {
+            **dict(scene_skill_params.get("dual_arm.parallel_place") or {}),
+            **dict(scene_skill_params.get(param_key) or {}),
+        }
     return dict(scene_skill_params.get(param_key) or {})
 
 
@@ -216,6 +240,11 @@ def _scene_params_for_block(skill: str, param_key: str, scene_skill_params: dict
         return merged
     if skill == "dual_arm.parallel_pick" or skill.startswith("dual_arm.parallel_pick_"):
         merged = dict(scene_skill_params.get("dual_arm.parallel_pick") or {})
+        if param_key != skill:
+            merged.update(scene_skill_params.get(param_key) or {})
+        return merged
+    if _is_parallel_place_skill(skill):
+        merged = dict(scene_skill_params.get("dual_arm.parallel_place") or {})
         if param_key != skill:
             merged.update(scene_skill_params.get(param_key) or {})
         return merged
@@ -274,7 +303,7 @@ def merge_task_queue_skill_params(
             base_p = _skill_defaults_for_block(skill, param_key, skill_defaults)
             inline_p: dict[str, Any] = dict(block.get("params") or {})
             scene_p = _scene_params_for_block(skill, param_key, scene_skill_params)
-            if _is_parallel_pick_skill(skill):
+            if _is_parallel_pick_skill(skill) or _is_parallel_place_skill(skill):
                 merged_p = _merge_parallel_pick_params(base_p, inline_p, scene_p)
             else:
                 merged_p = {**base_p, **inline_p, **scene_p}
@@ -293,7 +322,7 @@ def merge_task_queue_skill_params(
             base_p = _skill_defaults_for_block(block.skill, param_key, skill_defaults)
             inline_p = dict(block.params)
             scene_p = _scene_params_for_block(block.skill, param_key, scene_skill_params)
-            if _is_parallel_pick_skill(block.skill):
+            if _is_parallel_pick_skill(block.skill) or _is_parallel_place_skill(block.skill):
                 merged_p = _merge_parallel_pick_params(base_p, inline_p, scene_p)
             else:
                 merged_p = {**base_p, **inline_p, **scene_p}

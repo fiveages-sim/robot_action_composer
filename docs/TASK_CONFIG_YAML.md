@@ -508,6 +508,7 @@ python examples/IsaacSim/motion_generation.py \
 - 回放仅替代 Isaac object pose service 查询，不替代 `object_position_offset` 与 TF 变换。
 - 真机回放按交互式习惯，每个 block 前按 Enter 继续，输入 `q` 则 `FSM_HOLD` 并退出。
 - `dual_arm.parallel_pick` 分别记录 `left_pick` 与 `right_pick`。
+- `dual_arm.parallel_place` 按左右目标标记点（`object_key` + `grasp_id`）和实时手中物标记点（`held_object_key` + `held_grasp_id`）做刚体对齐放置，支持 `align_orientation`（`full` | `level` | `none`）、`place_clearance`、`prepare_offset`、`spread_offset`、`retreat_offset` / `retreat_xyz` 与 `body_tracking`，`scene_skill_params` 对 `left_place` / `right_place` 做深合并。
 
 Object-resolution replay key now includes scene:
 

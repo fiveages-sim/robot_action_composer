@@ -189,6 +189,7 @@ def load_motion_entries(
         fallback_to_lerobot_root=(default_robot_key is not None and not has_project_yaml),
     )
     if layout.legacy:
+        assert layout.robots_root is not None
         return _load_legacy_motion_entries(layout.robots_root)
     if layout.scene_project is None:
         return {}
@@ -309,6 +310,7 @@ def _load_scene_project_motion_entries(
 ) -> dict[str, dict[str, Any]]:
     """Load a FaSim USD project: shared robot profile + project task YAML."""
     from robot_action_composer.config.robot_yaml import (
+        _resolve_extends_path,
         motion_profile_from_robot_yaml,
         resolve_profile_dir_for_key,
     )
@@ -331,12 +333,23 @@ def _load_scene_project_motion_entries(
         default_env_scene: str | None,
         discovery: Any,
     ) -> dict[str, Any]:
+        robot_dir_relpath: str | None = None
+        if layout.robots_root is not None:
+            try:
+                robot_dir_relpath = base_dir.relative_to(layout.robots_root).as_posix()
+            except ValueError:
+                robot_dir_relpath = None
+        if robot_dir_relpath is None:
+            try:
+                robot_dir_relpath = base_dir.relative_to(project_resolved).as_posix()
+            except ValueError:
+                robot_dir_relpath = base_dir.name
         return {
             "label": robot_label,
             "robot_dir_name": base_dir.name,
-            "robot_dir_relpath": base_dir.relative_to(layout.robots_root).as_posix(),
+            "robot_dir_relpath": robot_dir_relpath,
             "robot_dir": str(base_dir),
-            "robots_root": str(layout.robots_root),
+            "robots_root": str(layout.robots_root) if layout.robots_root is not None else "",
             "scene_project": str(project),
             "project_robot_yaml": yaml_path_str,
             "default_env_scene": default_env_scene,
@@ -349,7 +362,7 @@ def _load_scene_project_motion_entries(
         }
 
     if not overlay_paths:
-        if default_robot_key:
+        if default_robot_key and layout.robots_root is not None:
             base_dir = resolve_profile_dir_for_key(layout.robots_root, str(default_robot_key))
             motion_cfg, robot_key, robot_label = _load_motion_profile_from_dir(
                 base_dir, robots_root=layout.robots_root
@@ -391,7 +404,11 @@ def _load_scene_project_motion_entries(
         motion_cfg, robot_key, robot_label = motion_profile_from_robot_yaml(
             yaml_file, robots_root=layout.robots_root
         )
-        base_dir = resolve_profile_dir_for_key(layout.robots_root, robot_key)
+        if project_data.get("extends") not in (None, ""):
+            ext_path = _resolve_extends_path(yaml_file, project_data, layout.robots_root)
+            base_dir = ext_path.parent if ext_path is not None else yaml_file.parent.resolve()
+        else:
+            base_dir = yaml_file.parent.resolve()
         raw_env = project_data.get("default_env_scene")
         default_env_scene = str(raw_env).strip() if raw_env not in (None, "") else None
         if default_env_scene and not (project_resolved / default_env_scene).is_file():

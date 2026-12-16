@@ -42,7 +42,7 @@ def _iter_robot_dirs(robots_root: Path) -> list[Path]:
     return found
 
 
-def _robot_key_from_yaml(path: Path) -> str | None:
+def _robot_key_or_extends_from_yaml(path: Path) -> str | None:
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
@@ -53,7 +53,7 @@ def _robot_key_from_yaml(path: Path) -> str | None:
         return None
     if not isinstance(data, dict):
         return None
-    key = data.get("key")
+    key = data.get("key") or data.get("extends")
     return str(key) if isinstance(key, str) and key else None
 
 
@@ -71,16 +71,23 @@ def complete_robots(*, workspace: str | None = None) -> list[str]:
     """Lightweight robot-key listing for tab completion (no rclpy required)."""
     workspace_dir = resolve_workspace_dir(Path(workspace) if workspace else None)
     layout = _layout_for(workspace_dir)
-    robots_root = layout.robots_root if layout is not None else workspace_dir / "robots"
     keys: list[str] = []
-    for robot_dir in _iter_robot_dirs(robots_root):
-        key = _robot_key_from_yaml(robot_dir / "robot.yaml")
-        if key:
-            keys.append(key)
-    if layout is not None and layout.project_robot_yaml is not None:
-        project_key = _robot_key_from_yaml(layout.project_robot_yaml)
-        if project_key:
-            keys = [project_key]
+    if layout is not None and layout.scene_project is not None:
+        yamls = list(getattr(layout, "project_robot_yamls", ()) or ())
+        if not yamls and layout.project_robot_yaml is not None:
+            yamls = [layout.project_robot_yaml]
+        for yml in yamls:
+            project_key = _robot_key_or_extends_from_yaml(Path(yml))
+            if project_key:
+                keys.append(project_key)
+        if keys:
+            return sorted(set(keys))
+    robots_root = layout.robots_root if layout is not None else workspace_dir / "robots"
+    if robots_root is not None:
+        for robot_dir in _iter_robot_dirs(robots_root):
+            key = _robot_key_or_extends_from_yaml(robot_dir / "robot.yaml")
+            if key:
+                keys.append(key)
     return sorted(set(keys))
 
 
@@ -95,11 +102,12 @@ def complete_groups(*, workspace: str | None = None, robot: str | None = None) -
     task_cfg_dir: Path | None = None
     robot_dir_name = robot
     if layout is not None and layout.task_configs_root is not None:
-        task_cfg_dir = layout.task_configs_root
+        per_robot = layout.task_configs_root / robot
+        task_cfg_dir = per_robot if per_robot.is_dir() else layout.task_configs_root
         robot_dir_name = str(layout.scene_project.name if layout.scene_project else robot)
-    else:
+    elif robots_root is not None:
         for d in _iter_robot_dirs(robots_root):
-            if _robot_key_from_yaml(d / "robot.yaml") == robot:
+            if _robot_key_or_extends_from_yaml(d / "robot.yaml") == robot:
                 task_cfg_dir = d / "task_configs"
                 robot_dir_name = d.name
                 break

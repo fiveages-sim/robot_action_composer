@@ -209,7 +209,7 @@ def _robot_label_from_dir(robot_dir: Path) -> str:
     return robot_dir.name
 
 
-def _robots_root_for(workspace: Path) -> Path:
+def _robots_root_for(workspace: Path) -> Path | None:
     """Robot profile root for a legacy workspace or a FaSim USD project folder."""
     from robot_action_composer.discovery.workspace_layout import load_workspace_layout
 
@@ -237,18 +237,44 @@ def _scene_robot_key(workspace: Path) -> str | None:
     return robot_key
 
 
+def _scene_robot_dirs(workspace: Path) -> list[Path]:
+    from robot_action_composer.discovery.workspace_layout import load_workspace_layout
+
+    try:
+        layout = load_workspace_layout(Path(workspace))
+    except Exception:
+        return []
+    if layout.scene_project is None:
+        return []
+    yamls = list(getattr(layout, "project_robot_yamls", ()) or ())
+    if not yamls and layout.project_robot_yaml is not None:
+        yamls = [layout.project_robot_yaml]
+    return [Path(p).parent for p in yamls]
+
+
 def discover_grasp_robots(workspace: Path) -> dict[str, dict[str, Any]]:
     """Robots that ship ``grasp_generation.yaml`` under the resolved robot profile root.
 
     Independent of ``task_configs/`` / motion-generation discovery so a robot
     can expose grasp assist without a full skill queue. In a USD project folder the
-    listing is restricted to the project's ``extends`` robot.
+    listing is restricted to the project's ``extends`` robot (plus standalone scene dirs).
     """
-    robots_root = _robots_root_for(workspace)
-    restrict_key = _scene_robot_key(workspace)
     out: dict[str, dict[str, Any]] = {}
-    if not robots_root.is_dir():
+    for robot_dir in _scene_robot_dirs(workspace):
+        yml = robot_dir / "grasp_generation.yaml"
+        if not yml.is_file():
+            continue
+        key = _robot_key_from_dir(robot_dir)
+        out[key] = {
+            "key": key,
+            "label": _robot_label_from_dir(robot_dir),
+            "robot_dir": robot_dir,
+            "config_path": yml.resolve(),
+        }
+    robots_root = _robots_root_for(workspace)
+    if robots_root is None or not robots_root.is_dir():
         return out
+    restrict_key = _scene_robot_key(workspace)
     for robot_dir in _iter_robot_dirs(robots_root):
         yml = robot_dir / "grasp_generation.yaml"
         if not yml.is_file():
@@ -256,12 +282,15 @@ def discover_grasp_robots(workspace: Path) -> dict[str, dict[str, Any]]:
         key = _robot_key_from_dir(robot_dir)
         if restrict_key and key != restrict_key:
             continue
-        out[key] = {
-            "key": key,
-            "label": _robot_label_from_dir(robot_dir),
-            "robot_dir": robot_dir,
-            "config_path": yml.resolve(),
-        }
+        out.setdefault(
+            key,
+            {
+                "key": key,
+                "label": _robot_label_from_dir(robot_dir),
+                "robot_dir": robot_dir,
+                "config_path": yml.resolve(),
+            },
+        )
     return out
 
 
@@ -276,6 +305,8 @@ def find_grasp_config_path(
         return Path(entry["config_path"])
     # Fallback: name / path heuristics (same as load)
     robots_root = _robots_root_for(workspace)
+    if robots_root is None or not robots_root.is_dir():
+        return None
     candidates = [
         robots_root / robot_key / "grasp_generation.yaml",
     ]

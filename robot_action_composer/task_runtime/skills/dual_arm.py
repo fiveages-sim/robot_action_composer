@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import fields
 import math
 from typing import Any
 
@@ -10,6 +11,7 @@ from geometry_msgs.msg import Pose
 
 from ros2_robot_interface.utils.quat_pose import (  # pyright: ignore[reportMissingImports]
     euler_rpy_to_quat_xyzw,
+    quat_conjugate,
     quat_multiply,
     quat_normalize,
     rotate_vector_by_quat,
@@ -20,6 +22,7 @@ from robot_action_composer.motion_generation.sequence.cartesian_stages import ( 
     ArmTarget,
     SendMode,
     StageTarget,
+    build_bimanual_carry_sequence_from_handles,
     build_bimanual_place_relative_sequence,
 )
 
@@ -37,6 +40,9 @@ from robot_action_composer.task_runtime.log_utils import (
     short_prim,
 )
 from robot_action_composer.task_runtime.object_binding import (
+    normalize_prim_path,
+    resolve_grasp_prim_path,
+    resolve_object_local_orient_from_grasp_prim,
     resolve_object_prim_path,
     resolve_pick_object_binding,
 )
@@ -44,8 +50,12 @@ from robot_action_composer.task_runtime.object_resolution_replay import resolve_
 
 from robot_action_composer.motion_generation.tasks.bimanual_carry import (  # pyright: ignore[reportMissingImports]
     BimanualCarryTaskConfig,
+    _apply_carry_orientation_delta_rpy,
+    _select_carry_linear_displacement_frame,
+    _select_carry_orientation_delta_rpy,
     build_bimanual_carry_record_sequence,
 )
+from robot_action_composer.task_runtime.merge.utils import kwargs_for_dataclass  # pyright: ignore[reportMissingImports]
 from robot_action_composer.motion_generation.tasks.bimanual_parallel_pick import (  # pyright: ignore[reportMissingImports]
     BimanualParallelPickTaskConfig,
     build_bimanual_parallel_pick_record_sequence,
@@ -78,6 +88,7 @@ from robot_action_composer.task_runtime.pallet_grid import (
     parse_slot,
 )
 from robot_action_composer.task_runtime.placement.frames import resolve_ee_tip_pair
+from robot_action_composer.task_runtime.placement.geometry import quat_between_vectors
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.skills.single_arm import (
     _is_bimanual_ee_cache,
@@ -1087,6 +1098,9 @@ def skill_bimanual_align(
     params:
         align_position: ``[x, y, z]``（米），双臂中心目标；元素 ``null`` = 当前中点 + delta。
         position_delta: 可选 ``[dx, dy, dz]``，与 ``align_position`` 的 ``null`` 轴叠加。
+        level_z: 可选布尔值；为真时将左右末端目标 Z 拉平至同一高度 ``target_mid_z``。
+            显式指定目标 Z（``align_position[2]`` 非 ``null`` 或提供参考物体）时默认开启，
+            未指定时默认关闭；可显式设为 ``false`` 保留斜持高度差。
         reference_object_prim_path: 可选。若提供，则以该 prim 在 ``motion_frame_id`` 下的位置作为目标。
         reference_object_key / object_key: 可选。从 ``objects`` 解析参考 prim。
         object_position_offset: 可选。与参考物体联用，按参考物体自身坐标系偏移。
@@ -1127,12 +1141,18 @@ def skill_bimanual_align(
         label=label,
         object_role="bimanual_align_reference",
     )
+    ap = params.get("align_position")
+    z_explicit = (ref_target is not None) or (
+        isinstance(ap, (list, tuple)) and len(ap) == 3 and ap[2] is not None
+    )
+    raw_level_z = params.get("level_z")
+    level_z = bool(raw_level_z) if raw_level_z is not None else bool(z_explicit)
+
     if ref_target is not None:
         target_mid_x = float(ref_target[0]) + ddx
         target_mid_y = float(ref_target[1]) + ddy
         target_mid_z = float(ref_target[2]) + ddz
     else:
-        ap = params.get("align_position")
         if ap is None and (ddx != 0.0 or ddy != 0.0 or ddz != 0.0):
             target_mid_x, target_mid_y, target_mid_z = mid_x + ddx, mid_y + ddy, mid_z + ddz
         elif not isinstance(ap, (list, tuple)) or len(ap) != 3:
@@ -1185,7 +1205,13 @@ def skill_bimanual_align(
                 yaw_corr = raw_corr
     move_x = abs(delta_x) >= min_abs_x
     move_y = abs(delta_y) >= min_abs
-    move_z = abs(delta_z) >= min_abs_z
+    if level_z:
+        move_z = (
+            abs(float(l0.position.z) - target_mid_z) >= min_abs_z
+            or abs(float(r0.position.z) - target_mid_z) >= min_abs_z
+        )
+    else:
+        move_z = abs(delta_z) >= min_abs_z
     squeeze_half = float(params.get("squeeze_half", 0.0) or 0.0)
     body_pose, body_frame_id = _body_tracking_pose_from_params(params, ctx)
     has_motion = bool(
@@ -1221,8 +1247,12 @@ def skill_bimanual_align(
         l1.position.x += delta_x
         r1.position.x += delta_x
     if move_z:
-        l1.position.z += delta_z
-        r1.position.z += delta_z
+        if level_z:
+            l1.position.z = target_mid_z
+            r1.position.z = target_mid_z
+        else:
+            l1.position.z += delta_z
+            r1.position.z += delta_z
     if abs(yaw_corr) >= 1e-6:
         c = math.cos(yaw_corr)
         s = math.sin(yaw_corr)
@@ -1349,34 +1379,180 @@ def skill_bimanual_align(
     )
 
 
-def skill_carry(ctx: QueueRuntimeContext, _params: Mapping[str, Any]) -> tuple[list[StageTarget], ExecutionMeta]:
-    """双臂搬运：一次执行完整搬运序列。"""
-    cfg = _require_carry(ctx)
+def _resolve_carry_cfg_for_skill(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any],
+) -> BimanualCarryTaskConfig:
+    param_kw = kwargs_for_dataclass(BimanualCarryTaskConfig, params)
+    if ctx.carry_task_cfg is None:
+        has_handles = any(
+            bool(str(param_kw.get(k) or "").strip())
+            for k in ("left_grasp_id", "right_grasp_id", "left_grasp_prim_path", "right_grasp_prim_path")
+        )
+        has_legacy = (
+            "object_dual_arm_half_span_y" in param_kw
+            and bool(str(param_kw.get("object_prim_path") or "").strip())
+        )
+        if not (has_handles or has_legacy):
+            return _require_carry(ctx)
+        return BimanualCarryTaskConfig(**param_kw)
+    if not param_kw:
+        return ctx.carry_task_cfg
+    base_dict = {f.name: getattr(ctx.carry_task_cfg, f.name) for f in fields(BimanualCarryTaskConfig)}
+    base_dict.update(param_kw)
+    return BimanualCarryTaskConfig(**base_dict)
+
+
+def _carry_handle_binding(
+    cfg: BimanualCarryTaskConfig,
+    *,
+    grasp_id: str | None,
+    grasp_prim_path: str | None,
+) -> dict[str, Any]:
+    binding: dict[str, Any] = {}
+    if cfg.object_key:
+        binding["object_key"] = cfg.object_key
+    if cfg.object_prim_path:
+        binding["object_prim_path"] = cfg.object_prim_path
+    if grasp_id:
+        binding["grasp_id"] = grasp_id
+    if grasp_prim_path:
+        binding["grasp_prim_path"] = grasp_prim_path
+    if cfg.object_position_offset != (0.0, 0.0, 0.0):
+        binding["object_position_offset"] = cfg.object_position_offset
+    return binding
+
+
+def skill_carry(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[list[StageTarget], ExecutionMeta]:
+    """双臂搬运：支持固定半宽/偏移，或基于左右 ``grasp_id`` + ``ee_tip`` 的相对抓取点搬运。"""
+    cfg = _resolve_carry_cfg_for_skill(ctx, params)
     _apply_arm_movel_duration_from_carry_cfg(ctx, cfg, label="dual_arm.carry")
-    include_orientation = _carry_needs_object_orientation(cfg)
-    _refresh_live_base_pose_if_available(ctx)
-    if ctx.object_resolution is not None:
-        oc_base = resolve_object_pose_for_task(
-            ctx,
-            object_prim_path=cfg.object_prim_path,
-            include_orientation=include_orientation,
-            arm_side="none",
-            object_role="carry_object",
-            entity_state_timeout=SERVICE_CALL_TIMEOUT,
-            retries=SERVICE_CALL_RETRIES,
-            retry_delay=SERVICE_RETRY_DELAY,
+    has_handles = any(
+        bool(str(x or "").strip())
+        for x in (
+            cfg.left_grasp_id,
+            cfg.right_grasp_id,
+            cfg.left_grasp_prim_path,
+            cfg.right_grasp_prim_path,
         )
-    else:
-        oc_base = get_object_pose_from_service(
-            ctx.base_world_pos,
-            ctx.base_world_quat,
-            cfg.object_prim_path,
-            include_orientation=include_orientation,
+    )
+    if not has_handles:
+        include_orientation = _carry_needs_object_orientation(cfg)
+        _refresh_live_base_pose_if_available(ctx)
+        if ctx.object_resolution is not None:
+            oc_base = resolve_object_pose_for_task(
+                ctx,
+                object_prim_path=cfg.object_prim_path,
+                include_orientation=include_orientation,
+                arm_side="none",
+                object_role="carry_object",
+                entity_state_timeout=SERVICE_CALL_TIMEOUT,
+                retries=SERVICE_CALL_RETRIES,
+                retry_delay=SERVICE_RETRY_DELAY,
+            )
+        else:
+            oc_base = get_object_pose_from_service(
+                ctx.base_world_pos,
+                ctx.base_world_quat,
+                cfg.object_prim_path,
+                include_orientation=include_orientation,
+            )
+        oc = _object_position_in_carry_execution_frame(ctx, cfg, oc_base)
+        ctx.carry_object_position = oc
+        exec_f = _carry_execution_frame_id(cfg, ctx)
+        stages = _carry_full_stages(ctx, cfg, oc, output_frame_id=exec_f)
+        return stages, ExecutionMeta(
+            send_mode=_dual_mode(ctx),
+            frame_id=exec_f,
+            warn_prefix="TaskQ dual_arm carry timeout",
         )
-    oc = _object_position_in_carry_execution_frame(ctx, cfg, oc_base)
-    ctx.carry_object_position = oc
+
+    has_left = bool(str(cfg.left_grasp_id or cfg.left_grasp_prim_path or "").strip())
+    has_right = bool(str(cfg.right_grasp_id or cfg.right_grasp_prim_path or "").strip())
+    if not (has_left and has_right):
+        raise ValueError(
+            "dual_arm.carry handle mode requires both left (left_grasp_id/left_grasp_prim_path) "
+            "and right (right_grasp_id/right_grasp_prim_path)"
+        )
+
+    tf_timeout = _carry_tf_timeout(cfg)
     exec_f = _carry_execution_frame_id(cfg, ctx)
-    stages = _carry_full_stages(ctx, cfg, oc, output_frame_id=exec_f)
+    left_raw = _carry_handle_binding(
+        cfg, grasp_id=cfg.left_grasp_id, grasp_prim_path=cfg.left_grasp_prim_path
+    )
+    right_raw = _carry_handle_binding(
+        cfg, grasp_id=cfg.right_grasp_id, grasp_prim_path=cfg.right_grasp_prim_path
+    )
+    left_binding, left_prim, left_off = _prepare_parallel_pick_binding(left_raw, ctx)
+    right_binding, right_prim, right_off = _prepare_parallel_pick_binding(right_raw, ctx)
+
+    left_pose, left_q, left_exec_f, left_src = _resolve_ee_tip_handle_target(
+        ctx=ctx,
+        binding_params=left_binding,
+        object_prim_path=left_prim,
+        object_position_offset=left_off,
+        motion_frame_id=cfg.motion_frame_id,
+        tf_lookup_timeout=tf_timeout,
+        ee_base_orientation=cfg.left_base_orientation,
+        label="dual_arm.carry",
+    )
+    right_pose, right_q, right_exec_f, right_src = _resolve_ee_tip_handle_target(
+        ctx=ctx,
+        binding_params=right_binding,
+        object_prim_path=right_prim,
+        object_position_offset=right_off,
+        motion_frame_id=cfg.motion_frame_id,
+        tf_lookup_timeout=tf_timeout,
+        ee_base_orientation=cfg.right_base_orientation,
+        label="dual_arm.carry",
+    )
+    exec_f = left_exec_f or right_exec_f or exec_f
+    left_q, right_q = _apply_carry_orientation_delta_rpy(
+        left_q,
+        right_q,
+        _select_carry_orientation_delta_rpy(cfg),
+    )
+    set_pose_quat_xyzw(left_pose, left_q)
+    set_pose_quat_xyzw(right_pose, right_q)
+    log_sub(
+        f"carry left: {short_prim(left_src)} @ "
+        f"{fmt_xyz((left_pose.position.x, left_pose.position.y, left_pose.position.z))} ({exec_f}); "
+        f"right: {short_prim(right_src)} @ "
+        f"{fmt_xyz((right_pose.position.x, right_pose.position.y, right_pose.position.z))} ({exec_f})"
+    )
+
+    stages = build_bimanual_carry_sequence_from_handles(
+        left_target_pose=left_pose,
+        right_target_pose=right_pose,
+        carry_left_orientation=left_q,
+        carry_right_orientation=right_q,
+        arm_merge_distance_y=cfg.arm_merge_distance_y,
+        pick_clearance=cfg.pick_clearance,
+        carry_prepare_offset=cfg.carry_prepare_offset,
+        ee_pregrasp_lift_offset=cfg.ee_pregrasp_lift_offset,
+        ee_lift_offset=cfg.ee_lift_offset,
+        ee_retreat_offset=cfg.ee_retreat_offset,
+        carry_linear_displacement_frame=_select_carry_linear_displacement_frame(cfg),
+        gripper_open=ctx.gripper_open,
+        gripper_closed=ctx.gripper_closed,
+        output_frame_id=exec_f,
+    )
+    if resolve_ee_tip_pair(ctx, "left") is not None or resolve_ee_tip_pair(ctx, "right") is not None:
+        stages = _stages_in_command_ee_frame(
+            ctx,
+            stages,
+            arm_side=ArmSide.LEFT,
+            arm_sides=(ArmSide.LEFT, ArmSide.RIGHT),
+            ee_target_frame=None,
+            ee_command_frame=None,
+            tf_lookup_timeout=tf_timeout,
+            label="dual_arm.carry",
+        )
+        if ctx.use_stamped:
+            for st in stages:
+                if st.frame_id is None:
+                    st.frame_id = exec_f
+
+    ctx.gripper_for_return_home = ctx.gripper_closed
     return stages, ExecutionMeta(
         send_mode=_dual_mode(ctx),
         frame_id=exec_f,
@@ -1615,9 +1791,446 @@ def skill_handover_sync(
     )
 
 
+def _pose_with_xyz_quat(
+    xyz: tuple[float, float, float],
+    quat_xyzw: tuple[float, float, float, float],
+) -> Pose:
+    p = Pose()
+    p.position.x = float(xyz[0])
+    p.position.y = float(xyz[1])
+    p.position.z = float(xyz[2])
+    set_pose_quat_xyzw(p, quat_xyzw)
+    return p
+
+
+def _is_nonzero_vec3(v: tuple[float, float, float]) -> bool:
+    return max(abs(v[0]), abs(v[1]), abs(v[2])) >= 1e-6
+
+
+def _resolve_bound_marker_in_motion_frame(
+    ctx: QueueRuntimeContext,
+    binding: Mapping[str, Any],
+    *,
+    motion_frame: str,
+    tf_timeout: float,
+    allow_replay: bool,
+    arm_side: str,
+    object_role: str,
+    label: str,
+) -> tuple[Pose, str]:
+    """Resolve an object prim + optional USD grasp frame/offset into ``motion_frame``."""
+    prim_path, obj_offset = resolve_pick_object_binding(
+        binding,
+        objects=ctx.objects,
+        active_object=None,
+        cache=ctx.grasp_offset_cache,
+    )
+    if not prim_path:
+        raise ValueError(f"{label}: missing object prim path for {object_role}")
+    grasp_prim = resolve_grasp_prim_path(
+        binding,
+        objects=ctx.objects,
+        object_prim_path=prim_path,
+    )
+    if allow_replay and ctx.object_resolution is not None:
+        pose = resolve_object_pose_for_task(
+            ctx,
+            object_prim_path=prim_path,
+            include_orientation=True,
+            arm_side=arm_side,
+            object_role=object_role,
+            entity_state_timeout=SERVICE_CALL_TIMEOUT,
+            retries=SERVICE_CALL_RETRIES,
+            retry_delay=SERVICE_RETRY_DELAY,
+        )
+    else:
+        pose = get_object_pose_from_service(
+            ctx.base_world_pos,
+            ctx.base_world_quat,
+            prim_path,
+            include_orientation=True,
+            entity_state_timeout=SERVICE_CALL_TIMEOUT,
+            retries=SERVICE_CALL_RETRIES,
+            retry_delay=SERVICE_RETRY_DELAY,
+        )
+    pose = clone_pose(pose)
+    if obj_offset != (0.0, 0.0, 0.0):
+        pose = apply_object_local_offset_to_pose(pose, obj_offset)
+    source_frame = str(ctx.frame_id).strip() or "base_link"
+    if motion_frame != source_frame:
+        iface = ctx.interface
+        if not hasattr(iface, "transform_pose"):
+            raise TypeError(
+                f"{label}: motion_frame_id requires ROS2RobotInterface.transform_pose (TF)"
+            )
+        moved = iface.transform_pose(pose, source_frame, motion_frame, timeout=tf_timeout)
+        if moved is None:
+            raise RuntimeError(
+                f"{label}: TF {source_frame!r} -> {motion_frame!r} failed for prim={prim_path!r}"
+            )
+        pose = clone_pose(moved)
+    if grasp_prim:
+        q_local = resolve_object_local_orient_from_grasp_prim(prim_path, grasp_prim)
+        q_marker = quat_normalize(quat_multiply(pose_quat_xyzw(pose), q_local))
+        set_pose_quat_xyzw(pose, q_marker)
+    return pose, (grasp_prim or prim_path)
+
+
+def _parallel_place_vec3(
+    arm_params: Mapping[str, Any],
+    shared_params: Mapping[str, Any],
+    key: str,
+    default: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    if key in arm_params and arm_params[key] is not None:
+        return param_vec3(arm_params, key, default)
+    if key in shared_params and shared_params[key] is not None:
+        return param_vec3(shared_params, key, default)
+    return default
+
+
+def _parse_spread_vec3(
+    raw: Any,
+    *,
+    is_left: bool,
+    mirror_vec_x: bool,
+) -> tuple[float, float, float]:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        s = float(raw)
+        return (s if is_left else -s, 0.0, 0.0)
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        vx, vy, vz = float(raw[0]), float(raw[1]), float(raw[2])
+        if mirror_vec_x and not is_left:
+            vx = -vx
+        return (vx, vy, vz)
+    raise ValueError(
+        f"dual_arm.parallel_place: spread_offset must be float or [x, y, z], got {raw!r}"
+    )
+
+
+def _resolve_parallel_place_arm_spread(
+    arm_params: Mapping[str, Any],
+    shared_params: Mapping[str, Any],
+    *,
+    is_left: bool,
+) -> tuple[float, float, float]:
+    if "spread_offset" in arm_params and arm_params["spread_offset"] is not None:
+        return _parse_spread_vec3(arm_params["spread_offset"], is_left=is_left, mirror_vec_x=False)
+    if "spread_offset" in shared_params and shared_params["spread_offset"] is not None:
+        return _parse_spread_vec3(shared_params["spread_offset"], is_left=is_left, mirror_vec_x=True)
+    return (0.0, 0.0, 0.0)
+
+
+def _resolve_parallel_place_arm_retreat_in_motion(
+    arm_params: Mapping[str, Any],
+    shared_params: Mapping[str, Any],
+    *,
+    q_target: tuple[float, float, float, float],
+) -> tuple[float, float, float]:
+    if "retreat_offset" in arm_params and arm_params["retreat_offset"] is not None:
+        return rotate_vector_by_quat(param_vec3(arm_params, "retreat_offset", (0.0, 0.0, 0.0)), q_target)
+    if "retreat_xyz" in arm_params and arm_params["retreat_xyz"] is not None:
+        return param_vec3(arm_params, "retreat_xyz", (0.0, 0.0, 0.0))
+    if "retreat_offset" in shared_params and shared_params["retreat_offset"] is not None:
+        return rotate_vector_by_quat(param_vec3(shared_params, "retreat_offset", (0.0, 0.0, 0.0)), q_target)
+    if "retreat_xyz" in shared_params and shared_params["retreat_xyz"] is not None:
+        return param_vec3(shared_params, "retreat_xyz", (0.0, 0.0, 0.0))
+    return (0.0, 0.0, 0.0)
+
+
+def _resolve_parallel_place_arm_plan(
+    ctx: QueueRuntimeContext,
+    *,
+    side: str,
+    arm_params: Mapping[str, Any],
+    shared_params: Mapping[str, Any],
+    ee_cur: Pose,
+    motion_frame: str,
+    tf_timeout: float,
+    align_mode: str,
+    held_cache: dict[tuple[str, str, str, str], tuple[Pose, str]],
+) -> dict[str, Any]:
+    label = "dual_arm.parallel_place"
+    is_left = side == "left"
+    target_binding: dict[str, Any] = {}
+    for key in ("object_prim_path", "object_position_offset", "object_key", "grasp_id", "grasp_prim_path"):
+        if key in arm_params and arm_params[key] is not None:
+            target_binding[key] = arm_params[key]
+    target_pose, target_src = _resolve_bound_marker_in_motion_frame(
+        ctx,
+        target_binding,
+        motion_frame=motion_frame,
+        tf_timeout=tf_timeout,
+        allow_replay=True,
+        arm_side=side,
+        object_role=f"{side}_place_target",
+        label=label,
+    )
+
+    raw_held_prim = arm_params.get("held_object_prim_path")
+    held_prim_override = normalize_prim_path(raw_held_prim) if isinstance(raw_held_prim, str) and raw_held_prim.strip() else ""
+    held_key = str(arm_params.get("held_object_key") or "").strip()
+    held_grasp_id = str(arm_params.get("held_grasp_id") or "").strip()
+    held_grasp_prim_override = normalize_prim_path(str(arm_params.get("held_grasp_prim_path") or ""))
+    if not held_prim_override and not held_key and getattr(ctx, "active_object", None):
+        held_key = str(ctx.active_object).strip()
+    if not held_prim_override and not held_key:
+        raise ValueError(
+            f"{label}: {side}_place requires held_object_key, held_object_prim_path, or active_object"
+        )
+
+    cache_key = (held_prim_override, held_key, held_grasp_id, held_grasp_prim_override)
+    if cache_key in held_cache:
+        held_pose, held_src = held_cache[cache_key]
+    else:
+        held_binding: dict[str, Any] = {}
+        if held_prim_override:
+            held_binding["object_prim_path"] = held_prim_override
+        if held_key:
+            held_binding["object_key"] = held_key
+        if held_grasp_id:
+            held_binding["grasp_id"] = held_grasp_id
+        if held_grasp_prim_override:
+            held_binding["grasp_prim_path"] = held_grasp_prim_override
+        held_pose, held_src = _resolve_bound_marker_in_motion_frame(
+            ctx,
+            held_binding,
+            motion_frame=motion_frame,
+            tf_timeout=tf_timeout,
+            allow_replay=False,
+            arm_side=side,
+            object_role=f"{side}_held_object",
+            label=label,
+        )
+        held_cache[cache_key] = (held_pose, held_src)
+
+    p_h = (float(held_pose.position.x), float(held_pose.position.y), float(held_pose.position.z))
+    q_h = quat_normalize(pose_quat_xyzw(held_pose))
+    p_ee = (float(ee_cur.position.x), float(ee_cur.position.y), float(ee_cur.position.z))
+    q_ee = quat_normalize(pose_quat_xyzw(ee_cur))
+
+    max_held_dist = arm_params.get("max_held_distance", shared_params.get("max_held_distance"))
+    if max_held_dist is not None:
+        limit = float(max_held_dist)
+        dist = math.sqrt(
+            (p_ee[0] - p_h[0]) ** 2 + (p_ee[1] - p_h[1]) ** 2 + (p_ee[2] - p_h[2]) ** 2
+        )
+        if dist > limit:
+            raise RuntimeError(
+                f"{label}: {side} held marker {held_src!r} is {dist:.3f}m from current EE "
+                f"(>{limit:.3f}m); aborting parallel_place"
+            )
+
+    p_t = (float(target_pose.position.x), float(target_pose.position.y), float(target_pose.position.z))
+    q_t = quat_normalize(pose_quat_xyzw(target_pose))
+    clearance_raw = arm_params.get("place_clearance", shared_params.get("place_clearance", 0.0))
+    clearance = float(0.0 if clearance_raw is None else clearance_raw)
+    clr_vec = rotate_vector_by_quat((0.0, 0.0, clearance), q_t)
+    p_seat = (p_t[0] + clr_vec[0], p_t[1] + clr_vec[1], p_t[2] + clr_vec[2])
+
+    if align_mode == "full":
+        q_delta = quat_normalize(quat_multiply(q_t, quat_conjugate(q_h)))
+    elif align_mode == "level":
+        z_h = rotate_vector_by_quat((0.0, 0.0, 1.0), q_h)
+        z_t = rotate_vector_by_quat((0.0, 0.0, 1.0), q_t)
+        q_delta = quat_between_vectors(z_h, z_t)
+    elif align_mode == "none":
+        q_delta = (0.0, 0.0, 0.0, 1.0)
+    else:
+        raise ValueError(
+            f"{label}: align_orientation must be 'full', 'level', or 'none', got {align_mode!r}"
+        )
+
+    r_he = (p_ee[0] - p_h[0], p_ee[1] - p_h[1], p_ee[2] - p_h[2])
+    r_he_rot = rotate_vector_by_quat(r_he, q_delta)
+    p_ee_seat = (p_seat[0] + r_he_rot[0], p_seat[1] + r_he_rot[1], p_seat[2] + r_he_rot[2])
+    q_ee_seat = quat_normalize(quat_multiply(q_delta, q_ee))
+
+    prep_local = _parallel_place_vec3(arm_params, shared_params, "prepare_offset", (0.0, 0.0, 0.0))
+    prep_delta = rotate_vector_by_quat(prep_local, q_t)
+    p_ee_prepare = (p_ee_seat[0] + prep_delta[0], p_ee_seat[1] + prep_delta[1], p_ee_seat[2] + prep_delta[2])
+
+    spread_local = _resolve_parallel_place_arm_spread(arm_params, shared_params, is_left=is_left)
+    spread_delta = rotate_vector_by_quat(spread_local, q_t)
+    p_ee_spread = (p_ee_seat[0] + spread_delta[0], p_ee_seat[1] + spread_delta[1], p_ee_seat[2] + spread_delta[2])
+
+    retreat_delta = _resolve_parallel_place_arm_retreat_in_motion(arm_params, shared_params, q_target=q_t)
+    p_ee_retreat = (
+        p_ee_spread[0] + retreat_delta[0],
+        p_ee_spread[1] + retreat_delta[1],
+        p_ee_spread[2] + retreat_delta[2],
+    )
+
+    rot_deg = math.degrees(2.0 * math.acos(max(-1.0, min(1.0, abs(q_delta[3])))))
+    log_detail(
+        f"[{label}] {side}: held={held_src} -> target={target_src} "
+        f"seat={fmt_xyz(p_seat)} align={align_mode}({rot_deg:.1f}deg) "
+        f"ee_seat={fmt_xyz(p_ee_seat)} ({motion_frame})"
+    )
+    log_sub(
+        f"parallel_place {side}: {short_prim(held_src)} -> {short_prim(target_src)} "
+        f"@ {fmt_xyz(p_seat)} ({motion_frame})"
+    )
+    return {
+        "has_prepare": _is_nonzero_vec3(prep_delta),
+        "has_spread": _is_nonzero_vec3(spread_delta),
+        "has_retreat": _is_nonzero_vec3(retreat_delta),
+        "prepare": _pose_with_xyz_quat(p_ee_prepare, q_ee_seat),
+        "seat": _pose_with_xyz_quat(p_ee_seat, q_ee_seat),
+        "release": _pose_with_xyz_quat(p_ee_seat, q_ee_seat),
+        "spread": _pose_with_xyz_quat(p_ee_spread, q_ee_seat),
+        "retreat": _pose_with_xyz_quat(p_ee_retreat, q_ee_seat),
+    }
+
+
+def skill_parallel_place(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any],
+) -> tuple[list[StageTarget], ExecutionMeta]:
+    """基于实时手中物与目标 USD 标记点的双臂刚体对齐放置（无停姿依赖）。"""
+    label = "dual_arm.parallel_place"
+    left_raw = params.get("left_place")
+    right_raw = params.get("right_place")
+    if not isinstance(left_raw, Mapping) or not isinstance(right_raw, Mapping):
+        raise ValueError(f"{label} requires left_place and right_place mappings")
+
+    iface = ctx.interface
+    lh, rh = iface.left_arm_handler, iface.right_arm_handler
+    if lh is None or rh is None:
+        raise TypeError(f"{label} requires left and right arm handlers")
+    l0_raw = lh.get_pose()
+    r0_raw = rh.get_pose()
+    if l0_raw is None or r0_raw is None:
+        raise RuntimeError(f"{label}: could not read current left/right EE poses")
+
+    pose_frame = bimanual_pose_source_frame(lh, rh, ctx.frame_id, label=label)
+    l0, r0, motion_frame = bimanual_poses_in_motion_frame(
+        iface, l0_raw, r0_raw, pose_frame, params, label=label, default_motion_frame=ctx.frame_id,
+    )
+    for side_name, sub_params in (("left_place", left_raw), ("right_place", right_raw)):
+        sub_mf = sub_params.get("motion_frame_id")
+        if sub_mf is not None and str(sub_mf).strip() and str(sub_mf).strip() != motion_frame:
+            raise ValueError(
+                f"{label}: {side_name}.motion_frame_id {sub_mf!r} differs from top-level {motion_frame!r}"
+            )
+
+    _apply_arm_movel_duration(ctx, duration=params.get("arm_movel_duration"), label=label)
+    _refresh_live_base_pose_if_available(ctx)
+    tf_timeout = tf_lookup_timeout_from_params(params)
+    align_mode = str(params.get("align_orientation", "full") or "full").strip().lower()
+    gripper_open = (
+        float(params["gripper_open"]) if params.get("gripper_open") is not None else float(ctx.gripper_open)
+    )
+    gripper_closed = (
+        float(params["gripper_closed"]) if params.get("gripper_closed") is not None else float(ctx.gripper_closed)
+    )
+
+    body_pose: Pose | None = None
+    body_frame_id: str | None = None
+    if bool(params.get("body_tracking", False)):
+        body_pose, body_frame_id = _hold_body_tracking_pose(ctx, label=label)
+
+    held_cache: dict[tuple[str, str, str, str], tuple[Pose, str]] = {}
+    left_plan = _resolve_parallel_place_arm_plan(
+        ctx,
+        side="left",
+        arm_params=left_raw,
+        shared_params=params,
+        ee_cur=l0,
+        motion_frame=motion_frame,
+        tf_timeout=tf_timeout,
+        align_mode=align_mode,
+        held_cache=held_cache,
+    )
+    right_plan = _resolve_parallel_place_arm_plan(
+        ctx,
+        side="right",
+        arm_params=right_raw,
+        shared_params=params,
+        ee_cur=r0,
+        motion_frame=motion_frame,
+        tf_timeout=tf_timeout,
+        align_mode=align_mode,
+        held_cache=held_cache,
+    )
+
+    stages: list[StageTarget] = []
+    if left_plan["has_prepare"] or right_plan["has_prepare"]:
+        stages.append(
+            StageTarget(
+                name="ParallelPlace-1-Prepare",
+                left=ArmTarget(pose=left_plan["prepare"], gripper=gripper_closed),
+                right=ArmTarget(pose=right_plan["prepare"], gripper=gripper_closed),
+                frame_id=motion_frame,
+                skip_gripper_command=True,
+                wait_gripper_settle=False,
+                body_pose=body_pose,
+                body_frame_id=body_frame_id,
+            )
+        )
+    stages.append(
+        StageTarget(
+            name="ParallelPlace-2-Seat",
+            left=ArmTarget(pose=left_plan["seat"], gripper=gripper_closed),
+            right=ArmTarget(pose=right_plan["seat"], gripper=gripper_closed),
+            frame_id=motion_frame,
+            skip_gripper_command=True,
+            wait_gripper_settle=False,
+            body_pose=body_pose,
+            body_frame_id=body_frame_id,
+        )
+    )
+    stages.append(
+        StageTarget(
+            name="ParallelPlace-3-Release",
+            left=ArmTarget(pose=left_plan["release"], gripper=gripper_open),
+            right=ArmTarget(pose=right_plan["release"], gripper=gripper_open),
+            frame_id=motion_frame,
+            skip_gripper_command=False,
+            wait_gripper_settle=True,
+            skip_arrival_check=True,
+            body_pose=body_pose,
+            body_frame_id=body_frame_id,
+        )
+    )
+    if left_plan["has_spread"] or right_plan["has_spread"]:
+        stages.append(
+            StageTarget(
+                name="ParallelPlace-4-Spread",
+                left=ArmTarget(pose=left_plan["spread"], gripper=gripper_open),
+                right=ArmTarget(pose=right_plan["spread"], gripper=gripper_open),
+                frame_id=motion_frame,
+                skip_gripper_command=True,
+                wait_gripper_settle=False,
+                body_pose=body_pose,
+                body_frame_id=body_frame_id,
+            )
+        )
+    if left_plan["has_retreat"] or right_plan["has_retreat"]:
+        stages.append(
+            StageTarget(
+                name="ParallelPlace-5-Retreat",
+                left=ArmTarget(pose=left_plan["retreat"], gripper=gripper_open),
+                right=ArmTarget(pose=right_plan["retreat"], gripper=gripper_open),
+                frame_id=motion_frame,
+                skip_gripper_command=True,
+                wait_gripper_settle=False,
+                body_pose=body_pose,
+                body_frame_id=body_frame_id,
+            )
+        )
+
+    ctx.gripper_for_return_home = gripper_open
+    return stages, ExecutionMeta(
+        send_mode=_dual_mode(ctx),
+        frame_id=motion_frame,
+        warn_prefix="TaskQ dual_arm parallel_place timeout",
+    )
+
+
 def register_dual_arm_skills() -> None:
     register_skill("dual_arm.carry", skill_carry)
     register_skill("dual_arm.parallel_pick", skill_parallel_pick)
+    register_skill("dual_arm.parallel_place", skill_parallel_place)
     register_skill("dual_arm.bimanual_align", skill_bimanual_align)
     register_skill("dual_arm.place", skill_place)
     register_skill("dual_arm.place_on_pallet", skill_place_on_pallet)

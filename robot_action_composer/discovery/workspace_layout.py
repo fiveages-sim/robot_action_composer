@@ -184,8 +184,8 @@ class WorkspaceLayout:
     """Resolved workspace roots."""
 
     workspace_dir: Path
-    robots_root: Path
-    legacy: bool
+    robots_root: Path | None = None
+    legacy: bool = True
     scene_project: Path | None = None
     """USD project root (``<project>`` with ``env/``) when ``legacy`` is False."""
 
@@ -252,25 +252,38 @@ def load_workspace_layout(
         )
 
     discovered_yamls = discover_project_robot_yamls(workspace)
+    project_datas = [
+        read_project_robot_yaml(workspace, cand_yaml)
+        for cand_yaml in (discovered_yamls or [workspace / "robot.yaml"])
+    ]
+    needs_robots_root = (not discovered_yamls) or any(
+        bool(str(data.get("extends") or "").strip()) for data in project_datas
+    )
     resolved: Path | None = None
-    for cand_yaml in discovered_yamls or [workspace / "robot.yaml"]:
-        project_data = read_project_robot_yaml(workspace, cand_yaml)
-        resolved = resolve_robots_root(workspace, cli_robots_root=robots_root, project_data=project_data)
-        if resolved is not None:
-            break
-    if resolved is None and fallback_to_lerobot_root:
+    if robots_root is not None:
+        resolved = expand_path(str(robots_root), base=Path.cwd())
+    else:
+        for data in project_datas:
+            from_mapping = _robots_root_from_mapping(data, base=workspace)
+            if from_mapping is not None:
+                resolved = from_mapping
+                break
+    if resolved is None and needs_robots_root:
+        resolved = _robots_root_from_env()
+    if resolved is None and needs_robots_root and fallback_to_lerobot_root:
         detected = detect_lerobot_root()
         if detected is not None:
             candidate = (detected / "examples" / "IsaacSim" / "robots").resolve()
             if candidate.is_dir():
                 resolved = candidate
-    if resolved is None:
+    if resolved is None and needs_robots_root:
         raise WorkspaceLayoutError(
-            f"{workspace} is a USD project but no robot profiles were found. "
-            f"Add `robots_root: {ROBOTS_ROOT_EXAMPLE}` to {workspace / 'robot.yaml'}, "
-            f"or pass --robots-root, or export {ROBOTS_ROOT_ENV_VARS[0]}"
+            f"{workspace} is a USD project needing shared robot profiles (`extends:`), "
+            f"but no robots_root was found. Add `robots_root: {ROBOTS_ROOT_EXAMPLE}` "
+            f"to {workspace / 'robot.yaml'}, or pass --robots-root, or export "
+            f"{ROBOTS_ROOT_ENV_VARS[0]}, or declare standalone `key:`/`label:` directly."
         )
-    if not resolved.is_dir():
+    if resolved is not None and not resolved.is_dir():
         raise WorkspaceLayoutError(
             f"robots_root {resolved} does not exist (from {workspace / 'robot.yaml'} or --robots-root)"
         )

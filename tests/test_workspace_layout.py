@@ -334,3 +334,93 @@ def test_env_subdir_robot_yaml_expands_project_relative_nav_map(tmp_path: Path) 
     assert warnings == []
     assert resolved is not None and resolved.navigation is not None
     assert resolved.navigation.args["map"] == str(map_yaml.resolve())
+
+
+def test_standalone_usd_project_has_zero_robots_root_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone USD projects without ``extends`` must work with no robots_root or LEROBOT_ROOT."""
+    from robot_action_composer.cli.ros2_stack_completion import complete_groups, complete_robots
+    from robot_action_composer.discovery.registry_loader import load_motion_entries
+    from robot_action_composer.ros2_stack.config import load_merged_ros2_stack
+
+    for env_var in ("LEROBOT_ROOT", "ROBOT_ACTION_COMPOSER_ROBOTS_ROOT", "LEROBOT_ISAACSIM_ROBOTS"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    project = tmp_path / "project"
+    (project / "env" / "BotA").mkdir(parents=True)
+    (project / "env" / "BotB").mkdir(parents=True)
+    (project / "env" / "BotA" / "default.usda").write_text("#usda 1.0\n", encoding="utf-8")
+    (project / "env" / "BotB" / "default.usda").write_text("#usda 1.0\n", encoding="utf-8")
+    (project / "maps" / "demo").mkdir(parents=True)
+    map_yaml = project / "maps" / "demo" / "map.yaml"
+    map_yaml.write_text("image: map.pgm\n", encoding="utf-8")
+    (project / "task_configs" / "bot_a" / "grp_a").mkdir(parents=True)
+    (project / "task_configs" / "bot_b").mkdir(parents=True)
+    (project / "task_configs" / "bot_a" / "grp_a" / "pick.yaml").write_text(
+        "task_key: pick_a\nlabel: Pick A\ntask_queue:\n  - skill: robot.snapshot_state\n",
+        encoding="utf-8",
+    )
+    (project / "task_configs" / "bot_b" / "carry.yaml").write_text(
+        "task_key: carry_b\nlabel: Carry B\ntask_queue:\n  - skill: robot.snapshot_state\n",
+        encoding="utf-8",
+    )
+    (project / "env" / "BotA" / "robot.yaml").write_text(
+        "\n".join(
+            [
+                "key: bot_a",
+                "label: Bot A",
+                "default_env_scene: env/BotA/default.usda",
+                "base_link_entity_path: /World/BotA/base_link",
+                "ros2_stack:",
+                "  defaults:",
+                "    args:",
+                "      robot: bot_a",
+                "      hardware: isaac",
+                "  navigation:",
+                "    required: false",
+                "    profile: map_only",
+                "    args:",
+                "      map: maps/demo/map.yaml",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (project / "env" / "BotB" / "robot.yaml").write_text(
+        "\n".join(
+            [
+                "key: bot_b",
+                "label: Bot B",
+                "default_env_scene: env/BotB/default.usda",
+                "base_link_entity_path: /World/BotB/base_link",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    layout = load_workspace_layout(project)
+    assert layout.legacy is False
+    assert layout.robots_root is None
+    assert layout.scene_project == project.resolve()
+
+    registry = load_motion_entries(project)
+    assert set(registry) == {"bot_a", "bot_b"}
+    assert registry["bot_a"]["robots_root"] == ""
+    assert registry["bot_a"]["robot_dir"] == str((project / "env" / "BotA").resolve())
+    assert set(registry["bot_a"]["tasks"]) == {"pick_a"}
+    assert registry["bot_a"]["task_groups"] == {"grp_a": ["pick_a"]}
+    assert set(registry["bot_b"]["tasks"]) == {"carry_b"}
+
+    _merged, resolved, warnings = load_merged_ros2_stack(
+        robot_dir=Path(registry["bot_a"]["robot_dir"]),
+        robot_key="bot_a",
+        scene_robot_yaml=Path(registry["bot_a"]["project_robot_yaml"]),
+    )
+    assert warnings == []
+    assert resolved is not None and resolved.navigation is not None
+    assert resolved.navigation.args["map"] == str(map_yaml.resolve())
+
+    assert complete_robots(workspace=str(project)) == ["bot_a", "bot_b"]
+    assert complete_groups(workspace=str(project), robot="bot_a") == ["grp_a"]

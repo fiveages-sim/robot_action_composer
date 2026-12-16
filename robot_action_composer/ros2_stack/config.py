@@ -431,7 +431,7 @@ def load_merged_ros2_stack(
     warnings: list[str] = []
     robot_yaml = robot_dir / "robot.yaml"
     base = load_robot_ros2_stack_section(robot_yaml)
-    if scene_robot_yaml is not None:
+    if scene_robot_yaml is not None and Path(scene_robot_yaml).resolve() != robot_yaml.resolve():
         scene_section = load_scene_robot_ros2_stack(Path(scene_robot_yaml))
         if scene_section:
             base = deep_merge_dicts(base, scene_section)

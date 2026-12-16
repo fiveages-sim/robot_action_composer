@@ -46,7 +46,15 @@ def _try_handover(values: Mapping[str, Any]) -> HandoverSyncConfig | None:
 
 def _try_carry(values: Mapping[str, Any]) -> BimanualCarryTaskConfig | None:
     kw = kwargs_for_dataclass(BimanualCarryTaskConfig, values)
-    if "object_dual_arm_half_span_y" not in kw:
+    has_handles = any(
+        bool(str(kw.get(k) or "").strip())
+        for k in ("left_grasp_id", "right_grasp_id", "left_grasp_prim_path", "right_grasp_prim_path")
+    )
+    has_legacy = (
+        "object_dual_arm_half_span_y" in kw
+        and bool(str(kw.get("object_prim_path") or "").strip())
+    )
+    if not (has_handles or has_legacy):
         return None
     try:
         return _dataclass_from_combined(BimanualCarryTaskConfig, kw)

@@ -28,11 +28,18 @@ from robot_action_composer.motion_generation.tasks.object_orientation import (  
 class BimanualCarryTaskConfig:
     """双臂对称搬运几何（由结构化 ``dual_arm.carry`` 叠层得到）。"""
 
-    object_prim_path: str
+    object_prim_path: str = ""
     # 沿 span 轴单侧半宽（米），默认沿 Y；与 object_position_offset[1] 相加后左右对称展开
-    object_dual_arm_half_span_y: float
-    left_base_orientation: tuple[float, float, float, float]
-    right_base_orientation: tuple[float, float, float, float]
+    object_dual_arm_half_span_y: float = 0.0
+    left_base_orientation: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+    right_base_orientation: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+    # 相对抓取点模式（替代固定半宽/偏移，配合 ee_tip 使用）：object_key（缺省取 active_object）+ 左右 grasp_id
+    object_key: str | None = None
+    left_grasp_id: str | None = None
+    right_grasp_id: str | None = None
+    left_grasp_prim_path: str | None = None
+    right_grasp_prim_path: str | None = None
+    pick_clearance: float = 0.0
     # 可选：与 ``dual_arm.bimanual_align`` 的 ``orientation_delta_rpy`` 相同语义——
     # ``[roll, pitch, yaw]`` 弧度，左乘 q_delta * q_ee，左右臂共用同一增量（在 ``carry_*_orientation`` 所在系，通常即 motion 系）
     orientation_delta_rpy: tuple[float, float, float] | None = None
@@ -74,6 +81,26 @@ class BimanualCarryTaskConfig:
 def format_bimanual_carry_task_cfg_summary(
     scene: str, task_cfg: BimanualCarryTaskConfig,
 ) -> str:
+    if any(
+        bool(str(x or "").strip())
+        for x in (
+            task_cfg.left_grasp_id,
+            task_cfg.right_grasp_id,
+            task_cfg.left_grasp_prim_path,
+            task_cfg.right_grasp_prim_path,
+        )
+    ):
+        target = task_cfg.object_key or task_cfg.object_prim_path or "<active_object>"
+        l_ref = task_cfg.left_grasp_prim_path or task_cfg.left_grasp_id
+        r_ref = task_cfg.right_grasp_prim_path or task_cfg.right_grasp_id
+        return (
+            f"[Scene] {scene} -> {target} (L={l_ref}, R={r_ref}), "
+            f"arm_merge_distance_y={task_cfg.arm_merge_distance_y}, "
+            f"carry_prepare_offset={task_cfg.carry_prepare_offset}, "
+            f"ee_pregrasp_lift_offset={task_cfg.ee_pregrasp_lift_offset!r}, "
+            f"ee_lift_offset={task_cfg.ee_lift_offset!r}, ee_retreat_offset={task_cfg.ee_retreat_offset!r}, "
+            f"arm_movel_duration={task_cfg.arm_movel_duration!r}, motion_frame_id={task_cfg.motion_frame_id!r}"
+        )
     return (
         f"[Scene] {scene} -> {task_cfg.object_prim_path}, "
         f"object_dual_arm_half_span_y={task_cfg.object_dual_arm_half_span_y}, "
