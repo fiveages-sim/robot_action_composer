@@ -1432,7 +1432,7 @@ def skill_move_relative(
         raise TypeError(f"{label}: {arm} arm handler is not available")
     base_f = str(ctx.frame_id).strip() or "base_link"
     p0, motion_frame = read_current_ee_pose_in_motion_frame(
-        iface, handler, base_f, params, label=label
+        iface, handler, base_f, params, label=label, default_motion_frame=base_f,
     )
 
     dx, dy, dz = param_vec3(params, "position_delta", (0.0, 0.0, 0.0))
@@ -1508,7 +1508,7 @@ def skill_slide_in_on_pallet(
         raise TypeError(f"{label}: {arm} arm handler is not available")
     base_f = str(ctx.frame_id).strip() or "base_link"
     p0, motion_frame = read_current_ee_pose_in_motion_frame(
-        iface, handler, base_f, params, label=label
+        iface, handler, base_f, params, label=label, default_motion_frame=base_f,
     )
 
     out_y = 1.0 if arm == "left" else -1.0

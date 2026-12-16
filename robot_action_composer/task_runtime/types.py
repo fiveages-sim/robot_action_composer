@@ -40,6 +40,56 @@ class SkillPlan:
     replan: Callable[[], list[StageTarget] | SkillPlan] | None = None
 
 
+VALID_RUN_ON_CONDITIONS: frozenset[str] = frozenset(
+    {
+        "always",
+        "first",
+        "last",
+        "not_first",
+        "not_last",
+        "middle",
+        "first_of_task",
+        "last_of_task",
+    }
+)
+
+
+def _parse_run_on(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    has_run_on = "run_on" in raw
+    has_legacy = "skip_when_not_first_scene" in raw
+    if has_run_on and has_legacy:
+        raise ValueError('Cannot specify both "run_on" and "skip_when_not_first_scene"')
+    if has_run_on:
+        spec = raw["run_on"]
+        if isinstance(spec, str):
+            items: list[str] = [spec]
+        elif isinstance(spec, (list, tuple)):
+            if not spec:
+                raise ValueError('"run_on" list cannot be empty')
+            items = []
+            for item in spec:
+                if not isinstance(item, str):
+                    raise TypeError(f'"run_on" entries must be strings, got {type(item).__name__}')
+                items.append(item)
+        else:
+            raise TypeError(f'"run_on" must be a string or list of strings, got {type(spec).__name__}')
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            tok = item.strip().lower()
+            if tok not in VALID_RUN_ON_CONDITIONS:
+                valid = ", ".join(sorted(VALID_RUN_ON_CONDITIONS))
+                raise ValueError(f'Unknown "run_on" condition {item!r}; valid: {valid}')
+            if tok not in seen:
+                seen.add(tok)
+                normalized.append(tok)
+        return tuple(normalized)
+    skip_nf = raw.get("skip_when_not_first_scene", False)
+    if not isinstance(skip_nf, bool):
+        raise TypeError('"skip_when_not_first_scene" must be a boolean when present')
+    return ("first_of_task",) if skip_nf else ("always",)
+
+
 @dataclass(frozen=True)
 class BlockSpec:
     """One executable step in a task queue.
@@ -74,13 +124,21 @@ class BlockSpec:
     params: Mapping[str, Any] = field(default_factory=dict)
     id: str | None = None
     start_delay_s: float = 0.0
-    #: 为 True 时，在批量执行的非首段跳过本块（``__all__`` 第 2+ scene；chain 连续同 task_key）。
+    run_on: tuple[str, ...] = ("always",)
+    #: 兼容旧字段；True 且未显式设 run_on 时等价于 ``("first_of_task",)``。
     skip_when_not_first_scene: bool = False
 
     @property
     def param_key(self) -> str:
         """Key used to look up defaults/scene overrides: ``id`` if set, else ``skill``."""
         return self.id if self.id else self.skill
+
+    @property
+    def effective_run_on(self) -> tuple[str, ...]:
+        """Normalized ``run_on`` conditions honoring legacy ``skip_when_not_first_scene``."""
+        if self.run_on == ("always",) and self.skip_when_not_first_scene:
+            return ("first_of_task",)
+        return self.run_on
 
 
 @dataclass(frozen=True)
@@ -104,6 +162,12 @@ class ParallelSpec:
     """
 
     skills: tuple[BlockSpec, ...]
+    run_on: tuple[str, ...] = ("always",)
+
+    @property
+    def effective_run_on(self) -> tuple[str, ...]:
+        """Normalized ``run_on`` conditions for this parallel block."""
+        return self.run_on
 
 
 # 队列中合法的 block 类型
@@ -113,6 +177,8 @@ QueueBlock = Union[BlockSpec, ParallelSpec]
 def block_spec_from_mapping(raw: Mapping[str, Any]) -> QueueBlock:
     if not isinstance(raw, Mapping):
         raise TypeError(f"block spec must be a mapping, got {type(raw).__name__}")
+
+    run_on = _parse_run_on(raw)
 
     # parallel 块：{parallel: [block, block, ...]}
     if "parallel" in raw:
@@ -125,7 +191,7 @@ def block_spec_from_mapping(raw: Mapping[str, Any]) -> QueueBlock:
             if isinstance(parsed, ParallelSpec):
                 raise ValueError("Nested parallel blocks are not supported")
             skills.append(parsed)
-        return ParallelSpec(skills=tuple(skills))
+        return ParallelSpec(skills=tuple(skills), run_on=run_on)
 
     sk = raw.get("skill")
     if not isinstance(sk, str) or not sk.strip():
@@ -143,13 +209,12 @@ def block_spec_from_mapping(raw: Mapping[str, Any]) -> QueueBlock:
     start_delay_s = float(raw_delay)
     if start_delay_s < 0.0:
         raise ValueError('"start_delay_s" must be >= 0')
-    skip_nf = raw.get("skip_when_not_first_scene", False)
-    if not isinstance(skip_nf, bool):
-        raise TypeError('"skip_when_not_first_scene" must be a boolean when present')
+    skip_nf = bool(raw.get("skip_when_not_first_scene", False))
     return BlockSpec(
         skill=sk.strip(),
         params=dict(params or {}),
         id=block_id,
         start_delay_s=start_delay_s,
+        run_on=run_on,
         skip_when_not_first_scene=skip_nf,
     )

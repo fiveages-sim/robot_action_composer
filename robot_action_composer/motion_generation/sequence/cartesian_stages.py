@@ -1877,6 +1877,18 @@ def _apply_hold_current_pose(interface: ROS2RobotInterface, stage: StageTarget) 
             current = handler.get_pose()
             if current is None:
                 continue
+            target_frame = str(stage.frame_id or "").strip()
+            cur_frame_raw = handler.get_frame_id() if hasattr(handler, "get_frame_id") else None
+            cur_frame = str(cur_frame_raw or "").strip()
+            if (
+                target_frame
+                and cur_frame
+                and target_frame != cur_frame
+                and hasattr(interface, "transform_pose")
+            ):
+                transformed = interface.transform_pose(current, cur_frame, target_frame, timeout=1.0)
+                if transformed is not None:
+                    current = transformed
             cloned = _clone_pose_msg(arm_target.pose)
             cloned.position.z = float(current.position.z)
             arm_target.pose = cloned

@@ -12,6 +12,37 @@ from robot_action_composer.motion_generation.tasks.bimanual_place import Bimanua
 
 
 @dataclass(frozen=True)
+class SegmentContext:
+    """Batch/chain segment lifecycle context for ``run_on`` block filtering."""
+
+    index: int = 0
+    total: int = 1
+    same_task_as_prev: bool = False
+    same_task_as_next: bool = False
+    mode: str = "single"  # single | batch | chain | stream
+
+    @property
+    def is_first(self) -> bool:
+        return self.index <= 0
+
+    @property
+    def is_last(self) -> bool:
+        return self.index >= self.total - 1
+
+    @property
+    def is_middle(self) -> bool:
+        return not self.is_first and not self.is_last
+
+    @property
+    def is_first_of_task(self) -> bool:
+        return self.is_first or not self.same_task_as_prev
+
+    @property
+    def is_last_of_task(self) -> bool:
+        return self.is_last or not self.same_task_as_next
+
+
+@dataclass(frozen=True)
 class CurrentBlockMeta:
     task_key: str
     scene: str
@@ -87,9 +118,11 @@ class QueueRuntimeContext:
     handover_sync: HandoverSyncConfig | None = None
     drawer_geometry: DrawerGeometryConfig | None = None
     scratch: dict[str, Any] = field(default_factory=dict)
-    #: 单任务 ``__all__`` 批量中，本段不是第一个 scene preset 时为 True。
+    #: 批量 / chain 执行分段生命周期上下文（供 ``run_on`` 条件判定）
+    segment: SegmentContext = field(default_factory=SegmentContext)
+    #: 单任务 ``__all__`` 批量中，本段不是第一个 scene preset 时为 True（兼容旧字段）。
     not_first_scene_in_batch: bool = False
-    #: 多段 chain 中，本段与前一段**连续**且 task_key 相同时为 True（含 __all__ 展开的 default→box2）。
+    #: 多段 chain 中，本段与前一段**连续**且 task_key 相同时为 True（兼容旧字段）。
     consecutive_same_task_in_chain: bool = False
     task_key: str = ""
     scene: str = ""
@@ -106,6 +139,16 @@ class QueueRuntimeContext:
     def __post_init__(self) -> None:
         if self.gripper_for_return_home == 0.0:
             self.gripper_for_return_home = float(self.gripper_closed)
+        if self.segment == SegmentContext() and (
+            self.not_first_scene_in_batch or self.consecutive_same_task_in_chain
+        ):
+            self.segment = SegmentContext(
+                index=1,
+                total=2,
+                same_task_as_prev=True,
+                same_task_as_next=False,
+                mode="chain" if self.consecutive_same_task_in_chain else "batch",
+            )
 
     def scratch_put(self, key: str, value: Any) -> None:
         """写入暂存区（与 ``session.scratch_put`` skill 一致）。"""

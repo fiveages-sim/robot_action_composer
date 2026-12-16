@@ -239,7 +239,12 @@ def _require_drawer_phase(ctx: QueueRuntimeContext) -> DrawerPhaseState:
 
 
 def _resolve_drawer_source_pose(ctx: QueueRuntimeContext, *, path_drawer: str) -> Pose:
+    from robot_action_composer.task_runtime.skills.single_arm import (
+        _refresh_live_base_pose_if_available,
+    )
+
     arm_label = ctx.task_cfg.common.arm.strip().lower()
+    _refresh_live_base_pose_if_available(ctx)
     if ctx.object_resolution is not None:
         return resolve_object_pose_for_task(
             ctx,

@@ -29,6 +29,7 @@ from robot_action_composer.motion_generation.tasks.bimanual_parallel_pick import
 from robot_action_composer.task_runtime.context import (
     CurrentBlockMeta,
     QueueRuntimeContext,
+    SegmentContext,
     set_thread_block_meta,
 )
 from robot_action_composer.task_runtime.log_utils import (
@@ -50,19 +51,63 @@ from robot_action_composer.task_runtime.types import (
 )
 
 
-def _skip_repeat_reason(ctx: Any) -> str | None:
-    """Return a short reason string if flagged blocks should be skipped in this run."""
-    if bool(getattr(ctx, "not_first_scene_in_batch", False)):
-        return "not first scene in __all__ batch"
-    if bool(getattr(ctx, "consecutive_same_task_in_chain", False)):
-        return "consecutive same task in chain"
-    return None
+def _resolve_segment_context(
+    *,
+    segment: SegmentContext | None,
+    not_first_scene_in_batch: bool,
+    consecutive_same_task_in_chain: bool,
+) -> SegmentContext:
+    if segment is not None:
+        return segment
+    if not_first_scene_in_batch or consecutive_same_task_in_chain:
+        return SegmentContext(
+            index=1,
+            total=2,
+            same_task_as_prev=True,
+            same_task_as_next=False,
+            mode="chain" if consecutive_same_task_in_chain else "batch",
+        )
+    return SegmentContext()
 
 
-def _should_skip_repeat_block(ctx: Any, spec: BlockSpec) -> bool:
-    if not spec.skip_when_not_first_scene:
-        return False
-    return _skip_repeat_reason(ctx) is not None
+def _matches_run_on_token(seg: SegmentContext, token: str) -> bool:
+    if token == "always":
+        return True
+    if token == "first":
+        return seg.is_first
+    if token == "last":
+        return seg.is_last
+    if token == "not_first":
+        return not seg.is_first
+    if token == "not_last":
+        return not seg.is_last
+    if token == "middle":
+        return seg.is_middle
+    if token == "first_of_task":
+        return seg.is_first_of_task
+    if token == "last_of_task":
+        return seg.is_last_of_task
+    return False
+
+
+def _block_skip_reason(ctx: Any, spec: BlockSpec | ParallelSpec) -> str | None:
+    """Return skip reason when ``spec.effective_run_on`` does not match ``ctx.segment``."""
+    conds = getattr(spec, "effective_run_on", None)
+    if conds is None:
+        conds = ("first_of_task",) if getattr(spec, "skip_when_not_first_scene", False) else ("always",)
+    if "always" in conds:
+        return None
+    seg = getattr(ctx, "segment", None)
+    if seg is None:
+        seg = _resolve_segment_context(
+            segment=None,
+            not_first_scene_in_batch=bool(getattr(ctx, "not_first_scene_in_batch", False)),
+            consecutive_same_task_in_chain=bool(getattr(ctx, "consecutive_same_task_in_chain", False)),
+        )
+    if any(_matches_run_on_token(seg, tok) for tok in conds):
+        return None
+    cond_str = conds[0] if len(conds) == 1 else f"[{', '.join(conds)}]"
+    return f"run_on={cond_str}, segment {seg.index + 1}/{seg.total} ({seg.mode})"
 
 
 def _block_label(spec: BlockSpec) -> str:
@@ -122,8 +167,8 @@ def _execute_block(
             parallel_index=parallel_index,
         )
     label = _block_label(spec)
-    skip_reason = _skip_repeat_reason(ctx)
-    if skip_reason is not None and spec.skip_when_not_first_scene:
+    skip_reason = _block_skip_reason(ctx, spec)
+    if skip_reason is not None:
         log_block_header(
             runner_prefix,
             idx_label,
@@ -227,21 +272,26 @@ def _execute_parallel(
     pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
-    active: list[tuple[int, BlockSpec]] = [
-        (i, sub) for i, sub in enumerate(par_spec.skills) if not _should_skip_repeat_block(ctx, sub)
-    ]
-    skipped = len(par_spec.skills) - len(active)
-    if skipped:
-        for i, sub in enumerate(par_spec.skills):
-            if _should_skip_repeat_block(ctx, sub):
-                reason = _skip_repeat_reason(ctx) or "repeat batch"
-                log_block_header(
-                    runner_prefix,
-                    f"{idx_label}[{i}]",
-                    block_id=sub.id,
-                    skill=sub.skill,
-                    extra=f"-> skipped ({reason})",
-                )
+    par_skip_reason = _block_skip_reason(ctx, par_spec)
+    if par_skip_reason is not None:
+        print(
+            f"[{runner_prefix} {compact_idx_label(idx_label)}] "
+            f"parallel({len(par_spec.skills)}) -> skipped ({par_skip_reason})"
+        )
+        return
+    active: list[tuple[int, BlockSpec]] = []
+    for i, sub in enumerate(par_spec.skills):
+        skip_reason = _block_skip_reason(ctx, sub)
+        if skip_reason is not None:
+            log_block_header(
+                runner_prefix,
+                f"{idx_label}[{i}]",
+                block_id=sub.id,
+                skill=sub.skill,
+                extra=f"-> skipped ({skip_reason})",
+            )
+            continue
+        active.append((i, sub))
     if not active:
         print(f"[{runner_prefix} {compact_idx_label(idx_label)}] parallel({len(par_spec.skills)}) -> all skipped")
         return
@@ -389,6 +439,7 @@ def build_queue_runtime_context(
     use_stamped: bool,
     not_first_scene_in_batch: bool = False,
     consecutive_same_task_in_chain: bool = False,
+    segment: SegmentContext | None = None,
     use_isaac_base_pose: bool = True,
     task_key: str = "",
     scene: str = "",
@@ -428,6 +479,11 @@ def build_queue_runtime_context(
     if initial_arm not in {"left", "right"}:
         raise ValueError("arm must be 'left' or 'right'")
 
+    resolved_segment = _resolve_segment_context(
+        segment=segment,
+        not_first_scene_in_batch=not_first_scene_in_batch,
+        consecutive_same_task_in_chain=consecutive_same_task_in_chain,
+    )
     objs = dict(runtime.objects) if runtime.objects else None
     return QueueRuntimeContext(
         interface=interface,
@@ -446,6 +502,7 @@ def build_queue_runtime_context(
         place_task_cfg=runtime.place,
         handover_sync=runtime.handover,
         drawer_geometry=runtime.drawer,
+        segment=resolved_segment,
         not_first_scene_in_batch=not_first_scene_in_batch,
         consecutive_same_task_in_chain=consecutive_same_task_in_chain,
         task_key=task_key,
@@ -624,12 +681,13 @@ def run_task_queue(
     *,
     robot_cfg: Any,
     runtime: MergedQueueConfig,
-    blocks: Sequence[BlockSpec | dict[str, Any]],
+    blocks: Sequence[BlockSpec | ParallelSpec | dict[str, Any]],
     reset_env: bool = True,
     use_stamped: bool = True,
     execute_stage_kwargs: Mapping[str, Any] | None = None,
     not_first_scene_in_batch: bool = False,
     consecutive_same_task_in_chain: bool = False,
+    segment: SegmentContext | None = None,
     task_key: str = "",
     scene: str = "",
     object_resolution: Any | None = None,
@@ -643,7 +701,9 @@ def run_task_queue(
     """Single entry: connect → FSM → execute ``task_queue`` blocks (and parallel groups)."""
     queue_tc = runtime.single_arm
 
-    specs: list[QueueBlock] = [b if isinstance(b, BlockSpec) else block_spec_from_mapping(b) for b in blocks]
+    specs: list[QueueBlock] = [
+        b if isinstance(b, (BlockSpec, ParallelSpec)) else block_spec_from_mapping(b) for b in blocks
+    ]
     if not specs:
         raise ValueError("task queue blocks list is empty")
 
@@ -680,6 +740,7 @@ def run_task_queue(
             use_stamped=use_stamped,
             not_first_scene_in_batch=not_first_scene_in_batch,
             consecutive_same_task_in_chain=consecutive_same_task_in_chain,
+            segment=segment,
             use_isaac_base_pose=use_isaac_base_pose,
             task_key=task_key,
             scene=scene,
@@ -749,12 +810,13 @@ def run_task_queue_on_connected_interface(
     sim_time: SimTimeHelper,
     robot_cfg: Any,
     runtime: MergedQueueConfig,
-    blocks: Sequence[BlockSpec | dict[str, Any]],
+    blocks: Sequence[BlockSpec | ParallelSpec | dict[str, Any]],
     reset_env: bool = True,
     use_stamped: bool = True,
     execute_stage_kwargs: Mapping[str, Any] | None = None,
     not_first_scene_in_batch: bool = False,
     consecutive_same_task_in_chain: bool = False,
+    segment: SegmentContext | None = None,
     use_isaac_base_pose: bool = True,
     task_key: str = "",
     scene: str = "",
@@ -767,7 +829,9 @@ def run_task_queue_on_connected_interface(
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     """Execute one task_queue on an already-connected interface (no connect/disconnect)."""
-    specs: list[QueueBlock] = [b if isinstance(b, BlockSpec) else block_spec_from_mapping(b) for b in blocks]
+    specs: list[QueueBlock] = [
+        b if isinstance(b, (BlockSpec, ParallelSpec)) else block_spec_from_mapping(b) for b in blocks
+    ]
     if not specs:
         raise ValueError("task queue blocks list is empty")
 
@@ -783,6 +847,7 @@ def run_task_queue_on_connected_interface(
         use_stamped=use_stamped,
         not_first_scene_in_batch=not_first_scene_in_batch,
         consecutive_same_task_in_chain=consecutive_same_task_in_chain,
+        segment=segment,
         use_isaac_base_pose=use_isaac_base_pose,
         task_key=task_key,
         scene=scene,
@@ -882,12 +947,9 @@ def _filter_interactive_parallel_navigation(
     active: list[tuple[int, BlockSpec]] = []
     for sub_idx, sub in enumerate(par_spec.skills):
         sub_lbl = f"{lbl}[{sub_idx}]"
-        if _should_skip_repeat_block(ctx, sub):
-            reason = _skip_repeat_reason(ctx) or "repeat batch"
-            print(
-                f"[TaskQ] {sub_lbl} {_block_label(sub)} -> skipped "
-                f"(skip_when_not_first_scene, {reason})",
-            )
+        skip_reason = _block_skip_reason(ctx, sub)
+        if skip_reason is not None:
+            print(f"[TaskQ] {sub_lbl} {_block_label(sub)} -> skipped ({skip_reason})")
             continue
         if _is_navigation_skill(sub):
             action = _prompt_nav_block_action(sub, sub_lbl)
@@ -914,13 +976,14 @@ def run_task_queue_interactive_on_connected_interface(
     sim_time: SimTimeHelper,
     robot_cfg: Any,
     runtime: MergedQueueConfig,
-    blocks: Sequence[BlockSpec | dict[str, Any]],
+    blocks: Sequence[BlockSpec | ParallelSpec | dict[str, Any]],
     reset_env: bool = False,
     use_stamped: bool = True,
     use_isaac_base_pose: bool = True,
     execute_stage_kwargs: Mapping[str, Any] | None = None,
     not_first_scene_in_batch: bool = False,
     consecutive_same_task_in_chain: bool = False,
+    segment: SegmentContext | None = None,
     task_key: str = "",
     scene: str = "",
     object_resolution: Any | None = None,
@@ -930,7 +993,9 @@ def run_task_queue_interactive_on_connected_interface(
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     """逐 block 等待 Enter 后执行；输入 ``q`` 则 ``FSM_HOLD`` 并提前退出。"""
-    specs: list[QueueBlock] = [b if isinstance(b, BlockSpec) else block_spec_from_mapping(b) for b in blocks]
+    specs: list[QueueBlock] = [
+        b if isinstance(b, (BlockSpec, ParallelSpec)) else block_spec_from_mapping(b) for b in blocks
+    ]
     if not specs:
         raise ValueError("task queue blocks list is empty")
 
@@ -946,6 +1011,7 @@ def run_task_queue_interactive_on_connected_interface(
         use_stamped=use_stamped,
         not_first_scene_in_batch=not_first_scene_in_batch,
         consecutive_same_task_in_chain=consecutive_same_task_in_chain,
+        segment=segment,
         use_isaac_base_pose=use_isaac_base_pose,
         task_key=task_key,
         scene=scene,
@@ -959,6 +1025,10 @@ def run_task_queue_interactive_on_connected_interface(
         lbl = f"block {idx + 1}/{total}"
 
         if isinstance(spec, ParallelSpec):
+            par_skip_reason = _block_skip_reason(ctx, spec)
+            if par_skip_reason is not None:
+                print(f"[TaskQ] {lbl} parallel({len(spec.skills)}) -> skipped ({par_skip_reason})")
+                continue
             if not _wait_interactive_block_confirm(spec, lbl):
                 print(f"[info] Stopped before {lbl} (user quit)")
                 interface.send_fsm_command(FSM_HOLD)
@@ -981,7 +1051,7 @@ def run_task_queue_interactive_on_connected_interface(
             )
             continue
 
-        if _should_skip_repeat_block(ctx, spec):
+        if _block_skip_reason(ctx, spec) is not None:
             _execute_block(
                 ctx,
                 spec,

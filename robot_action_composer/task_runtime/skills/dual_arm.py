@@ -162,6 +162,7 @@ def _reference_target_xyz_from_params(
         return None
 
     ref_off_obj = param_vec3(params, "object_position_offset", (0.0, 0.0, 0.0))
+    _refresh_live_base_pose_if_available(ctx)
     if ctx.object_resolution is not None:
         ref_pose = resolve_object_pose_for_task(
             ctx,
@@ -373,6 +374,7 @@ def _resolve_parallel_pick_target_poses(
     """
     src = str(ctx.frame_id).strip() or "base_link"
     exec_f = str(execution_frame_id).strip() or src
+    _refresh_live_base_pose_if_available(ctx)
 
     def _one(side: str, prim: str, off: tuple[float, float, float]) -> tuple[Pose, Pose]:
         if ctx.object_resolution is not None:
@@ -486,7 +488,7 @@ def _bimanual_place_stages(
 
     pose_frame = bimanual_pose_source_frame(lh, rh, ctx.frame_id, label=label)
     l0, r0, motion_frame = bimanual_poses_in_motion_frame(
-        iface, l0_raw, r0_raw, pose_frame, params, label=label,
+        iface, l0_raw, r0_raw, pose_frame, params, label=label, default_motion_frame=ctx.frame_id,
     )
 
     default_spread = 0.0
@@ -683,6 +685,7 @@ def _pose_in_motion_frame(
 ) -> Pose:
     """物体位姿转到 ``motion_frame``。无录制会话时直接查 Isaac，与放置参考点同一路径。"""
     source_frame = str(ctx.frame_id).strip() or "base_link"
+    _refresh_live_base_pose_if_available(ctx)
     if ctx.object_resolution is not None:
         pose = resolve_object_pose_for_task(
             ctx,
@@ -1109,7 +1112,7 @@ def skill_bimanual_align(
 
     pose_frame = bimanual_pose_source_frame(lh, rh, ctx.frame_id, label=label)
     l0, r0, motion_frame = bimanual_poses_in_motion_frame(
-        iface, l0_raw, r0_raw, pose_frame, params, label=label,
+        iface, l0_raw, r0_raw, pose_frame, params, label=label, default_motion_frame=ctx.frame_id,
     )
 
     mid_x = (l0.position.x + r0.position.x) * 0.5
@@ -1351,6 +1354,7 @@ def skill_carry(ctx: QueueRuntimeContext, _params: Mapping[str, Any]) -> tuple[l
     cfg = _require_carry(ctx)
     _apply_arm_movel_duration_from_carry_cfg(ctx, cfg, label="dual_arm.carry")
     include_orientation = _carry_needs_object_orientation(cfg)
+    _refresh_live_base_pose_if_available(ctx)
     if ctx.object_resolution is not None:
         oc_base = resolve_object_pose_for_task(
             ctx,

@@ -1885,6 +1885,7 @@ def run_motion_generation(
         probe_motrix_socket,
         use_sim_backend,
     )
+    from robot_action_composer.task_runtime.context import SegmentContext  # pyright: ignore[reportMissingImports]
     from robot_action_composer.task_runtime.object_resolution_replay import build_object_resolution_session
     from robot_action_composer.task_runtime.runner import (  # pyright: ignore[reportMissingImports]
         run_task_queue,
@@ -2070,6 +2071,13 @@ def run_motion_generation(
                         use_stamped=use_stamped,
                         use_isaac_base_pose=False,
                         not_first_scene_in_batch=(scene_idx > 0),
+                        segment=SegmentContext(
+                            index=scene_idx,
+                            total=len(scenes_to_run),
+                            same_task_as_prev=(scene_idx > 0),
+                            same_task_as_next=(scene_idx + 1 < len(scenes_to_run)),
+                            mode="batch",
+                        ),
                         task_key=task_key,
                         scene=scene_name,
                         object_resolution=object_resolution,
@@ -2156,6 +2164,10 @@ def run_motion_generation(
                             seg_kw: dict[str, Any] = {}
                             if seg_judge.enabled:
                                 seg_kw["judge_spec"] = seg_judge
+                            same_task_as_next_in_chain = (
+                                seg_idx + 1 < len(execution_chain_segments)
+                                and execution_chain_segments[seg_idx + 1]["task_key"] == tk
+                            )
                             run_task_queue_on_connected_interface(
                                 interface=interface,
                                 sim_time=sim_time,
@@ -2165,6 +2177,13 @@ def run_motion_generation(
                                 reset_env=should_reset_env,
                                 use_stamped=use_stamped_seg,
                                 consecutive_same_task_in_chain=consecutive_same_task_in_chain,
+                                segment=SegmentContext(
+                                    index=seg_idx,
+                                    total=len(execution_chain_segments),
+                                    same_task_as_prev=consecutive_same_task_in_chain,
+                                    same_task_as_next=same_task_as_next_in_chain,
+                                    mode="chain",
+                                ),
                                 task_key=tk,
                                 scene=scene_name,
                                 object_resolution=object_resolution,
@@ -2263,6 +2282,13 @@ def run_motion_generation(
                                 reset_env=should_reset_env,
                                 use_stamped=use_stamped,
                                 not_first_scene_in_batch=not_first_scene_in_batch,
+                                segment=SegmentContext(
+                                    index=scene_idx,
+                                    total=len(scenes_to_run),
+                                    same_task_as_prev=(scene_idx > 0),
+                                    same_task_as_next=(scene_idx + 1 < len(scenes_to_run)),
+                                    mode="batch",
+                                ),
                                 task_key=task_key,
                                 scene=scene_name,
                                 object_resolution=object_resolution,

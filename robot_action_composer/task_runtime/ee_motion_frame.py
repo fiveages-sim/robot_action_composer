@@ -54,10 +54,22 @@ def motion_frame_id_from_params(
     params: Mapping[str, Any],
     *,
     pose_frame: str,
+    default_motion_frame: str | None = None,
 ) -> str:
-    """从 skill params 解析 ``motion_frame_id``（兼容 ``relative_frame_id``）。"""
+    """从 skill params 解析 ``motion_frame_id``（兼容 ``relative_frame_id``）。
+
+    移动底盘 WBC 控制器的末端订阅话题（``/left_current_pose`` 等）在 ``world`` 下发布时，
+    若未显式写 ``motion_frame_id``，默认回到机器人的非 ``world`` 规划基座系
+    ``default_motion_frame``（如 ``ctx.frame_id == "base_link"``），避免把相对底盘的参数
+    当成世界绝对坐标执行。
+    """
     raw = params.get("motion_frame_id", params.get("relative_frame_id"))
     if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        pf = str(pose_frame or "").strip()
+        if pf.lower() == "world" and default_motion_frame:
+            cand = str(default_motion_frame).strip()
+            if cand and cand.lower() != "world":
+                return cand
         return pose_frame
     return str(raw).strip()
 
@@ -116,9 +128,12 @@ def pose_in_motion_frame(
     params: Mapping[str, Any],
     *,
     label: str,
+    default_motion_frame: str | None = None,
 ) -> tuple[Pose, str]:
     """将单个末端位姿变换到 ``motion_frame_id``（相同时拷贝）。"""
-    motion_frame = motion_frame_id_from_params(params, pose_frame=pose_frame)
+    motion_frame = motion_frame_id_from_params(
+        params, pose_frame=pose_frame, default_motion_frame=default_motion_frame,
+    )
     tft = tf_lookup_timeout_from_params(params)
     if motion_frame == pose_frame:
         return clone_pose(pose_raw), motion_frame
@@ -140,9 +155,12 @@ def bimanual_poses_in_motion_frame(
     params: Mapping[str, Any],
     *,
     label: str,
+    default_motion_frame: str | None = None,
 ) -> tuple[Pose, Pose, str]:
     """将左右末端位姿变换到 ``motion_frame_id``。"""
-    motion_frame = motion_frame_id_from_params(params, pose_frame=pose_frame)
+    motion_frame = motion_frame_id_from_params(
+        params, pose_frame=pose_frame, default_motion_frame=default_motion_frame,
+    )
     tft = tf_lookup_timeout_from_params(params)
     if motion_frame == pose_frame:
         return clone_pose(left_pose_raw), clone_pose(right_pose_raw), motion_frame
@@ -165,13 +183,21 @@ def read_current_ee_pose_in_motion_frame(
     params: Mapping[str, Any],
     *,
     label: str,
+    default_motion_frame: str | None = None,
 ) -> tuple[Pose, str]:
     """读取当前末端位姿并变换到 ``motion_frame_id``。"""
     pose_raw = handler.get_pose()
     if pose_raw is None:
         raise RuntimeError(f"{label}: could not read current EE pose")
     pose_frame = handler_pose_source_frame(handler, fallback_frame_id)
-    return pose_in_motion_frame(iface, pose_raw, pose_frame, params, label=label)
+    return pose_in_motion_frame(
+        iface,
+        pose_raw,
+        pose_frame,
+        params,
+        label=label,
+        default_motion_frame=default_motion_frame,
+    )
 
 
 def current_ee_orientation_xyzw(
@@ -181,9 +207,15 @@ def current_ee_orientation_xyzw(
     params: Mapping[str, Any],
     *,
     label: str,
+    default_motion_frame: str | None = None,
 ) -> tuple[tuple[float, float, float, float], str]:
     """未配置放置姿态时：返回当前末端四元数（``motion_frame_id`` 下）。"""
     pose_mf, motion_frame = read_current_ee_pose_in_motion_frame(
-        iface, handler, fallback_frame_id, params, label=label
+        iface,
+        handler,
+        fallback_frame_id,
+        params,
+        label=label,
+        default_motion_frame=default_motion_frame,
     )
     return pose_quat_xyzw(pose_mf), motion_frame

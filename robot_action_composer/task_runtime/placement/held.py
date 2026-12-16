@@ -68,6 +68,11 @@ def resolve_held_object_pose(
     else:
         return None
 
+    from robot_action_composer.task_runtime.skills.single_arm import (
+        _refresh_live_base_pose_if_available,
+    )
+
+    _refresh_live_base_pose_if_available(ctx)
     held_pose = get_object_pose_from_service(
         ctx.base_world_pos,
         ctx.base_world_quat,

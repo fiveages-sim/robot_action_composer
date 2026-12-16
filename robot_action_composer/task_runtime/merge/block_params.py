@@ -286,7 +286,7 @@ def merge_task_queue_skill_params(
         if isinstance(block, ParallelSpec):
             merged_skills = tuple(_merge_one_block(s) for s in block.skills)
             if merged_skills != block.skills:
-                return ParallelSpec(skills=merged_skills)  # type: ignore[arg-type]
+                return ParallelSpec(skills=merged_skills, run_on=block.run_on)  # type: ignore[arg-type]
             return block
         if isinstance(block, BlockSpec):
             param_key = block.param_key

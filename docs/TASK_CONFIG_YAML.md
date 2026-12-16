@@ -345,25 +345,42 @@ task_queue:
 - 该延迟使用 `sim_time.sleep(...)`，按仿真时钟推进。
 - 可用于顺序块与并行子块；并行场景中通常最有用。
 
-### 批量执行时跳过重复步骤（`skip_when_not_first_scene`）
+### 多段 / 批量执行生命周期条件（`run_on`）
 
-在**同一会话**内连续跑多个 scene 或 chain segment 时，机器人状态可延续。若某些步骤只需在批量**首段**执行（例如开头 ``nav + movej``），可在块顶层设置：
+在**同一会话**内连续跑多个 scene preset（`--scene __all__`）或 `chain` 多段任务时，可通过 block 顶层或 `parallel` 块顶层的 `run_on` 字段控制该步骤在哪些段位执行（默认 `always`，即每段均执行）：
 
 ```yaml
 task_queue:
   - parallel:
       - skill: nav.navigate_to_object
         id: nav_to_box1
-        skip_when_not_first_scene: true
+        run_on: first_of_task
       - skill: joint.movej_to_config
         id: pre_pick_movej
-        skip_when_not_first_scene: true
+        run_on: first_of_task
+  ...
+  - parallel:
+      - skill: joint.movej_to_config
+        id: return_to_navigate_pose
+        run_on: last           # 中间轮次跳过末尾关节复位，由下一轮开头的 nav+复位衔接
+      - skill: nav.navigate_relative
+        id: exit_port2_shelf1  # 每轮放货后都先退出工位
 ```
 
-- `skip_when_not_first_scene`（`bool`，默认 `false`）：写在 block 顶层，与 `skill` / `id` 同级。
-- **单任务 + `__all__`**：同一会话内从第 2 个 scene preset 起跳过（如 `default` → `box2`，`box2` 会跳过带 flag 的块）。
-- **多段 chain**：逐级下钻选 **叶子 task folder**（整链锁定同一叶子目录），再逐段选 task + scene；某段可选 ``__all__`` 展开该任务尚未用过的 scene（如 ``black_box_pick/__all__`` → ``default``、``box2``）。仅当本 segment 与前一段**连续且 task_key 相同**时跳过预备块；**不同 task**（搬运 → 黑盒）不跳过。同 task+scene 可重复加入（如首尾各一段搬运）。
-- 单 scene、单段首次执行时照常运行；并行块中可对子步骤分别设置。
+支持的条件取值（可写单个字符串或列表，列表按“任一满足即执行”解析）：
+
+| 取值 | 含义 |
+| --- | --- |
+| `always`（默认） | 每一段都执行 |
+| `first` / `last` | 仅整条批量/`chain` 的第 1 段 / 最后 1 段执行 |
+| `not_first` / `not_last` | 除第 1 段 / 除最后 1 段外执行 |
+| `middle` | 既不是第 1 段也不是最后 1 段时执行 |
+| `first_of_task` | 首段或与前一段 `task_key` 不同步时执行（连续同 `task_key` 非首段跳过） |
+| `last_of_task` | 末段或与后一段 `task_key` 不同步时执行（连续同 `task_key` 非末段跳过） |
+
+- 单 scene、单段执行时：`first` / `last` / `first_of_task` / `last_of_task` 均为真（照常执行），仅 `not_first` / `not_last` / `middle` 会跳过。
+- `parallel` 整块以及其中的子步骤均可单独设置 `run_on`。
+- 兼容旧写法：`skip_when_not_first_scene: true` 为 `run_on: first_of_task` 的历史别名（二者不可同时在同一 block 上指定）。
 
 ### 声明式高层链式任务（`chain`）
 
@@ -434,7 +451,7 @@ real/object-resolution replay 使用交互式 task queue runner。遇到 `nav.*`
 
 如果导航 skill 位于 `parallel` 块中，runner 只对 `nav.*` 子 skill 逐个询问。选择跳过时只跳过该导航子 skill，parallel 块中的其它非导航子 skill 会保留，并继续按原并行逻辑执行。
 
-已有的 `skip_when_not_first_scene: true` 优先级更高：在 `__all__` 的非首 scene 或 chain 连续同 task 场景中，如果某个 block 已经因该标记被跳过，runner 不会再弹出导航跳过询问。
+已有的 `run_on`（或兼容别名 `skip_when_not_first_scene: true`）优先级更高：若某个 block / parallel 子步骤因分段生命周期条件被跳过，runner 不会再弹出导航跳过询问。
 
 ### 缓存回程
 
