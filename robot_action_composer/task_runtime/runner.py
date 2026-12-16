@@ -109,6 +109,7 @@ def _execute_block(
     scene: str = "",
     block_index: int = 0,
     parallel_index: int | None = None,
+    pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     if task_key:
@@ -135,6 +136,11 @@ def _execute_block(
     if spec.start_delay_s > 0.0:
         log_detail(f"delaying {spec.start_delay_s:.3f}s before dispatch")
         ctx.sim_time.sleep(spec.start_delay_s)
+    if pre_block_hook is not None:
+        try:
+            pre_block_hook(ctx, spec)
+        except Exception as exc:  # noqa: BLE001
+            log_warn(f"pre_block_hook failed on {label}: {exc}")
     skill_fn = get_skill(spec.skill)
     result = skill_fn(ctx, spec.params)
     if isinstance(result, SkillPlan):
@@ -218,6 +224,7 @@ def _execute_parallel(
     task_key: str = "",
     scene: str = "",
     block_index: int = 0,
+    pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     active: list[tuple[int, BlockSpec]] = [
@@ -248,6 +255,7 @@ def _execute_parallel(
         task_key=task_key,
         scene=scene,
         block_index=block_index,
+        pre_block_hook=pre_block_hook,
         post_block_hook=post_block_hook,
     )
 
@@ -263,6 +271,7 @@ def _execute_parallel_active_subset(
     task_key: str = "",
     scene: str = "",
     block_index: int = 0,
+    pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     if not active_specs:
@@ -286,6 +295,7 @@ def _execute_parallel_active_subset(
                 scene=scene,
                 block_index=block_index,
                 parallel_index=parallel_index,
+                pre_block_hook=pre_block_hook,
                 post_block_hook=post_block_hook,
             )
         except Exception as exc:  # noqa: BLE001
@@ -559,6 +569,57 @@ def reset_queue_task_environment(
     reset_simulation_state(reset_source_path, **reset_kw)
 
 
+def _prepare_task_judge_hooks(
+    *,
+    judge_spec: Any | None,
+    task_key: str,
+    scene: str,
+    interface: Any,
+    pre_block_hook: Callable[[Any, BlockSpec], None] | None,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None,
+) -> tuple[
+    Any | None,
+    Callable[[Any, BlockSpec], None] | None,
+    Callable[[Any, BlockSpec], None] | None,
+]:
+    if judge_spec is None or not getattr(judge_spec, "enabled", False):
+        return None, pre_block_hook, post_block_hook
+    from robot_action_composer.task_runtime.judge import TaskQueueJudge
+
+    judge = TaskQueueJudge(
+        judge_spec,
+        task_key=task_key,
+        scene=scene,
+        interface=interface,
+    )
+
+    def _composed_pre(ctx: Any, spec: BlockSpec) -> None:
+        if pre_block_hook is not None:
+            pre_block_hook(ctx, spec)
+        judge.pre_block_hook(ctx, spec)
+
+    def _composed_post(ctx: Any, spec: BlockSpec) -> None:
+        if post_block_hook is not None:
+            post_block_hook(ctx, spec)
+        judge.post_block_hook(ctx, spec)
+
+    return judge, _composed_pre, _composed_post
+
+
+def _finalize_task_judge(judge: Any | None, judge_spec: Any | None) -> None:
+    if judge is None:
+        return
+    report = judge.finalize()
+    print(report.format_summary())
+    report_path = getattr(judge_spec, "report_path", None)
+    if report_path:
+        try:
+            report.write_json(report_path)
+            print(f"[Judge] Report written: {report_path}")
+        except Exception as exc:  # noqa: BLE001
+            log_warn(f"[Judge] Failed to write report {report_path}: {exc}")
+
+
 def run_task_queue(
     *,
     robot_cfg: Any,
@@ -575,6 +636,9 @@ def run_task_queue(
     use_isaac_base_pose: bool = True,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
     ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
+    judge_spec: Any | None = None,
+    pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     """Single entry: connect → FSM → execute ``task_queue`` blocks (and parallel groups)."""
     queue_tc = runtime.single_arm
@@ -586,6 +650,7 @@ def run_task_queue(
     interface = _make_interface(robot_cfg)
     sim_time = SimTimeHelper()
     robot_connected = False
+    task_judge: Any | None = None
 
     def shutdown_handler(sig, frame) -> None:  # noqa: ARG001
         try:
@@ -623,6 +688,15 @@ def run_task_queue(
             ee_tip_pose_cache=ee_tip_pose_cache,
         )
 
+        task_judge, eff_pre_hook, eff_post_hook = _prepare_task_judge_hooks(
+            judge_spec=judge_spec,
+            task_key=task_key,
+            scene=scene,
+            interface=interface,
+            pre_block_hook=pre_block_hook,
+            post_block_hook=post_block_hook,
+        )
+
         for idx, spec in enumerate(specs):
             lbl = f"block {idx + 1}/{len(specs)}"
             if isinstance(spec, ParallelSpec):
@@ -635,6 +709,8 @@ def run_task_queue(
                     task_key=task_key,
                     scene=scene,
                     block_index=idx,
+                    pre_block_hook=eff_pre_hook,
+                    post_block_hook=eff_post_hook,
                 )
             else:
                 _execute_block(
@@ -646,6 +722,8 @@ def run_task_queue(
                     task_key=task_key,
                     scene=scene,
                     block_index=idx,
+                    pre_block_hook=eff_pre_hook,
+                    post_block_hook=eff_post_hook,
                 )
 
         interface.send_fsm_command(FSM_HOLD)
@@ -657,6 +735,7 @@ def run_task_queue(
         print(f"[ERROR] Task queue failed: {err}")
         raise
     finally:
+        _finalize_task_judge(task_judge, judge_spec)
         sim_time.shutdown()
         if robot_connected:
             interface.disconnect()
@@ -683,6 +762,8 @@ def run_task_queue_on_connected_interface(
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
     ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
     hold_on_finish: bool = True,
+    judge_spec: Any | None = None,
+    pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
     """Execute one task_queue on an already-connected interface (no connect/disconnect)."""
@@ -710,36 +791,50 @@ def run_task_queue_on_connected_interface(
         ee_tip_pose_cache=ee_tip_pose_cache,
     )
 
-    for idx, spec in enumerate(specs):
-        lbl = f"block {idx + 1}/{len(specs)}"
-        if isinstance(spec, ParallelSpec):
-            _execute_parallel(
-                ctx,
-                spec,
-                runner_prefix="TaskQ",
-                idx_label=lbl,
-                execute_stage_kwargs=execute_stage_kwargs,
-                task_key=task_key,
-                scene=scene,
-                block_index=idx,
-                post_block_hook=post_block_hook,
-            )
-        else:
-            _execute_block(
-                ctx,
-                spec,
-                runner_prefix="TaskQ",
-                idx_label=lbl,
-                execute_stage_kwargs=execute_stage_kwargs,
-                task_key=task_key,
-                scene=scene,
-                block_index=idx,
-                post_block_hook=post_block_hook,
-            )
+    task_judge, eff_pre_hook, eff_post_hook = _prepare_task_judge_hooks(
+        judge_spec=judge_spec,
+        task_key=task_key,
+        scene=scene,
+        interface=interface,
+        pre_block_hook=pre_block_hook,
+        post_block_hook=post_block_hook,
+    )
 
-    if hold_on_finish:
-        interface.send_fsm_command(FSM_HOLD)
-    print("[OK] Task queue completed")
+    try:
+        for idx, spec in enumerate(specs):
+            lbl = f"block {idx + 1}/{len(specs)}"
+            if isinstance(spec, ParallelSpec):
+                _execute_parallel(
+                    ctx,
+                    spec,
+                    runner_prefix="TaskQ",
+                    idx_label=lbl,
+                    execute_stage_kwargs=execute_stage_kwargs,
+                    task_key=task_key,
+                    scene=scene,
+                    block_index=idx,
+                    pre_block_hook=eff_pre_hook,
+                    post_block_hook=eff_post_hook,
+                )
+            else:
+                _execute_block(
+                    ctx,
+                    spec,
+                    runner_prefix="TaskQ",
+                    idx_label=lbl,
+                    execute_stage_kwargs=execute_stage_kwargs,
+                    task_key=task_key,
+                    scene=scene,
+                    block_index=idx,
+                    pre_block_hook=eff_pre_hook,
+                    post_block_hook=eff_post_hook,
+                )
+
+        if hold_on_finish:
+            interface.send_fsm_command(FSM_HOLD)
+        print("[OK] Task queue completed")
+    finally:
+        _finalize_task_judge(task_judge, judge_spec)
 
 
 def _format_interactive_block_prompt(spec: QueueBlock, lbl: str) -> str:

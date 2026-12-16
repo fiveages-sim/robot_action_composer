@@ -28,7 +28,9 @@ _MOTION_FIELD_NAMES: frozenset[str] = frozenset(
 _ROS2_PRESETS: frozenset[str] = frozenset({"auto", "single_arm", "ocs2_single_arm"})
 
 #: Extra root keys understood by a scene overlay (USD project ``robot.yaml``).
-_OVERLAY_ROOT_KEYS: frozenset[str] = frozenset({"extends", "robots_root", "default_env_scene"})
+_OVERLAY_ROOT_KEYS: frozenset[str] = frozenset(
+    {"extends", "robots_root", "default_env_scene", "task_configs_dir"}
+)
 
 
 def _load_yaml_dict(path: Path) -> dict[str, Any]:

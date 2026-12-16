@@ -237,6 +237,71 @@ def _load_legacy_motion_entries(robots_root: Path) -> dict[str, dict[str, Any]]:
     return entries
 
 
+def _resolve_scene_task_configs_dir(
+    *,
+    project_resolved: Path,
+    shared_root: Path | None,
+    project_data: Mapping[str, Any],
+    yaml_file: Path | None,
+    robot_key: str,
+) -> Path | None:
+    """Resolve task-config root for one robot in a FaSim USD project.
+
+    Precedence:
+      1. explicit ``task_configs_dir`` in the overlay ``robot.yaml``
+      2. per-robot subdirectory ``<project>/task_configs/<robot_key>/``
+      3. shared ``<project>/task_configs/``
+    """
+    raw = project_data.get("task_configs_dir")
+    if raw not in (None, ""):
+        rel = Path(str(raw).strip()).expanduser()
+        if rel.is_absolute():
+            cand = rel.resolve(strict=False)
+        else:
+            cand = (project_resolved / rel).resolve(strict=False)
+            if not cand.is_dir() and yaml_file is not None:
+                alt = (yaml_file.resolve().parent / rel).resolve(strict=False)
+                if alt.is_dir():
+                    cand = alt
+        if not cand.is_dir():
+            src = yaml_file or project_resolved
+            raise FileNotFoundError(
+                f"{src}: task_configs_dir {raw!r} not found under {project_resolved}"
+            )
+        return cand
+    if shared_root is not None:
+        per_robot = shared_root / robot_key
+        if per_robot.is_dir():
+            return per_robot
+    return shared_root
+
+
+def _discover_robot_tasks(
+    *,
+    project: Path,
+    shared_root: Path | None,
+    robot_task_dir: Path | None,
+    robot_key: str,
+) -> Any:
+    """Discover task configs for one robot and stamp ``_shared_meta_dir`` when split."""
+    from robot_action_composer.task_config_io import discover_task_configs
+
+    if robot_task_dir is None:
+        raise ValueError(
+            f"USD project {project} has no task YAML; expected {project / 'task_configs'}"
+        )
+    discovery = discover_task_configs(robot_task_dir, robot_dir_name=project.name)
+    if not discovery.tasks:
+        raise ValueError(
+            f"USD project {project} robot {robot_key!r} has no task YAML; expected {robot_task_dir}"
+        )
+    if shared_root is not None and robot_task_dir.resolve() != shared_root.resolve():
+        shared_meta_dir = str(shared_root.resolve())
+        for task_entry in discovery.tasks.values():
+            task_entry.setdefault("_shared_meta_dir", shared_meta_dir)
+    return discovery
+
+
 def _load_scene_project_motion_entries(
     layout: Any,
     *,
@@ -248,24 +313,13 @@ def _load_scene_project_motion_entries(
         resolve_profile_dir_for_key,
     )
     from robot_action_composer.discovery.workspace_layout import read_project_robot_yaml
-    from robot_action_composer.task_config_io import TaskConfigDiscovery, discover_task_configs
 
     project = Path(layout.scene_project)
+    project_resolved = project.resolve()
+    shared_root = Path(layout.task_configs_root) if layout.task_configs_root is not None else None
     overlay_paths = list(getattr(layout, "project_robot_yamls", ()) or ())
     if not overlay_paths and layout.project_robot_yaml is not None:
         overlay_paths = [Path(layout.project_robot_yaml)]
-
-    if layout.task_configs_root is not None:
-        discovery = discover_task_configs(
-            layout.task_configs_root,
-            robot_dir_name=project.name,
-        )
-    else:
-        discovery = TaskConfigDiscovery(tasks={}, task_groups={}, task_group_dirs={})
-    if not discovery.tasks:
-        raise ValueError(
-            f"USD project {project} has no task YAML; expected {layout.task_configs_root or project / 'task_configs'}"
-        )
 
     def _entry_for(
         *,
@@ -275,6 +329,7 @@ def _load_scene_project_motion_entries(
         base_dir: Path,
         yaml_path_str: str | None,
         default_env_scene: str | None,
+        discovery: Any,
     ) -> dict[str, Any]:
         return {
             "label": robot_label,
@@ -299,6 +354,19 @@ def _load_scene_project_motion_entries(
             motion_cfg, robot_key, robot_label = _load_motion_profile_from_dir(
                 base_dir, robots_root=layout.robots_root
             )
+            robot_task_dir = _resolve_scene_task_configs_dir(
+                project_resolved=project_resolved,
+                shared_root=shared_root,
+                project_data={},
+                yaml_file=None,
+                robot_key=robot_key,
+            )
+            discovery = _discover_robot_tasks(
+                project=project,
+                shared_root=shared_root,
+                robot_task_dir=robot_task_dir,
+                robot_key=robot_key,
+            )
             return {
                 robot_key: _entry_for(
                     motion_cfg=motion_cfg,
@@ -307,6 +375,7 @@ def _load_scene_project_motion_entries(
                     base_dir=base_dir,
                     yaml_path_str=None,
                     default_env_scene=None,
+                    discovery=discovery,
                 )
             }
         raise ValueError(
@@ -316,7 +385,6 @@ def _load_scene_project_motion_entries(
         )
 
     entries: dict[str, dict[str, Any]] = {}
-    project_resolved = project.resolve()
     for yaml_path in overlay_paths:
         yaml_file = Path(yaml_path)
         project_data = read_project_robot_yaml(project, yaml_file)
@@ -338,6 +406,19 @@ def _load_scene_project_motion_entries(
             raise ValueError(
                 f"Duplicate robot key {robot_key!r} in {yaml_file} and {prev}"
             )
+        robot_task_dir = _resolve_scene_task_configs_dir(
+            project_resolved=project_resolved,
+            shared_root=shared_root,
+            project_data=project_data,
+            yaml_file=yaml_file,
+            robot_key=robot_key,
+        )
+        discovery = _discover_robot_tasks(
+            project=project,
+            shared_root=shared_root,
+            robot_task_dir=robot_task_dir,
+            robot_key=robot_key,
+        )
         entries[robot_key] = _entry_for(
             motion_cfg=motion_cfg,
             robot_key=robot_key,
@@ -345,6 +426,7 @@ def _load_scene_project_motion_entries(
             base_dir=base_dir,
             yaml_path_str=str(yaml_file),
             default_env_scene=default_env_scene,
+            discovery=discovery,
         )
     return entries
 

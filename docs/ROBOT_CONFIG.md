@@ -156,6 +156,7 @@ ros2_stack:
 - `robots_root` 支持 `${VAR}` / `${VAR:-default}` / `~`；优先级：CLI `--robots-root` > 项目 `robot.yaml` > 环境变量（`ROBOT_ACTION_COMPOSER_ROBOTS_ROOT`、`LEROBOT_ISAACSIM_ROBOTS`）。
 - `${LEROBOT_ROOT}` 未导出时会自动用当前 lerobot 检出目录（editable 安装的上级目录），所以正常克隆下来不用先 export。
 - 项目里的 `robots/` 如果只有 USD 图层，不会被当作旧版 `robots/<Robot>/` 布局；旧式布局要求真的存在带 `robot.yaml` + `task_configs/` 的 profile 目录。
+- 多机器人场景项目（如同时支持两款机器人）：可把各机型 overlay 放在 `env/<Vendor>/robot.yaml`（并设置各自的 `default_env_scene`），任务按 `task_configs/<robot_key>/` 分目录存放（或用 `task_configs_dir` 显式指定），避免菜单混杂与 `task_key` 冲突；公共物体定义可继续放在 `task_configs/.meta/objects/` 下共享（同 key 时以子目录 `.meta/objects/` 覆盖）。若各机型共用同一套模板任务（未建 `<robot_key>/` 子目录），则仍扫描整个 `task_configs/`。
 
 ## 字段划分（motion vs lerobot）
 

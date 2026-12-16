@@ -117,6 +117,8 @@ def run_record_datasets(*, isaac_dir: Path, robots_root: Path | str | None = Non
             "robot_cfg": entry["motion_cfg"],
             "robot_dir_name": entry.get("robot_dir_name", ""),
             "robot_dir_relpath": entry.get("robot_dir_relpath", ""),
+            "scene_project": entry.get("scene_project"),
+            "default_env_scene": entry.get("default_env_scene"),
             "tasks": tasks,
             "task_groups": entry.get("task_groups", {}),
         }

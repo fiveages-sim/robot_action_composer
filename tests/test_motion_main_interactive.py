@@ -433,18 +433,20 @@ def test_interactive_stream_task_and_sim_selection_and_history_replay(
     recorded = _patch_common_runtime(monkeypatch, tmp_path, registry, motrix_running=False)
     set_language("zh")
 
-    # Configure flow:
-    # 1 -> Single task (no history yet)
-    # "" -> Default robot fiveages_w2
-    # "1" -> Select stream_transfer (orchestrated tasks appear first)
+    # Configure flow (single-robot registry auto-selects fiveages_w2 without prompting):
+    # 3 -> Streaming task (dedicated stream entry, since stream_transfer exists)
+    # "1" -> Select stream_transfer
     # "2" -> Select preset fast_cycle
     # "5" -> Max jobs = 5
     # "" -> Reset env yes (default)
     # "2" -> Sim backend = motrix-headless (options: 1=motrix, 2=motrix-headless, 3=isaac, 4=isaac-headless)
-    prompts = _fake_inputs(monkeypatch, ["1", "", "1", "2", "5", "", "2"])
+    prompts = _fake_inputs(monkeypatch, ["3", "1", "2", "5", "", "2"])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
 
     out = capsys.readouterr().out
+    assert "选择机器人" not in out
+    assert "3. 流式任务" in out
+    assert "选择流式任务" in out
     assert "__all__" not in out
     assert "选择流式预设" in out
     assert "无限循环 · 满2清盘" in out
@@ -508,11 +510,12 @@ def test_running_simulator_skips_sim_prompt_and_history_dedupes_across_backends(
         isaac_running=True,
         detected_ros_backend="isaac",
     )
-    prompts_new = _fake_inputs(monkeypatch, ["1", "", "2", "1", "", ""])
+    prompts_new = _fake_inputs(monkeypatch, ["1", "1", "1", "", ""])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
     out = capsys.readouterr().out
     assert "选择仿真后端" not in out
-    assert len(prompts_new) == 6
+    assert "选择机器人" not in out
+    assert len(prompts_new) == 5
     assert recorded["backend_created"][-1][0] == "isaac"
     assert recorded["managed_launched"] == []
 
@@ -580,13 +583,12 @@ def test_interactive_regular_task_preserves_all_scenes_and_num_runs(
     recorded = _patch_common_runtime(monkeypatch, tmp_path, registry)
     set_language("zh")
 
-    # 1 -> Single task
-    # "" -> Robot
-    # "2" -> carry_crate (regular; orchestrated stream_transfer is #1)
+    # 1 -> Single task (single-robot registry auto-selects fiveages_w2)
+    # "1" -> carry_crate (only atomic task)
     # "1" -> default scene
     # "2" -> 2 runs (auto sets reset_env=True without asking reset prompt)
     # "1" -> sim backend = motrix
-    prompts = _fake_inputs(monkeypatch, ["1", "", "2", "1", "2", "1"])
+    prompts = _fake_inputs(monkeypatch, ["1", "1", "1", "2", "1"])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
 
     out = capsys.readouterr().out
@@ -650,8 +652,8 @@ def test_interactive_isaac_physx_and_newton_selection(
             isaac_running=False,
         )
         if idx == 0:
-            # First run: 1=Single task, ""=robot, "1"=carry_crate, "1"=default scene, "1"=1 run, ""=reset yes
-            _fake_inputs(monkeypatch, ["1", "", "1", "1", "1", "", choice_num])
+            # First run: 1=Single task (robot auto-selected), "1"=carry_crate, "1"=default scene, "1"=1 run, ""=reset yes
+            _fake_inputs(monkeypatch, ["1", "1", "1", "1", "", choice_num])
         else:
             # Subsequent runs: replay recent selection (Enter), then pick sim backend index
             _fake_inputs(monkeypatch, ["", choice_num])
@@ -814,11 +816,11 @@ def test_multi_robot_scene_project_selects_robot_first_and_shows_per_robot_histo
     # - how_to_run: "0" (back to robot picker)
     # - pick robot: "1" (agibot_g2)
     # - how_to_run (agibot_g2 has 2 history items -> 1..2 recent, 3=New single): "3"
-    # - select task: "2" (carry_crate; stream_transfer is #1)
+    # - select task: "1" (carry_crate — only atomic task)
     # - select scene: "1" (default)
     # - num runs: "1"
     # - reset env: "" (yes)
-    prompts2 = _fake_inputs(monkeypatch, ["2", "0", "1", "3", "2", "1", "1", ""])
+    prompts2 = _fake_inputs(monkeypatch, ["2", "0", "1", "3", "1", "1", "1", ""])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
     out2 = capsys.readouterr().out
     assert out2.count("选择机器人") == 2  # initial + after "0" back; NOT repeated after choosing "New - single task"
@@ -974,9 +976,9 @@ def test_interactive_chain_save_before_run_writes_yaml_and_executes(
     registry = _make_chain_test_registry(tmp_path)
     recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
 
-    # Flow (no history, motrix already running):
+    # Flow (no history, motrix already running, single robot auto-selected,
+    # no existing declarative chain -> option "2" skips submenu straight to _prompt_chain_segments):
     # - config mode: "2" (Multi-segment chain)
-    # - robot: "" (default fiveages_w2)
     # - segment 1: task "1" (task_a), scene "1" (s1), add another? "y"
     # - segment 2: task "2" (task_b), scene "1" (b1), add another? "n"
     # - save before run?: "1" (是 / yes)
@@ -984,7 +986,7 @@ def test_interactive_chain_save_before_run_writes_yaml_and_executes(
     # - label: "" (default)
     # - num runs: "1"
     # - reset first segment?: "" (yes)
-    _fake_inputs(monkeypatch, ["2", "", "1", "1", "y", "2", "1", "n", "1", "poc_combo", "", "1", ""])
+    _fake_inputs(monkeypatch, ["2", "1", "1", "y", "2", "1", "n", "1", "poc_combo", "", "1", ""])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
     out = capsys.readouterr().out
 
@@ -1020,13 +1022,12 @@ def test_interactive_chain_decline_save_runs_without_creating_yaml(
     registry = _make_chain_test_registry(tmp_path)
     recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
 
-    # - config mode: "2"
-    # - robot: "" (default fiveages_w2)
+    # - config mode: "2" (single robot auto-selected, no declarative chain -> straight to _prompt_chain_segments)
     # - segment 1: task_a ("1"), s2 ("2"), more "n"
     # - save before run?: "" (default = No)
     # - num runs: "1"
     # - reset first segment?: "" (Yes)
-    _fake_inputs(monkeypatch, ["2", "", "1", "2", "n", "", "1", ""])
+    _fake_inputs(monkeypatch, ["2", "1", "2", "n", "", "1", ""])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
 
     assert list((tmp_path / "task_configs").glob("*.yaml")) == []
@@ -1157,32 +1158,89 @@ def test_interactive_task_selection_separates_orchestrated_from_atomic_tasks(
 
     recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
 
-    # - mode: "1" (single / existing config)
-    # - robot: "" (default fiveages_w2)
-    # - task: "2" (demo_chain under orchestrated section; stream_transfer is #1)
-    # - chain preset: "1" (full)
+    # 1. Choosing "1. 单任务" lists ONLY atomic tasks (task_a, task_b), no chain/stream.
+    #    Main menu separates "2. 多段链式任务" and "3. 流式任务".
+    #    Single robot fiveages_w2 is auto-selected without a robot picker prompt.
+    _fake_inputs(monkeypatch, ["1", "1", "1", "1", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out_atomic = capsys.readouterr().out
+    assert "选择机器人" not in out_atomic
+    assert "2. 多段链式任务" in out_atomic
+    assert "3. 流式任务" in out_atomic
+    assert "Task A [task_a]" in out_atomic
+    assert "Task B [task_b]" in out_atomic
+    assert "demo_chain" not in out_atomic
+    assert "stream_transfer" not in out_atomic
+    assert len(recorded["regular_calls"]) == 1
+
+    # 2. Choosing "新建 — 多段链式任务" (entry #3 after 1 recent item) shows
+    #    ONLY existing chain tasks (demo_chain, NOT stream_transfer) and custom chain,
+    #    with blank lines separating sections and the prompt.
+    recorded["regular_calls"].clear()
+    recorded["chain_segment_calls"].clear()
+    # Prompts (fiveages_w2 auto-selected):
+    # - history menu: "3" -> 新建 — 多段链式任务 (1=recent, 2=new single, 3=new chain, 4=new stream)
+    # - chain menu: "1" -> demo_chain
+    # - chain preset: "1" -> full
     # - num runs: "1"
     # - reset env: "" (yes)
-    _fake_inputs(monkeypatch, ["1", "", "2", "1", "1", ""])
+    _fake_inputs(monkeypatch, ["3", "1", "1", "1", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out_chain = capsys.readouterr().out
+
+    existing_hdr = "── 已有链式方案 ──"
+    custom_hdr = "── 自定义组装 ──"
+    assert f"\n选择已有链式方案，或重新定义一套多段链式\n\n  {existing_hdr}\n" in out_chain
+    assert f"\n\n  {custom_hdr}\n" in out_chain
+    assert out_chain.index(existing_hdr) < out_chain.index("demo_chain") < out_chain.index(custom_hdr)
+    assert "  1. 组合流程 [demo_chain]" in out_chain
+    assert "  2. 重新定义一套多段链式（逐步拼接单段任务）\n\n" in out_chain
+    assert "stream_transfer" not in out_chain.split("── 已有链式方案 ──", 1)[1]
+    assert "[__custom_chain__]" not in out_chain
+    assert [(c["task_key"], c["scene"]) for c in recorded["chain_segment_calls"]] == [("task_a", "s1")]
+
+    # 3. Choosing "新建 — 流式任务" (entry #5 after 2 recent items: demo_chain, task_a) shows
+    #    ONLY stream_transfer under "选择流式任务" (no demo_chain, no custom chain, no task_a/task_b).
+    recorded["stream_calls"].clear()
+    # Prompts:
+    # - history menu: "5" -> 新建 — 流式任务 (1..2=recent, 3=new single, 4=new chain, 5=new stream)
+    # - stream menu: "1" -> stream_transfer
+    # - stream preset: "1" -> default
+    # - max jobs: "" -> preset default
+    # - reset env: "" -> yes
+    _fake_inputs(monkeypatch, ["5", "1", "1", "", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out_stream = capsys.readouterr().out
+    assert "选择流式任务" in out_stream
+    stream_section = out_stream.split("选择流式任务", 1)[1]
+    assert "stream_transfer" in stream_section
+    assert "demo_chain" not in stream_section
+    assert "Task A" not in stream_section
+    assert "重新定义一套多段链式" not in stream_section
+    assert len(recorded["stream_calls"]) == 1
+
+
+def test_interactive_chain_skips_submenu_when_no_chain_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    set_language("zh")
+    registry = _make_chain_test_registry(tmp_path)
+    registry["fiveages_w2"]["tasks"].pop("stream_transfer", None)
+    registry["fiveages_w2"]["task_groups"][""] = ["task_a", "task_b"]
+    recorded = _patch_connected_chain_runtime(monkeypatch, tmp_path, registry)
+
+    # Without stream tasks, "流式任务" is omitted from menu;
+    # without existing chain tasks, option "2" skips submenu and goes straight to _prompt_chain_segments.
+    _fake_inputs(monkeypatch, ["2", "1", "2", "n", "", "1", ""])
     motion_main.run_motion_generation(workspace_dir=tmp_path)
     out = capsys.readouterr().out
-
-    orch_hdr = "── 高层编排任务（链式 / 流式） ──"
-    atomic_hdr = "── 单段原子任务 ──"
-    assert orch_hdr in out
-    assert atomic_hdr in out
-    assert (
-        out.index(orch_hdr)
-        < out.index("stream_transfer")
-        < out.index("demo_chain")
-        < out.index(atomic_hdr)
-        < out.index("task_a")
-        < out.index("task_b")
-    )
-    assert "  1. 流式托盘循环搬运 [流式] [stream_transfer]" in out
-    assert "  2. 组合流程 [链式方案] [demo_chain]" in out
-    assert "  3. Task A [task_a]" in out
-    assert [(c["task_key"], c["scene"]) for c in recorded["chain_segment_calls"]] == [("task_a", "s1")]
+    assert "流式任务" not in out
+    assert "选择已有链式方案" not in out
+    assert [(c["task_key"], c["scene"], c["reset_env"]) for c in recorded["chain_segment_calls"]] == [
+        ("task_a", "s2", True),
+    ]
 
 
 def test_select_task_with_optional_group_sections_behavior(
@@ -1227,6 +1285,104 @@ def test_select_task_with_optional_group_sections_behavior(
     assert "── 高层编排任务（链式 / 流式） ──" in out_multi
     assert "── 单段原子任务 ──" in out_multi
     assert out_multi.index("combo") < out_multi.index("a")
+
+
+def test_single_robot_auto_selection_in_interactive_and_cli_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from robot_action_composer.cli.interactive import select_robot_from_registry
+
+    set_language("zh")
+    registry = _make_registry(include_regular=True, include_stream=False)
+
+    # 1. select_robot_from_registry returns sole robot without calling input() or printing menu.
+    def _fail_input(_prompt: str = "") -> str:
+        raise AssertionError("input() should not be called when only one robot exists")
+
+    monkeypatch.setattr("builtins.input", _fail_input)
+    assert (
+        select_robot_from_registry(
+            title="选择机器人",
+            registry=registry,
+            default_key="nonexistent",
+        )
+        == "fiveages_w2"
+    )
+    assert capsys.readouterr().out == ""
+
+    # 2. Interactive run_motion_generation auto-selects sole robot and displays it in menu header.
+    recorded = _patch_common_runtime(monkeypatch, tmp_path, registry, motrix_running=True)
+    _fake_inputs(monkeypatch, ["1", "1", "1", "1", ""])
+    motion_main.run_motion_generation(workspace_dir=tmp_path)
+    out = capsys.readouterr().out
+    assert "选择机器人" not in out
+    assert "配置运动生成（机器人: fiveages_w2）：" in out
+    assert len(recorded["regular_calls"]) == 1
+
+    # 3. Non-interactive CLI run with --task-key omitted --robot auto-selects sole robot.
+    recorded["regular_calls"].clear()
+    motion_main.run_motion_generation(
+        workspace_dir=tmp_path,
+        task_key="carry_crate",
+        scene="default",
+        sim="motrix",
+    )
+    assert len(recorded["regular_calls"]) == 1
+    assert recorded["regular_calls"][0]["robot_cfg"] == registry["fiveages_w2"]["robot_cfg"]
+
+
+def test_scene_project_robot_picker_is_flat_without_vendor_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from robot_action_composer.cli.interactive import select_robot_from_registry
+
+    set_language("zh")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+
+    scene_registry = {
+        "fiveages_w2": {
+            "label": "FiveAges W2",
+            "robot_dir_relpath": "FiveAges_W2",
+            "scene_project": str(tmp_path),
+        },
+        "galbot_s1": {
+            "label": "Galbot S1",
+            "robot_dir_relpath": "Galbot/Galbot_S1",
+            "scene_project": str(tmp_path),
+        },
+    }
+    chosen = select_robot_from_registry(
+        title="选择机器人",
+        registry=scene_registry,
+        default_key="fiveages_w2",
+        show_label=True,
+    )
+    assert chosen == "fiveages_w2"
+    scene_out = capsys.readouterr().out
+    assert "[根目录]" not in scene_out
+    assert "[Galbot]" not in scene_out
+    assert "1. FiveAges W2 [fiveages_w2]（默认）" in scene_out
+    assert "2. Galbot S1 [galbot_s1]" in scene_out
+
+    legacy_registry = {
+        k: {key: val for key, val in v.items() if key != "scene_project"}
+        for k, v in scene_registry.items()
+    }
+    select_robot_from_registry(
+        title="选择机器人",
+        registry=legacy_registry,
+        default_key="fiveages_w2",
+        show_label=True,
+    )
+    legacy_out = capsys.readouterr().out
+    assert "[根目录]" in legacy_out
+    assert "[Galbot]" in legacy_out
+
+
 
 
 

@@ -14,6 +14,7 @@ from typing import Any, Literal, Mapping, Sequence, TypedDict
 
 from robot_action_composer.cli.i18n import Lang, get_language, normalize_lang, resolve_language, set_language, t
 from robot_action_composer.cli.interactive import (
+    prompt_positive_int,
     select_from_list,
     select_option,
     select_robot_from_registry,
@@ -26,6 +27,7 @@ from robot_action_composer.task_chain import (
     resolve_chain_segments,
     save_chain_task_yaml,
 )
+from robot_action_composer.task_runtime.judge import resolve_task_judge_spec
 
 
 def _section_header(title: str) -> str:
@@ -94,6 +96,94 @@ _SIM_LABEL_KEYS: dict[str, str] = {
 def _is_stream_task(task_entry: Mapping[str, Any] | None) -> bool:
     """Return True if ``task_entry`` defines a streaming orchestration config."""
     return isinstance(task_entry, Mapping) and isinstance(task_entry.get("stream"), Mapping)
+
+
+def _is_orchestrated_task(task_entry: Mapping[str, Any] | None) -> bool:
+    """Return True if ``task_entry`` is a high-level orchestrated task (``stream`` or ``chain``)."""
+    return _is_stream_task(task_entry) or is_chain_task(task_entry)
+
+
+def _orchestrated_task_label(key: str, meta: Mapping[str, Any]) -> str:
+    if _is_stream_task(meta):
+        return f"{meta.get('label', key)} {t('motion.stream.badge')}"
+    if is_chain_task(meta):
+        return f"{meta.get('label', key)} {t('motion.chain_task.badge')}"
+    return str(meta.get("label", key))
+
+
+def _prompt_preset_for_task(
+    task_entry: Mapping[str, Any],
+    *,
+    tasks_map: Mapping[str, Mapping[str, Any]],
+) -> str:
+    """Prompt preset/scene selection for a stream, chain, or atomic task."""
+    scene_presets = task_entry["scene_presets"]
+    scene_names = list(scene_presets.keys())
+    default_scene = task_entry["default_scene"]
+    if default_scene not in scene_names and scene_names:
+        default_scene = scene_names[0]
+    if _is_stream_task(task_entry):
+        preset_options = {
+            sc: {"label": _stream_preset_info(task_entry, sc)[1] or sc}
+            for sc in scene_names
+        }
+        return select_option(
+            title=t("motion.stream.select_preset"),
+            options=preset_options,
+            default_key=default_scene,
+            allow_back=True,
+        )
+    if is_chain_task(task_entry):
+        preset_options = {
+            sc: {"label": _chain_preset_info(task_entry, sc, tasks=tasks_map)}
+            for sc in scene_names
+        }
+        return select_option(
+            title=t("motion.chain_task.select_preset"),
+            options=preset_options,
+            default_key=default_scene,
+            allow_back=True,
+        )
+    return _select_option(
+        title=t("motion.select_scene_config"),
+        options=(scene_names + ["__all__"]),
+        default_value=default_scene,
+        allow_back=True,
+    )
+
+
+def _prompt_run_params_for_task_entry(
+    task_entry: Mapping[str, Any],
+    *,
+    scene: str,
+    cli_max_jobs: int | None,
+) -> tuple[int, int | None, bool]:
+    """Prompt ``(num_runs, effective_max_jobs, reset_env)`` for a selected task entry."""
+    if _is_stream_task(task_entry):
+        effective_max_jobs = (
+            cli_max_jobs
+            if cli_max_jobs is not None
+            else _prompt_stream_max_jobs(task_entry, scene)
+        )
+        reset_env = _select_yes_no(
+            title=t("motion.stream.reset_env"),
+            default_yes=True,
+        )
+        return 1, effective_max_jobs, reset_env
+
+    num_runs = prompt_positive_int(
+        t("motion.motion_runs"),
+        default=1,
+        min_value=1,
+    )
+    if num_runs > 1:
+        print(t("motion.multi_run_reset"))
+        return num_runs, None, True
+    reset_env = _select_yes_no(
+        title=t("motion.reset_randomize"),
+        default_yes=True,
+    )
+    return num_runs, None, reset_env
 
 
 def _chain_preset_info(
@@ -431,6 +521,22 @@ def _is_multi_robot_scene_project(registry: Mapping[str, Mapping[str, Any]]) -> 
     return len(registry) > 1 and any(bool(entry.get("scene_project")) for entry in registry.values())
 
 
+def _has_stream_tasks(
+    registry: Mapping[str, Mapping[str, Any]],
+    *,
+    robot_key: str | None = None,
+) -> bool:
+    """True when ``robot_key`` (or any robot in ``registry``) defines at least one streaming task."""
+    if robot_key is not None:
+        tasks = (registry.get(robot_key) or {}).get("tasks") or {}
+        return any(_is_stream_task(m) for m in tasks.values())
+    return any(
+        _is_stream_task(m)
+        for entry in registry.values()
+        for m in ((entry.get("tasks") or {}).values())
+    )
+
+
 def _recent_robot_history(
     *,
     workspace_dir: Path,
@@ -587,8 +693,9 @@ def _print_how_to_run_menu(
     registry: dict[str, dict[str, Any]],
     robot_key: str | None = None,
     allow_back: bool = False,
-) -> tuple[int, int, int]:
-    """Print history + new/settings options. Returns (single_idx, chain_idx, settings_idx)."""
+    has_stream: bool = False,
+) -> tuple[int, int, int | None, int]:
+    """Print history + new/settings options. Returns (single_idx, chain_idx, stream_idx, settings_idx)."""
     k = len(history)
     if robot_key is not None:
         print(t("motion.how_to_run_for_robot", robot=robot_key))
@@ -599,20 +706,28 @@ def _print_how_to_run_menu(
     _print_recent_history_menu_options(history, registry=registry)
     single_idx = k + 1
     chain_idx = k + 2
-    settings_idx = k + 3
     print(t("motion.interactive_single_n", index=single_idx))
     print(t("motion.interactive_chain_n", index=chain_idx))
+    if has_stream:
+        stream_idx: int | None = k + 3
+        settings_idx = k + 4
+        print(t("motion.interactive_stream_n", index=stream_idx))
+    else:
+        stream_idx = None
+        settings_idx = k + 3
     print()
     _print_menu_divider()
     print(t("motion.preferences_n", index=settings_idx))
-    return single_idx, chain_idx, settings_idx
+    return single_idx, chain_idx, stream_idx, settings_idx
 
 
 def _print_configure_menu(
     *,
     robot_key: str | None = None,
     allow_back: bool = False,
-) -> None:
+    has_stream: bool = False,
+) -> tuple[int, int, int | None, int]:
+    """Print initial configuration menu. Returns (single_idx, chain_idx, stream_idx, settings_idx)."""
     if robot_key is not None:
         print(t("motion.configure_for_robot", robot=robot_key))
     else:
@@ -621,9 +736,17 @@ def _print_configure_menu(
         print(t("option.back"))
     print(t("motion.single_task"))
     print(t("motion.multi_chain"))
+    if has_stream:
+        stream_idx: int | None = 3
+        settings_idx = 4
+        print(t("motion.stream_task"))
+    else:
+        stream_idx = None
+        settings_idx = 3
     print()
     _print_menu_divider()
-    print(t("motion.language_settings"))
+    print(t("motion.preferences_n", index=settings_idx))
+    return 1, 2, stream_idx, settings_idx
 
 
 def _prompt_settings(*, workspace_dir: Path) -> None:
@@ -660,9 +783,17 @@ def _prompt_interactive_entry_kind(
     robot_key: str | None = None,
     allow_back: bool = False,
 ) -> tuple[
-    Literal["last_single", "last_chain", "interactive_single", "interactive_chain", "back"],
+    Literal[
+        "last_single",
+        "last_chain",
+        "interactive_single",
+        "interactive_chain",
+        "interactive_stream",
+        "back",
+    ],
     _MotionLastDict | None,
 ]:
+    has_stream = _has_stream_tasks(registry, robot_key=robot_key)
     while True:
         history = _recent_robot_history(
             workspace_dir=workspace_dir,
@@ -670,11 +801,12 @@ def _prompt_interactive_entry_kind(
             robot_key=robot_key,
         )
         if history:
-            single_idx, chain_idx, settings_idx = _print_how_to_run_menu(
+            single_idx, chain_idx, stream_idx, settings_idx = _print_how_to_run_menu(
                 history=history,
                 registry=registry,
                 robot_key=robot_key,
                 allow_back=allow_back,
+                has_stream=has_stream,
             )
             max_n = settings_idx
             prompt = (
@@ -700,21 +832,36 @@ def _prompt_interactive_entry_kind(
                     return "interactive_single", None
                 if choice == chain_idx:
                     return "interactive_chain", None
+                if stream_idx is not None and choice == stream_idx:
+                    return "interactive_stream", None
                 if choice == settings_idx:
                     _prompt_settings(workspace_dir=workspace_dir)
                     continue
             return "interactive_single", None
 
-        _print_configure_menu(robot_key=robot_key, allow_back=allow_back)
-        prompt = t("motion.select_config_with_back") if allow_back else t("motion.select_config")
+        single_idx, chain_idx, stream_idx, settings_idx = _print_configure_menu(
+            robot_key=robot_key,
+            allow_back=allow_back,
+            has_stream=has_stream,
+        )
+        if has_stream:
+            prompt = (
+                t("motion.select_mode_n_with_back", max_n=settings_idx)
+                if allow_back
+                else t("motion.select_mode_n", max_n=settings_idx)
+            )
+        else:
+            prompt = t("motion.select_config_with_back") if allow_back else t("motion.select_config")
         raw = input(prompt).strip().lower()
         if allow_back and raw in ("0", "b", "back"):
             return "back", None
-        if raw in ("", "1"):
+        if raw in ("", str(single_idx)):
             return "interactive_single", None
-        if raw == "2":
+        if raw == str(chain_idx):
             return "interactive_chain", None
-        if raw == "3":
+        if stream_idx is not None and raw == str(stream_idx):
+            return "interactive_stream", None
+        if raw == str(settings_idx):
             _prompt_settings(workspace_dir=workspace_dir)
             continue
         return "interactive_single", None
@@ -1358,6 +1505,8 @@ def run_motion_generation(
         )
 
     cli_robot_key = robot_key
+    if cli_robot_key is None and len(registry) == 1:
+        cli_robot_key = next(iter(registry))
     cli_task_key = task_key
     cli_scene = scene
     cli_sim = str(sim).strip().lower() if sim is not None else None
@@ -1387,9 +1536,13 @@ def run_motion_generation(
         num_runs = 1
         reset_env = not no_reset
         sim = cli_sim or "auto"
-        entry_kind: Literal["last_single", "last_chain", "interactive_single", "interactive_chain"] = (
-            "interactive_single"
-        )
+        entry_kind: Literal[
+            "last_single",
+            "last_chain",
+            "interactive_single",
+            "interactive_chain",
+            "interactive_stream",
+        ] = "interactive_single"
         chain_segments: list[_ChainSegmentDict] = []
         print(t("motion.title"))
         print("=" * 70)
@@ -1518,66 +1671,130 @@ def run_motion_generation(
             if preselected_robot_key is not None:
                 robot_key_sel = preselected_robot_key
             else:
-                robot_keys = list(registry.keys())
-                default_robot = "dobot_cr5" if "dobot_cr5" in registry else robot_keys[0]
+                pick_registry = registry
+                if entry_kind == "interactive_stream":
+                    stream_registry = {
+                        rk: rv
+                        for rk, rv in registry.items()
+                        if any(_is_stream_task(m) for m in (rv.get("tasks") or {}).values())
+                    }
+                    if stream_registry:
+                        pick_registry = stream_registry
+                robot_keys = list(pick_registry.keys())
+                default_robot = "dobot_cr5" if "dobot_cr5" in pick_registry else robot_keys[0]
                 robot_key_sel = select_robot_from_registry(
                     title=t("motion.select_robot"),
-                    registry=registry,
+                    registry=pick_registry,
                     default_key=default_robot,
                 )
             robot_entry = registry[robot_key_sel]
             robot_key = robot_key_sel
 
             if entry_kind == "interactive_chain":
-                chain_segments = _prompt_chain_segments(robot_entry=robot_entry)
-                saved_chain = _maybe_save_chain_task_interactive(
-                    robot_entry=robot_entry,
-                    chain_segments=chain_segments,
-                )
-                if saved_chain is not None:
-                    task_key, task_entry = saved_chain
-                    scene = "default"
-                    entry_kind = "interactive_single"
-                    chain_segments = []
-                effective_max_jobs = None
-                num_runs = prompt_positive_int(
-                    t("motion.chain_runs"),
-                    default=1,
-                    min_value=1,
-                )
-                if num_runs > 1:
-                    reset_env = True
-                    print(t("motion.chain_multi_reset"))
-                else:
-                    reset_env = _select_yes_no(
-                        title=t("motion.reset_first_segment"),
-                        default_yes=True,
+                tasks_map = robot_entry["tasks"]
+                chain_map = {k: m for k, m in tasks_map.items() if is_chain_task(m)}
+                build_custom_chain = True
+                if chain_map:
+                    while True:
+                        choice_options: dict[str, dict[str, Any]] = {
+                            k: {
+                                "label": str(m.get("label") or k).strip(),
+                                "section": t("motion.task_section.existing_chain"),
+                            }
+                            for k, m in chain_map.items()
+                        }
+                        choice_options["__custom_chain__"] = {
+                            "label": t("motion.custom_chain_option"),
+                            "section": t("motion.task_section.custom_chain"),
+                            "hide_key": True,
+                        }
+                        picked = select_option(
+                            title=t("motion.select_chain_or_custom"),
+                            options=choice_options,
+                            default_key=next(iter(choice_options)),
+                            allow_back=False,
+                        )
+                        if picked == "__custom_chain__":
+                            break
+                        chosen_entry = tasks_map[picked]
+                        scene = _prompt_preset_for_task(chosen_entry, tasks_map=tasks_map)
+                        if scene == "__back__":
+                            continue
+                        task_key = picked
+                        task_entry = chosen_entry
+                        entry_kind = "interactive_single"
+                        chain_segments = []
+                        num_runs, effective_max_jobs, reset_env = _prompt_run_params_for_task_entry(
+                            chosen_entry,
+                            scene=scene,
+                            cli_max_jobs=cli_max_jobs,
+                        )
+                        build_custom_chain = False
+                        break
+
+                if build_custom_chain:
+                    chain_segments = _prompt_chain_segments(robot_entry=robot_entry)
+                    saved_chain = _maybe_save_chain_task_interactive(
+                        robot_entry=robot_entry,
+                        chain_segments=chain_segments,
                     )
+                    if saved_chain is not None:
+                        task_key, task_entry = saved_chain
+                        scene = "default"
+                        entry_kind = "interactive_single"
+                        chain_segments = []
+                    effective_max_jobs = None
+                    num_runs = prompt_positive_int(
+                        t("motion.chain_runs"),
+                        default=1,
+                        min_value=1,
+                    )
+                    if num_runs > 1:
+                        reset_env = True
+                        print(t("motion.chain_multi_reset"))
+                    else:
+                        reset_env = _select_yes_no(
+                            title=t("motion.reset_first_segment"),
+                            default_yes=True,
+                        )
+            elif entry_kind == "interactive_stream":
+                tasks_map = robot_entry["tasks"]
+                stream_map = {k: m for k, m in tasks_map.items() if _is_stream_task(m)}
+                stream_options = {
+                    key: {"label": str(meta.get("label") or key).strip()}
+                    for key, meta in stream_map.items()
+                }
+                default_stream_key = next(iter(stream_options))
+                while True:
+                    task_key = select_task_with_optional_group(
+                        title_group=t("motion.select_task_folder"),
+                        title_task=t("motion.select_stream_task"),
+                        tasks=stream_options,
+                        task_groups=robot_entry.get("task_groups", {}),
+                        default_task_key=default_stream_key,
+                    )
+                    task_entry = robot_entry["tasks"][task_key]
+                    scene = _prompt_preset_for_task(task_entry, tasks_map=tasks_map)
+                    if scene == "__back__":
+                        continue
+                    break
+
+                entry_kind = "interactive_single"
+                chain_segments = []
+                num_runs, effective_max_jobs, reset_env = _prompt_run_params_for_task_entry(
+                    task_entry,
+                    scene=scene,
+                    cli_max_jobs=cli_max_jobs,
+                )
             else:
                 tasks_map = robot_entry["tasks"]
-
-                def _task_option_entry(key: str, meta: Mapping[str, Any]) -> dict[str, Any]:
-                    if _is_stream_task(meta):
-                        return {
-                            "label": f"{meta.get('label', key)} {t('motion.stream.badge')}",
-                            "section": t("motion.task_section.orchestrated"),
-                        }
-                    if is_chain_task(meta):
-                        return {
-                            "label": f"{meta.get('label', key)} {t('motion.chain_task.badge')}",
-                            "section": t("motion.task_section.orchestrated"),
-                        }
-                    return {
-                        "label": str(meta.get("label", key)),
-                        "section": t("motion.task_section.atomic"),
-                    }
-
-                ordered_items = sorted(
-                    tasks_map.items(),
-                    key=lambda kv: 0 if (_is_stream_task(kv[1]) or is_chain_task(kv[1])) else 1,
-                )
+                atomic_map = {
+                    k: m for k, m in tasks_map.items() if not _is_orchestrated_task(m)
+                }
+                display_map = atomic_map if atomic_map else tasks_map
                 task_options = {
-                    key: _task_option_entry(key, meta) for key, meta in ordered_items
+                    key: {"label": _orchestrated_task_label(key, meta)}
+                    for key, meta in display_map.items()
                 }
                 default_task_key = "pick_place" if "pick_place" in task_options else next(iter(task_options))
                 while True:
@@ -1589,72 +1806,16 @@ def run_motion_generation(
                         default_task_key=default_task_key,
                     )
                     task_entry = robot_entry["tasks"][task_key]
-
-                    scene_presets = task_entry["scene_presets"]
-                    scene_names = list(scene_presets.keys())
-                    default_scene = task_entry["default_scene"]
-                    if default_scene not in scene_names and scene_names:
-                        default_scene = scene_names[0]
-                    if _is_stream_task(task_entry):
-                        preset_options = {
-                            sc: {"label": _stream_preset_info(task_entry, sc)[1] or sc}
-                            for sc in scene_names
-                        }
-                        scene = select_option(
-                            title=t("motion.stream.select_preset"),
-                            options=preset_options,
-                            default_key=default_scene,
-                            allow_back=True,
-                        )
-                    elif is_chain_task(task_entry):
-                        preset_options = {
-                            sc: {"label": _chain_preset_info(task_entry, sc, tasks=tasks_map)}
-                            for sc in scene_names
-                        }
-                        scene = select_option(
-                            title=t("motion.chain_task.select_preset"),
-                            options=preset_options,
-                            default_key=default_scene,
-                            allow_back=True,
-                        )
-                    else:
-                        scene = _select_option(
-                            title=t("motion.select_scene_config"),
-                            options=(scene_names + ["__all__"]),
-                            default_value=default_scene,
-                            allow_back=True,
-                        )
+                    scene = _prompt_preset_for_task(task_entry, tasks_map=tasks_map)
                     if scene == "__back__":
                         continue
                     break
 
-                if _is_stream_task(task_entry):
-                    num_runs = 1
-                    effective_max_jobs = (
-                        cli_max_jobs
-                        if cli_max_jobs is not None
-                        else _prompt_stream_max_jobs(task_entry, scene)
-                    )
-                    reset_env = _select_yes_no(
-                        title=t("motion.stream.reset_env"),
-                        default_yes=True,
-                    )
-                else:
-                    effective_max_jobs = None
-                    num_runs = prompt_positive_int(
-                        t("motion.motion_runs"),
-                        default=1,
-                        min_value=1,
-                    )
-
-                    if num_runs > 1:
-                        reset_env = True
-                        print(t("motion.multi_run_reset"))
-                    else:
-                        reset_env = _select_yes_no(
-                            title=t("motion.reset_randomize"),
-                            default_yes=True,
-                        )
+                num_runs, effective_max_jobs, reset_env = _prompt_run_params_for_task_entry(
+                    task_entry,
+                    scene=scene,
+                    cli_max_jobs=cli_max_jobs,
+                )
 
         if cli_sim is not None:
             sim = cli_sim
@@ -1991,6 +2152,10 @@ def run_motion_generation(
                                         scene=scene_name,
                                     )
                                 )
+                            seg_judge = resolve_task_judge_spec(task_entry_seg, scene=scene_name)
+                            seg_kw: dict[str, Any] = {}
+                            if seg_judge.enabled:
+                                seg_kw["judge_spec"] = seg_judge
                             run_task_queue_on_connected_interface(
                                 interface=interface,
                                 sim_time=sim_time,
@@ -2004,6 +2169,7 @@ def run_motion_generation(
                                 scene=scene_name,
                                 object_resolution=object_resolution,
                                 grasp_offset_cache=grasp_offset_cache,
+                                **seg_kw,
                             )
                             prev_chain_task_key = tk
                     finally:
@@ -2084,6 +2250,10 @@ def run_motion_generation(
                                 print(t("motion.all_scenes_skip_reset"))
                             if not_first_scene_in_batch:
                                 print(t("motion.all_scenes_skip_blocks"))
+                            seg_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
+                            seg_kw: dict[str, Any] = {}
+                            if seg_judge.enabled:
+                                seg_kw["judge_spec"] = seg_judge
                             run_task_queue_on_connected_interface(
                                 interface=interface,
                                 sim_time=sim_time,
@@ -2097,6 +2267,7 @@ def run_motion_generation(
                                 scene=scene_name,
                                 object_resolution=object_resolution,
                                 grasp_offset_cache=grasp_offset_cache,
+                                **seg_kw,
                             )
                     finally:
                         sim_time.shutdown()
@@ -2119,6 +2290,10 @@ def run_motion_generation(
                             )
                         )
                     )
+                    single_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
+                    single_kw: dict[str, Any] = {}
+                    if single_judge.enabled:
+                        single_kw["judge_spec"] = single_judge
                     run_task_queue(
                         robot_cfg=robot_entry["robot_cfg"],
                         runtime=runtime,
@@ -2128,6 +2303,7 @@ def run_motion_generation(
                         task_key=task_key,
                         scene=scene_name,
                         object_resolution=object_resolution,
+                        **single_kw,
                     )
     finally:
         if isinstance(active_backend, IsaacSimBackend):

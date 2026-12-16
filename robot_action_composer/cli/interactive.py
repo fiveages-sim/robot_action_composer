@@ -110,12 +110,17 @@ def select_option(
         if use_sections:
             sec = str(options[key].get("section") or "")
             if sec and sec != last_section:
-                print(f"  ── {sec} ──")
+                print(f"\n  ── {sec} ──")
             last_section = sec
         label = options[key].get("label", key)
         suffix = t("option.default_suffix") if key == default_key else ""
-        bracket = key if key else "top-level"
-        print(f"  {idx}. {label} [{bracket}]{suffix}")
+        if options[key].get("hide_key"):
+            print(f"  {idx}. {label}{suffix}")
+        else:
+            bracket = key if key else "top-level"
+            print(f"  {idx}. {label} [{bracket}]{suffix}")
+    if use_sections:
+        print()
     prompt = t("option.select_with_back") if allow_back else t("option.select")
     raw = input(prompt).strip()
     if raw == "":
@@ -249,7 +254,9 @@ def select_task_group_drill_down(
 
 
 def robot_vendor_id(entry: dict[str, Any], robot_key: str) -> str:
-    """Vendor folder under ``robots/``; empty string when the profile is directly under ``robots/``."""
+    """Vendor folder under ``robots/``; empty string for flat or USD scene-project entries."""
+    if entry.get("scene_project"):
+        return ""
     relpath = str(entry.get("robot_dir_relpath") or entry.get("robot_dir_name") or robot_key)
     parts = Path(relpath.replace("\\", "/")).parts
     return parts[0] if len(parts) > 1 else ""
@@ -284,6 +291,8 @@ def select_robot_from_registry(
 
     groups = group_registry_robots_by_vendor(registry)
     flat_keys = [key for _, keys in groups for key in keys]
+    if len(flat_keys) == 1:
+        return flat_keys[0]
     if default_key not in flat_keys:
         default_key = flat_keys[0]
 

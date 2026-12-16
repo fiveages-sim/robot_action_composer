@@ -813,9 +813,13 @@ def build_objects_for_task_entry(
     """Merge ``.meta`` + task + scene objects for one task/scene segment.
 
     Expects ``task_entry['_config_dir']`` (leaf dir) when ``.meta/objects`` should load.
+    When ``task_entry['_shared_meta_dir']`` is set (multi-robot project ``task_configs/``),
+    shared ``<task_configs>/.meta/objects`` is merged underneath leaf ``.meta/objects``.
     """
+    shared_meta = load_leaf_meta_objects(task_entry.get("_shared_meta_dir"))
     leaf = task_entry.get("_config_dir")
-    meta = load_leaf_meta_objects(leaf)
+    leaf_meta = load_leaf_meta_objects(leaf)
+    meta = merge_objects_registry(meta_objects=shared_meta, task_objects=leaf_meta)
     task_objects = task_entry.get("objects") if isinstance(task_entry.get("objects"), Mapping) else {}
     scene_presets = task_entry.get("scene_presets") or {}
     scene_sd = scene_presets.get(scene) if isinstance(scene_presets, Mapping) else None

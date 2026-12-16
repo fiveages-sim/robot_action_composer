@@ -363,7 +363,20 @@ def resolve_ros2_stack(
     )
 
 
-def _expand_scene_nav_paths(merged: dict[str, Any], project_root: Path) -> None:
+def _scene_project_root_from_robot_yaml(scene_robot_yaml: Path) -> Path:
+    """Resolve USD project root from `<project>/robot.yaml` or `<project>/env/<Vendor>/robot.yaml`."""
+    yaml_dir = Path(scene_robot_yaml).resolve().parent
+    if yaml_dir.parent.name == "env" and (yaml_dir.parent.parent / "env").is_dir():
+        return yaml_dir.parent.parent
+    return yaml_dir
+
+
+def _expand_scene_nav_paths(
+    merged: dict[str, Any],
+    project_root: Path,
+    *,
+    yaml_dir: Path | None = None,
+) -> None:
     """Expand project-relative ``navigation.args.map`` / ``params_file``.
 
     A USD project keeps its own map next to the scene (``maps/<name>/map.yaml``), so
@@ -387,11 +400,16 @@ def _expand_scene_nav_paths(merged: dict[str, Any], project_root: Path) -> None:
         if "${" in text or text.startswith("$"):
             args[key] = str(expand_path(text, base=project_root))
             continue
-        candidate = Path(text).expanduser()
-        if not candidate.is_absolute():
-            candidate = project_root / candidate
+        raw_path = Path(text).expanduser()
+        if raw_path.is_absolute():
+            if raw_path.exists():
+                args[key] = str(raw_path.resolve())
+            continue
+        candidate = project_root / raw_path
         if candidate.exists():
             args[key] = str(candidate.resolve())
+        elif yaml_dir is not None and (yaml_dir / raw_path).exists():
+            args[key] = str((yaml_dir / raw_path).resolve())
 
 
 def load_merged_ros2_stack(
@@ -437,7 +455,12 @@ def load_merged_ros2_stack(
 
     merged = deep_merge_dicts(base, overlay)
     if scene_robot_yaml is not None:
-        _expand_scene_nav_paths(merged, Path(scene_robot_yaml).resolve().parent)
+        scene_yaml_path = Path(scene_robot_yaml)
+        _expand_scene_nav_paths(
+            merged,
+            _scene_project_root_from_robot_yaml(scene_yaml_path),
+            yaml_dir=scene_yaml_path.resolve().parent,
+        )
     resolved = resolve_ros2_stack(merged, robot_key=robot_key)
     if not resolved.has_any():
         return merged, None, warnings

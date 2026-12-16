@@ -163,7 +163,11 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
     },
     "motion.interactive_chain_n": {
         "en": "  {index}. New — multi-segment chain",
-        "zh": "  {index}. 新建 — 多段链式",
+        "zh": "  {index}. 新建 — 多段链式任务",
+    },
+    "motion.interactive_stream_n": {
+        "en": "  {index}. New — streaming task",
+        "zh": "  {index}. 新建 — 流式任务",
     },
     "motion.preferences_n": {
         "en": "  {index}. Preferences",
@@ -183,7 +187,14 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
         "zh": "\n配置运动生成（机器人: {robot}）：",
     },
     "motion.single_task": {"en": "  1. Single task", "zh": "  1. 单任务"},
-    "motion.multi_chain": {"en": "  2. Multi-segment chain", "zh": "  2. 多段链式"},
+    "motion.multi_chain": {
+        "en": "  2. Multi-segment chain",
+        "zh": "  2. 多段链式任务",
+    },
+    "motion.stream_task": {
+        "en": "  3. Streaming task",
+        "zh": "  3. 流式任务",
+    },
     "motion.language_settings": {"en": "  3. Preferences", "zh": "  3. 偏好设置"},
     "motion.select_config": {"en": "Select [1/2/3] (Enter = 1): ", "zh": "请选择 [1/2/3]（回车=1）: "},
     "motion.select_config_with_back": {
@@ -212,13 +223,22 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
     },
     "motion.select_task_folder": {"en": "Select task folder", "zh": "选择任务文件夹"},
     "motion.select_task": {"en": "Select task", "zh": "选择任务"},
-    "motion.task_section.orchestrated": {
-        "en": "Orchestrated tasks (chain / stream)",
-        "zh": "高层编排任务（链式 / 流式）",
+    "motion.select_stream_task": {"en": "Select streaming task", "zh": "选择流式任务"},
+    "motion.select_chain_or_custom": {
+        "en": "Select existing chain or define a new multi-segment chain",
+        "zh": "选择已有链式方案，或重新定义一套多段链式",
     },
-    "motion.task_section.atomic": {
-        "en": "Single-stage tasks",
-        "zh": "单段原子任务",
+    "motion.task_section.existing_chain": {
+        "en": "Existing chain tasks",
+        "zh": "已有链式方案",
+    },
+    "motion.task_section.custom_chain": {
+        "en": "Custom chain",
+        "zh": "自定义组装",
+    },
+    "motion.custom_chain_option": {
+        "en": "Define a new multi-segment chain (compose single-stage tasks)",
+        "zh": "重新定义一套多段链式（逐步拼接单段任务）",
     },
     "motion.select_scene_config": {"en": "Select config", "zh": "选择场景配置"},
     "motion.motion_runs": {
