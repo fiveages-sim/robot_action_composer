@@ -527,6 +527,58 @@ class DeterministicProbeCollector:
 
         return out
 
+    def _sample_body_pose(self) -> dict[str, Any] | None:
+        if self._interface is None:
+            return None
+        get_body = getattr(self._interface, "get_body_current_pose", None)
+        if not callable(get_body):
+            return None
+        try:
+            pose = get_body()
+        except Exception:
+            return None
+        if pose is None or not hasattr(pose, "position"):
+            return None
+        raw_frame = str(
+            getattr(self._interface, "body_current_pose_frame_id", None) or ""
+        ).strip().lstrip("/")
+        resolved_frame = raw_frame or "base_footprint"
+        if raw_frame and raw_frame not in ("base_footprint", "base_link"):
+            tf_fn = getattr(self._interface, "transform_pose", None)
+            transformed = None
+            if callable(tf_fn):
+                try:
+                    transformed = tf_fn(pose, raw_frame, "base_footprint", timeout=0.05)
+                except Exception:
+                    transformed = None
+            if transformed is not None and hasattr(transformed, "position"):
+                pose = transformed
+                resolved_frame = "base_footprint"
+            elif raw_frame in ("world", "odom", "map"):
+                # Avoid misinterpreting world/odom X coordinate as base-relative torso lean.
+                return None
+        x = _opt_float(getattr(pose.position, "x", None))
+        y = _opt_float(getattr(pose.position, "y", None))
+        z = _opt_float(getattr(pose.position, "z", None))
+        if x is None or z is None:
+            return None
+        out: dict[str, Any] = {
+            "frame_id": resolved_frame,
+            "x_m": round(x, 4),
+            "y_m": round(y, 4) if y is not None else None,
+            "z_m": round(z, 4),
+        }
+        ori = getattr(pose, "orientation", None)
+        if ori is not None:
+            qx = _opt_float(getattr(ori, "x", None))
+            qy = _opt_float(getattr(ori, "y", None))
+            qz = _opt_float(getattr(ori, "z", None))
+            qw = _opt_float(getattr(ori, "w", None))
+            if None not in (qx, qy, qz, qw):
+                sinp = max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx)))
+                out["pitch_deg"] = round(math.degrees(math.asin(sinp)), 2)
+        return out
+
     def sample_fast(self, *, step_context: str = "") -> dict[str, Any]:
         """In-memory ROS telemetry snapshot (zero sim service RPCs; safe for high-rate loops)."""
         ee = self._sample_ee_errors()
@@ -534,6 +586,7 @@ class DeterministicProbeCollector:
         j67_margins, min_j67, j67_sat = self._sample_j67_margins()
         fsm_wbc = self._sample_fsm_and_wbc()
         grippers = self._sample_grippers()
+        body_pose = self._sample_body_pose()
 
         stalled_interlock = any(
             bool(g.get("stalled_interlock")) for g in grippers.values()
@@ -550,6 +603,7 @@ class DeterministicProbeCollector:
             "fsm_state": fsm_wbc.get("fsm_state"),
             "fsm_in_hold": fsm_wbc.get("fsm_in_hold"),
             "wbc_state": fsm_wbc.get("wbc_state"),
+            "body_pose": body_pose,
             "grippers": grippers,
             "gripper_stalled_interlock": stalled_interlock,
         }

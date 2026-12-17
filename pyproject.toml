@@ -32,6 +32,7 @@ grasp = [
 [project.scripts]
 motion-generation = "robot_action_composer.cli.motion_main:main"
 motion-preflight = "robot_action_composer.cli.preflight_main:main"
+motion-verify = "robot_action_composer.cli.verify_main:main"
 fasim-launch = "robot_action_composer.cli.sim_launch_main:main"
 check-isaac-pose = "robot_action_composer.cli.check_isaac_pose_main:main"
 check-robot-status = "robot_action_composer.cli.check_robot_status_main:main"

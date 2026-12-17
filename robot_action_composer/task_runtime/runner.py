@@ -697,14 +697,37 @@ def _finalize_task_judge(
 def _apply_restore_state_if_needed(
     restore_state: Mapping[str, Any] | None,
     *,
+    runtime: MergedQueueConfig | None = None,
     perturb_xy_m: float = 0.0,
     perturb_yaw_deg: float = 0.0,
     perturb_seed: int | None = None,
+    only_prims: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     if not restore_state:
         return None
     from robot_action_composer.sim_backend.base import get_sim_backend
     from robot_action_composer.task_runtime.world_state import apply_world_state
+
+    eff_only = list(only_prims) if only_prims else None
+    if eff_only is None and runtime is not None:
+        src = str(restore_state.get("source") or "").strip().lower()
+        # Live snapshots capture all task objects (including static reference tables/cubes);
+        # restrict restore/perturbation to the active movable object when present in the snapshot.
+        if src == "live" or src.startswith("report:"):
+            active_key = str(getattr(runtime, "active_object", None) or "").strip()
+            objs = getattr(runtime, "objects", None) or {}
+            entry = objs.get(active_key) if isinstance(objs, Mapping) and active_key else None
+            active_prim = (
+                str(entry.get("object_prim_path") or "").strip()
+                if isinstance(entry, Mapping)
+                else ""
+            )
+            if active_prim and any(
+                str(b.get("prim") or "").strip() == active_prim
+                for b in (restore_state.get("bodies") or ())
+                if isinstance(b, Mapping)
+            ):
+                eff_only = [active_prim]
 
     res = apply_world_state(
         get_sim_backend(),
@@ -712,6 +735,7 @@ def _apply_restore_state_if_needed(
         perturb_xy_m=perturb_xy_m,
         perturb_yaw_deg=perturb_yaw_deg,
         perturb_seed=perturb_seed,
+        only_prims=eff_only,
     )
     parts = []
     for p in res.get("perturbations") or ():
@@ -833,6 +857,7 @@ def run_task_queue(
 
         _apply_restore_state_if_needed(
             restore_state,
+            runtime=runtime,
             perturb_xy_m=perturb_xy_m,
             perturb_yaw_deg=perturb_yaw_deg,
             perturb_seed=perturb_seed,
@@ -971,6 +996,7 @@ def run_task_queue_on_connected_interface(
 
     _apply_restore_state_if_needed(
         restore_state,
+        runtime=runtime,
         perturb_xy_m=perturb_xy_m,
         perturb_yaw_deg=perturb_yaw_deg,
         perturb_seed=perturb_seed,

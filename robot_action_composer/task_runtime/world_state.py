@@ -119,7 +119,8 @@ def save_world_state(path: str | Path, state: Mapping[str, Any]) -> Path:
     return out
 
 
-def load_world_state(path: str | Path) -> dict[str, Any]:
+def load_world_state(path: str | Path, *, state_field: str = "auto") -> dict[str, Any]:
+    """Load a ``rac.world_state.v1`` file OR extract ``world_state_end`` / ``world_state_start`` from a run ``report.json``."""
     p = Path(path).expanduser()
     if not p.is_file():
         raise FileNotFoundError(f"world state JSON not found: {p}")
@@ -127,9 +128,25 @@ def load_world_state(path: str | Path) -> dict[str, Any]:
     if not isinstance(data, Mapping):
         raise ValueError(f"world state JSON must be an object: {p}")
     bodies = data.get("bodies")
-    if not isinstance(bodies, Sequence) or isinstance(bodies, (str, bytes)):
-        raise ValueError(f"world state JSON missing 'bodies' list: {p}")
-    return dict(data)
+    if isinstance(bodies, Sequence) and not isinstance(bodies, (str, bytes)):
+        return dict(data)
+    mode = str(state_field or "auto").strip().lower()
+    candidates = (
+        ("world_state_start", "world_state_end")
+        if mode == "start"
+        else ("world_state_end", "world_state_start")
+    )
+    for key in candidates:
+        sub = data.get(key)
+        if isinstance(sub, Mapping):
+            sub_bodies = sub.get("bodies")
+            if isinstance(sub_bodies, Sequence) and not isinstance(sub_bodies, (str, bytes)):
+                out = dict(sub)
+                out.setdefault("source", f"report:{key}")
+                return out
+    raise ValueError(
+        f"world state JSON missing 'bodies' list (or report world_state_end/start): {p}"
+    )
 
 
 def apply_world_state(

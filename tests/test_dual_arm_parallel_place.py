@@ -461,3 +461,143 @@ def test_block_params_deep_merges_parallel_place() -> None:
         "object_key": "shelf1",
         "grasp_id": "place_level3_right",
     }
+
+
+def test_dual_arm_place_single_object_rigid_body_alignment_and_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blade = "/World/scene/wind_turbo_blade/turbo_blade"
+    bench = "/World/scene/bg_cube"
+    objects = {
+        "wind_turbo_blade": {"object_prim_path": blade},
+        "bg_cube": {"object_prim_path": bench},
+    }
+
+    # Simulated held blade after flip: accumulated -9 deg yaw + 8.5 deg roll + XY drift
+    q_target_ideal = quat_normalize(euler_rpy_to_quat_xyzw(math.pi / 2, 0.0, math.pi))
+    q_drift = quat_normalize(euler_rpy_to_quat_xyzw(math.radians(8.5), math.radians(-2.0), math.radians(-9.0)))
+    q_blade_live = quat_normalize(quat_multiply(q_drift, q_target_ideal))
+    p_blade_live = (0.31, -1.24, 0.96)
+
+    # Hands rigidly gripping two handles of the blade
+    p_l_local, q_l_local = (-0.02, -0.05, 0.04), quat_normalize(euler_rpy_to_quat_xyzw(0.3, -0.2, 0.4))
+    p_r_local, q_r_local = (0.45, -0.04, -0.03), quat_normalize(euler_rpy_to_quat_xyzw(-0.1, 0.5, -0.7))
+    p_ee_l0, q_ee_l0 = _compose_pose(p_blade_live, q_blade_live, p_l_local, q_l_local)
+    p_ee_r0, q_ee_r0 = _compose_pose(p_blade_live, q_blade_live, p_r_local, q_r_local)
+
+    bench_pos = (0.0635, -1.558, 0.6985)
+    call_counts = _patch_sim_queries(
+        monkeypatch,
+        entity_poses={
+            blade: _pose(p_blade_live, q_blade_live),
+            bench: _pose(bench_pos, (0.0, 0.0, 0.0, 1.0)),
+        },
+        grasp_offsets={},
+        grasp_orients={},
+    )
+    ctx = _make_ctx(
+        left_pose=_pose(p_ee_l0, q_ee_l0),
+        right_pose=_pose(p_ee_r0, q_ee_r0),
+        objects=objects,
+        active_object="wind_turbo_blade",
+        frame_id="world",
+    )
+
+    target_off = (0.24, 0.30, 0.25)
+    stages, meta = dual_arm_mod.skill_place(
+        ctx,
+        {
+            "motion_frame_id": "world",
+            "align_orientation": "full",
+            "held_object_key": "wind_turbo_blade",
+            "reference_object_key": "bg_cube",
+            "object_position_offset": list(target_off),
+            "target_orientation_rpy": [math.pi / 2, 0.0, math.pi],
+            "prepare_offset": [0.0, 0.0, 0.08],
+            "retreat_xyz": [0.0, 0.18, 0.0],
+            "retreat_lift_xyz": [0.0, -0.10, 0.18],
+        },
+    )
+
+    assert meta.frame_id == "world"
+    assert call_counts[blade] == 1
+    assert [s.name for s in stages] == [
+        "PlaceObj-1-Prepare",
+        "PlaceObj-2-Seat",
+        "PlaceObj-3-Release",
+        "PlaceObj-5-Retreat",
+        "PlaceObj-6-RetreatLift",
+    ]
+    assert stages[0].left.gripper == pytest.approx(0.0)
+    assert stages[1].left.gripper == pytest.approx(0.0)
+    assert stages[2].left.gripper == pytest.approx(1.0)
+    assert stages[2].skip_arrival_check is True
+
+    # 1. Exact rigid inter-hand distance & relative orientation preserved
+    l_seat = stages[1].left.pose
+    r_seat = stages[1].right.pose
+    p_l1 = (l_seat.position.x, l_seat.position.y, l_seat.position.z)
+    p_r1 = (r_seat.position.x, r_seat.position.y, r_seat.position.z)
+    q_l1 = pose_quat_xyzw(l_seat)
+    q_r1 = pose_quat_xyzw(r_seat)
+    d0 = math.dist(p_ee_l0, p_ee_r0)
+    d1 = math.dist(p_l1, p_r1)
+    assert d1 == pytest.approx(d0, abs=1e-9)
+
+    rel_q0 = quat_normalize(quat_multiply(quat_conjugate(q_ee_l0), q_ee_r0))
+    rel_q1 = quat_normalize(quat_multiply(quat_conjugate(q_l1), q_r1))
+    assert abs(sum(a * b for a, b in zip(rel_q0, rel_q1))) == pytest.approx(1.0, abs=1e-9)
+
+    # 2. Both hands map the single held blade to exact target (p_seat, q_target_ideal)
+    expected_p = (
+        bench_pos[0] + target_off[0],
+        bench_pos[1] + target_off[1],
+        bench_pos[2] + target_off[2],
+    )
+    for p_ee0, q_ee0, p_ee1, q_ee1 in ((p_ee_l0, q_ee_l0, p_l1, q_l1), (p_ee_r0, q_ee_r0, p_r1, q_r1)):
+        inv_ee = _invert_pose(p_ee0, q_ee0)
+        rel_ee_to_blade = _compose_pose(inv_ee[0], inv_ee[1], p_blade_live, q_blade_live)
+        res_p, res_q = _compose_pose(p_ee1, q_ee1, rel_ee_to_blade[0], rel_ee_to_blade[1])
+        assert res_p == pytest.approx(expected_p, abs=1e-9)
+        assert abs(sum(a * b for a, b in zip(res_q, q_target_ideal))) == pytest.approx(1.0, abs=1e-9)
+
+    # 3. Prepare offset is in reference frame (straight +Z above bench, NOT rotated by blade target_orientation_rpy)
+    assert stages[0].left.pose.position.x == pytest.approx(p_l1[0], abs=1e-9)
+    assert stages[0].left.pose.position.y == pytest.approx(p_l1[1], abs=1e-9)
+    assert stages[0].left.pose.position.z == pytest.approx(p_l1[2] + 0.08, abs=1e-9)
+
+    # 4. Sequential retreat_xyz then retreat_lift_xyz in motion_frame
+    assert stages[3].left.pose.position.y == pytest.approx(p_l1[1] + 0.18, abs=1e-9)
+    assert stages[4].left.pose.position.y == pytest.approx(p_l1[1] + 0.08, abs=1e-9)
+    assert stages[4].left.pose.position.z == pytest.approx(p_l1[2] + 0.18, abs=1e-9)
+
+
+def test_dual_arm_place_legacy_midpoint_mode_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench = "/World/scene/bg_cube"
+    objects = {"bg_cube": {"object_prim_path": bench}}
+    _patch_sim_queries(
+        monkeypatch,
+        entity_poses={bench: _pose((0.0, -1.5, 0.7), (0.0, 0.0, 0.0, 1.0))},
+        grasp_offsets={},
+        grasp_orients={},
+    )
+    ctx = _make_ctx(
+        left_pose=_pose((0.2, -1.0, 1.0)),
+        right_pose=_pose((-0.2, -1.0, 1.0)),
+        objects=objects,
+        frame_id="world",
+    )
+    stages, _ = dual_arm_mod.skill_place(
+        ctx,
+        {
+            "motion_frame_id": "world",
+            "reference_object_key": "bg_cube",
+            "object_position_offset": [0.0, 0.3, 0.2],
+            "retreat_xyz": [0.0, 0.15, 0.0],
+        },
+    )
+    assert stages[0].name.startswith("PlaceRel-")
+    mid_y = 0.5 * (stages[0].left.pose.position.y + stages[0].right.pose.position.y)
+    assert mid_y == pytest.approx(-1.2, abs=1e-9)

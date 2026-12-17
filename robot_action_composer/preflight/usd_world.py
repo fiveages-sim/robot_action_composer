@@ -91,7 +91,9 @@ class Obb:
 
     def contains_xy(self, pts: np.ndarray, margin: float = 0.0) -> np.ndarray:
         local = (pts - self.center) @ self.R
-        return np.all(np.abs(local[:, :2]) <= self.half[:2] + margin, axis=1)
+        z_ax = int(np.argmax(np.abs(self.R[2, :])))
+        horiz = [a for a in (0, 1, 2) if a != z_ax]
+        return np.all(np.abs(local[:, horiz]) <= self.half[horiz] + margin, axis=1)
 
 
 @dataclass
@@ -114,25 +116,33 @@ class GripperModel:
     open_half_gap: float
     finger_thickness: float
     body_box: tuple[np.ndarray, np.ndarray]  # palm box min/max in tip frame
+    approach_axis: int = 2
+
+    def _width_axis(self) -> int:
+        return next(a for a in (0, 1, 2) if a != self.gap_axis and a != self.approach_axis)
 
     def finger_boxes(self, open_frac: float) -> list[tuple[np.ndarray, np.ndarray]]:
         half_gap = max(0.0, min(1.0, open_frac)) * self.open_half_gap
+        w_ax = self._width_axis()
         boxes = []
         for sign in (1.0, -1.0):
-            lo = np.array([-self.finger_x_half, 0.0, self.finger_z[0]])
-            hi = np.array([self.finger_x_half, 0.0, self.finger_z[1]])
+            lo = np.zeros(3, dtype=float)
+            hi = np.zeros(3, dtype=float)
+            lo[w_ax], hi[w_ax] = -self.finger_x_half, self.finger_x_half
+            lo[self.approach_axis], hi[self.approach_axis] = self.finger_z[0], self.finger_z[1]
             inner, outer = half_gap, half_gap + self.finger_thickness
             a, b = (inner, outer) if sign > 0 else (-outer, -inner)
             lo[self.gap_axis], hi[self.gap_axis] = a, b
-            if self.gap_axis == 0:
-                lo[1], hi[1] = -self.finger_x_half, self.finger_x_half
             boxes.append((lo, hi))
         return boxes
 
     def gap_box(self, open_frac: float) -> tuple[np.ndarray, np.ndarray]:
         half_gap = max(0.0, min(1.0, open_frac)) * self.open_half_gap
-        lo = np.array([-self.finger_x_half, -self.finger_x_half, self.finger_z[0]])
-        hi = np.array([self.finger_x_half, self.finger_x_half, self.finger_z[1]])
+        w_ax = self._width_axis()
+        lo = np.zeros(3, dtype=float)
+        hi = np.zeros(3, dtype=float)
+        lo[w_ax], hi[w_ax] = -self.finger_x_half, self.finger_x_half
+        lo[self.approach_axis], hi[self.approach_axis] = self.finger_z[0], self.finger_z[1]
         lo[self.gap_axis], hi[self.gap_axis] = -half_gap, half_gap
         return lo, hi
 
@@ -389,24 +399,66 @@ class UsdWorld:
         Tinv_tip = np.linalg.inv(T_tip)
         finger_pts: list[np.ndarray] = []
         body_pts: list[np.ndarray] = []
-        for sub in self._Usd.PrimRange(self.stage.GetPrimAtPath(parent)):
-            if not sub.IsA(UsdGeom.Mesh):
+        search_roots = [self.stage.GetPrimAtPath(parent)]
+        tip_prim = self.stage.GetPrimAtPath(tip)
+        if tip_prim and tip_prim.IsValid():
+            tip_parent = tip_prim.GetParent()
+            if tip_parent and tip_parent.IsValid() and str(tip_parent.GetPath()) != parent:
+                search_roots.append(tip_parent)
+        for root_prim in search_roots:
+            if not root_prim or not root_prim.IsValid():
                 continue
-            pts = UsdGeom.Mesh(sub).GetPointsAttr().Get()
-            if not pts:
-                continue
-            Tm = gf_to_np(self.xc.GetLocalToWorldTransform(sub))
-            Pw = (Tm[:3, :3] @ np.asarray(pts, float).T).T + Tm[:3, 3]
-            Pt = (Tinv_tip[:3, :3] @ Pw.T).T + Tinv_tip[:3, 3]
-            (finger_pts if "finger" in str(sub.GetPath()).lower() else body_pts).append(Pt)
+            for sub in self._Usd.PrimRange(root_prim):
+                if not sub.IsA(UsdGeom.Mesh):
+                    continue
+                pts = UsdGeom.Mesh(sub).GetPointsAttr().Get()
+                if not pts:
+                    continue
+                Tm = gf_to_np(self.xc.GetLocalToWorldTransform(sub))
+                Pw = (Tm[:3, :3] @ np.asarray(pts, float).T).T + Tm[:3, 3]
+                Pt = (Tinv_tip[:3, :3] @ Pw.T).T + Tinv_tip[:3, 3]
+                (finger_pts if "finger" in str(sub.GetPath()).lower() else body_pts).append(Pt)
+            if finger_pts:
+                break
         if not finger_pts:
             raise ValueError(f"no finger meshes under {parent}")
         F = np.vstack(finger_pts)
         B = np.vstack(body_pts) if body_pts else F
-        gap_axis = {"x": 0, "y": 1}.get(str(cfg.get("gap_axis", "y")).lower(), 1)
-        other = 1 - gap_axis
-        finger_x_half = float(cfg.get("finger_width_half", max(abs(F[:, other].min()), abs(F[:, other].max()))))
-        z = (float(F[:, 2].min()), float(F[:, 2].max()))
+        axis_map = {"x": 0, "y": 1, "z": 2}
+        if "gap_axis" in cfg and cfg["gap_axis"] is not None:
+            gap_axis = axis_map.get(str(cfg["gap_axis"]).lower(), 1)
+        else:
+            # Infer gap axis from finger prismatic joint axis (in tip frame) when available.
+            inferred_gap: int | None = None
+            for root_prim in search_roots:
+                if not root_prim or not root_prim.IsValid():
+                    continue
+                for sub in self._Usd.PrimRange(root_prim):
+                    if sub.GetTypeName() != "PhysicsPrismaticJoint":
+                        continue
+                    ax_tok = str(sub.GetAttribute("physics:axis").Get() or "").strip().upper()
+                    local_ax = {"X": np.array([1.0, 0.0, 0.0]), "Y": np.array([0.0, 1.0, 0.0]), "Z": np.array([0.0, 0.0, 1.0])}.get(ax_tok)
+                    if local_ax is None:
+                        continue
+                    Tj = gf_to_np(self.xc.GetLocalToWorldTransform(sub))
+                    dir_tip = Tinv_tip[:3, :3] @ (Tj[:3, :3] @ local_ax)
+                    inferred_gap = int(np.argmax(np.abs(dir_tip)))
+                    break
+                if inferred_gap is not None:
+                    break
+            gap_axis = inferred_gap if inferred_gap is not None else 1
+        if "approach_axis" in cfg and cfg["approach_axis"] is not None:
+            approach_axis = axis_map.get(str(cfg["approach_axis"]).lower(), 2)
+        elif gap_axis != 2:
+            approach_axis = 2
+        else:
+            # When gap_axis is Z, pick the non-Z axis along which body -> finger extends.
+            delta = np.abs(F.mean(axis=0) - B.mean(axis=0))
+            delta[gap_axis] = -1.0
+            approach_axis = int(np.argmax(delta))
+        width_axis = next(a for a in (0, 1, 2) if a != gap_axis and a != approach_axis)
+        finger_x_half = float(cfg.get("finger_width_half", max(abs(F[:, width_axis].min()), abs(F[:, width_axis].max()))))
+        z = (float(F[:, approach_axis].min()), float(F[:, approach_axis].max()))
         return GripperModel(
             tip_from_parent=T_pt,
             finger_x_half=finger_x_half,
@@ -415,6 +467,7 @@ class UsdWorld:
             open_half_gap=float(cfg.get("open_gap", 0.075)) * 0.5,
             finger_thickness=float(cfg.get("finger_thickness", 0.028)),
             body_box=(B.min(axis=0), B.max(axis=0)),
+            approach_axis=approach_axis,
         )
 
     def _chassis_box(self, chassis_prim: str) -> tuple[np.ndarray, np.ndarray] | None:

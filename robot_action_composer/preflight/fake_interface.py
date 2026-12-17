@@ -142,6 +142,25 @@ class FakeInterface:
         T = np.linalg.inv(self.robot.T_world_frame(target_frame)) @ self.robot.T_world_frame(source_frame)
         return make_pose(T[:3, 3], T[:3, :3])
 
+    def convert_ee_frame_pose(
+        self,
+        pose: Any,
+        ee_frame: str,
+        command_frame: str,
+        timeout: float | None = None,
+    ) -> Any:
+        del timeout
+        src = str(ee_frame).strip()
+        dst = str(command_frame).strip()
+        if src == dst:
+            return pose
+        p, R = pose_to_np(pose)
+        T_ref_ee = np.eye(4)
+        T_ref_ee[:3, :3], T_ref_ee[:3, 3] = R, p
+        T_ee_cmd = np.linalg.inv(self.robot.T_world_frame(src)) @ self.robot.T_world_frame(dst)
+        T_ref_cmd = T_ref_ee @ T_ee_cmd
+        return make_pose(T_ref_cmd[:3, 3], T_ref_cmd[:3, :3])
+
     # body ---------------------------------------------------------------
     def get_body_current_pose(self) -> Any:
         name = self.robot.model.settings.body_frame

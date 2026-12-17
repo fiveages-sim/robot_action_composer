@@ -221,3 +221,224 @@ def test_world_state_capture_save_load_and_perturbed_restore(tmp_path: Path) -> 
     assert abs(pert["dy_m"]) <= 0.015
     assert abs(pert["dyaw_deg"]) <= 4.0
     assert (pert["dx_m"], pert["dy_m"], pert["dyaw_deg"]) != (0.0, 0.0, 0.0)
+
+
+def test_preflight_dry_run_honors_run_on_segment_context() -> None:
+    from types import SimpleNamespace
+    import numpy as np
+
+    from robot_action_composer.preflight.dry_run import DryRun
+    from robot_action_composer.task_runtime.context import SegmentContext
+    from robot_action_composer.task_runtime.types import block_spec_from_mapping
+
+    model = SimpleNamespace(
+        nq=1,
+        lower=np.zeros(1),
+        upper=np.ones(1),
+        settings=OcsModelSettings(),
+        ee_pose_world=lambda _q, _base, _side: (np.zeros(3), np.eye(3)),
+    )
+    world = SimpleNamespace(
+        bodies={},
+        grippers={},
+        ee_tip={},
+        chassis_box=None,
+        robot_pose_fn=None,
+        T0=lambda _path: np.eye(4),
+        snapshot=lambda: {},
+    )
+    robot_cfg = SimpleNamespace(
+        base_link_entity_path="/World/base",
+        gripper_control_mode="target_command",
+        arm_controller="",
+        body_controller="",
+        head_controller="",
+    )
+    dry = DryRun(world=world, model=model, robot_cfg=robot_cfg, cfg=PreflightConfig(fast=True))
+    runtime = SimpleNamespace(
+        single_arm=SimpleNamespace(
+            common=SimpleNamespace(arm="left", gripper_open=1.0, gripper_closed=0.0)
+        ),
+        carry=None,
+        place=None,
+        handover=None,
+        drawer=None,
+        objects={},
+        active_object=None,
+        base_link_entity_path="/World/base",
+        frame_id="world",
+        nav_goal_profile=None,
+    )
+    queue = [
+        block_spec_from_mapping({"skill": "robot.fsm_command", "id": "only_first", "params": {"state": "HOLD"}, "run_on": "first"}),
+        block_spec_from_mapping({"skill": "robot.fsm_command", "id": "first_of_task", "params": {"state": "HOLD"}, "run_on": "first_of_task"}),
+        block_spec_from_mapping({"skill": "robot.fsm_command", "id": "always_run", "params": {"state": "OCS2"}}),
+    ]
+
+    seg0 = dry.run_segment(
+        task_entry={"task_key": "rotate_blade"},
+        scene="default",
+        runtime=runtime,
+        merged_queue=queue,
+        segment=SegmentContext(index=0, total=3, same_task_as_prev=False, same_task_as_next=False, mode="chain"),
+    )
+    seg1 = dry.run_segment(
+        task_entry={"task_key": "rotate_blade"},
+        scene="angle180",
+        runtime=runtime,
+        merged_queue=queue,
+        segment=SegmentContext(index=1, total=3, same_task_as_prev=False, same_task_as_next=True, mode="chain"),
+    )
+    seg2 = dry.run_segment(
+        task_entry={"task_key": "rotate_blade"},
+        scene="angle270",
+        runtime=runtime,
+        merged_queue=queue,
+        segment=SegmentContext(index=2, total=3, same_task_as_prev=True, same_task_as_next=False, mode="chain"),
+    )
+    assert [r.block for r in seg0.records] == ["only_first", "first_of_task", "always_run"]
+    assert [r.block for r in seg1.records] == ["first_of_task", "always_run"]
+    assert [r.block for r in seg2.records] == ["always_run"]
+
+
+def test_world_state_load_from_report_json_and_filter_active(tmp_path: Path) -> None:
+    report = {
+        "task_key": "rotate_blade",
+        "scene": "default",
+        "status": "PASS",
+        "world_state_start": {
+            "schema_version": WORLD_STATE_SCHEMA_VERSION,
+            "source": "live",
+            "bodies": [{"prim": "/World/blade", "position": [0.1, -1.0, 0.9], "orientation": [0, 0, 0, 1]}],
+        },
+        "world_state_end": {
+            "schema_version": WORLD_STATE_SCHEMA_VERSION,
+            "source": "live",
+            "bodies": [
+                {"prim": "/World/blade", "position": [0.28, -1.20, 0.75], "orientation": [0, 0, 0, 1]},
+                {"prim": "/World/table", "position": [0.06, -1.56, 0.70], "orientation": [0, 0, 0, 1]},
+            ],
+        },
+    }
+    rp = tmp_path / "report.json"
+    rp.write_text(json.dumps(report), encoding="utf-8")
+
+    st_end = load_world_state(rp)
+    assert st_end["bodies"][0]["position"] == [0.28, -1.20, 0.75]
+    assert st_end["source"] == "live"
+
+    st_start = load_world_state(rp, state_field="start")
+    assert st_start["bodies"][0]["position"] == [0.1, -1.0, 0.9]
+
+    # Verify runner restores ONLY active movable prim when loading a live snapshot containing static table
+    from types import SimpleNamespace
+    from robot_action_composer.sim_backend.base import use_sim_backend
+    from robot_action_composer.task_runtime.runner import _apply_restore_state_if_needed
+
+    sim = _FakeSimBackend()
+    runtime = SimpleNamespace(
+        active_object="blade",
+        objects={
+            "blade": {"object_prim_path": "/World/blade"},
+            "table": {"object_prim_path": "/World/table"},
+        },
+    )
+    with use_sim_backend(sim):
+        res = _apply_restore_state_if_needed(st_end, runtime=runtime, perturb_xy_m=0.01, perturb_seed=7)
+    assert res is not None
+    assert res["updated"] == 1
+    assert [b["prim"] for b in res["bodies"]] == ["/World/blade"]
+
+
+def test_p2_verify_summarize_aggregate_and_dry_run(tmp_path: Path) -> None:
+    from robot_action_composer.cli.verify_main import (
+        VERIFY_SCHEMA_VERSION,
+        aggregate_verify_trials,
+        main as verify_main,
+        summarize_trial,
+    )
+
+    rep_pass = {
+        "task_key": "rotate_blade",
+        "scene": "angle180",
+        "status": "PASS",
+        "checks": [
+            {"phase": "rotate_blade_90", "status": "PASS", "metrics": {"in_hand_slip_pos_m": 0.004, "in_hand_slip_ori_deg": 0.5}},
+        ],
+        "block_telemetry": [
+            {
+                "block": "place_on_cube",
+                "skill": "dual_arm.place",
+                "min_j67_margin_deg": 6.2,
+                "saturated_joints": [],
+                "base_travel_xy_m": 0.002,
+                "body_x_min_m": -0.02,
+                "body_x_max_m": 0.14,
+                "body_x_span_m": 0.16,
+                "body_back_lean_ever": False,
+            },
+        ],
+    }
+    rep_fail = {
+        "task_key": "rotate_blade",
+        "scene": "angle180",
+        "status": "FAIL",
+        "primary_failure_code": "ROTATION_GRIP_LOST",
+        "checks": [
+            {
+                "phase": "rotate_blade_90",
+                "status": "FAIL",
+                "failure_code": "ROTATION_GRIP_LOST",
+                "summary": "[left] grip lost",
+                "metrics": {"in_hand_slip_pos_m": 0.021, "in_hand_slip_ori_deg": 2.6},
+            },
+        ],
+        "block_telemetry": [
+            {
+                "block": "rotate_90",
+                "skill": "single_arm.move_relative",
+                "min_j67_margin_deg": 4.1,
+                "saturated_joints": ["left_joint6"],
+                "base_travel_xy_m": 0.001,
+                "body_x_min_m": -0.12,
+                "body_x_max_m": 0.10,
+                "body_x_span_m": 0.22,
+                "body_back_lean_ever": True,
+            },
+        ],
+    }
+
+    t1 = summarize_trial(trial_index=1, seed=0, returncode=0, duration_s=12.4, reports=[rep_pass])
+    t2 = summarize_trial(trial_index=2, seed=1, returncode=1, duration_s=10.8, reports=[rep_fail])
+    assert t1["status"] == "PASS"
+    assert t2["status"] == "FAIL"
+    assert t2["body_back_lean_blocks"] == ["rotate_blade[angle180].rotate_90"]
+
+    agg = aggregate_verify_trials([t1, t2], task_key="rotate_blade", scene="angle180", min_pass_rate=1.0)
+    assert agg["schema_version"] == VERIFY_SCHEMA_VERSION
+    assert agg["status"] == "FAIL"
+    assert agg["trials_passed"] == 1
+    assert agg["pass_rate"] == pytest.approx(0.5)
+    assert agg["metrics_summary"]["max_slip_pos_mm"] == pytest.approx(21.0)
+    assert agg["metrics_summary"]["min_j67_margin_deg"] == pytest.approx(4.1)
+    assert agg["metrics_summary"]["min_body_x_m"] == pytest.approx(-0.12)
+    assert agg["metrics_summary"]["saturated_joints_seen"] == ["left_joint6"]
+    assert agg["failure_counts"] == {"rotate_blade[angle180].rotate_blade_90:ROTATION_GRIP_LOST": 1}
+
+    # Dry-run CLI test with report.json as restore-state
+    rp = tmp_path / "prev_report.json"
+    rp.write_text(
+        json.dumps({"world_state_end": {"bodies": [{"prim": "/World/blade", "position": [0, 0, 1], "orientation": [0, 0, 0, 1]}]}}),
+        encoding="utf-8",
+    )
+    rc = verify_main([
+        "--workspace", str(tmp_path),
+        "--task-key", "rotate_blade",
+        "--scene", "angle180",
+        "--trials", "2",
+        "--restore-state", str(rp),
+        "--perturb-xy", "0.01",
+        "--perturb-yaw", "3.0",
+        "--dry-run-cmd",
+    ])
+    assert rc == 0

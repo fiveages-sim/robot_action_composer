@@ -226,6 +226,7 @@ class DryRun:
         self._stage = ""
         self._issue_keys: dict[tuple[str, str, str, str], Issue] = {}
         self._clear_acc: dict[str, float] = {}
+        self._prev_body_x: float | None = None
 
     # -------------------------------------------------------- robot prims
     def _robot_prim_T(self, path: str) -> np.ndarray | None:
@@ -250,10 +251,19 @@ class DryRun:
         return self._robot_prim_T(self.base_path) @ rel
 
     def tip_T(self, side: str) -> np.ndarray:
-        p, R = self.robot.ee_world(side)
-        T = _T(p, R)
         g = self.world.grippers.get(side)
-        return T @ g.tip_from_parent if g is not None else T
+        if g is None:
+            p, R = self.robot.ee_world(side)
+            return _T(p, R)
+        ee_tip_cfg = getattr(self.robot_cfg, "ee_tip", None) or {}
+        pair = ee_tip_cfg.get(side) if isinstance(ee_tip_cfg, dict) else None
+        raw_parent = str(getattr(pair, "parent_frame", "") or "").strip() if pair is not None else ""
+        if raw_parent:
+            pframe = raw_parent.replace("{arm}", side)
+            if self.robot.model.has_frame(pframe):
+                return self.robot.T_world_frame(pframe) @ g.tip_from_parent
+        p, R = self.robot.ee_world(side)
+        return _T(p, R) @ g.tip_from_parent
 
     # ------------------------------------------------------------ issues
     def _issue(
@@ -306,6 +316,26 @@ class DryRun:
                 self._issue("WARN", "WRIST_J67_LIMIT", f"joint67 octagon margin {res.min_j67_margin_deg:.1f}deg", res.min_j67_margin_deg)
             if res.joint_margin_deg < cfg.joint_warn_deg:
                 self._issue("WARN", "JOINT_LIMIT", f"joint margin {res.joint_margin_deg:.1f}deg: {'; '.join(res.tight_joints[:4])}", res.joint_margin_deg)
+            if res.body_x is not None:
+                if res.body_x < -0.06:
+                    self._issue(
+                        "WARN",
+                        "BODY_BACK_LEAN",
+                        f"torso leans backward body_x={res.body_x:+.3f}m (awkward posture / snap risk on mode switch)",
+                        res.body_x,
+                        subject="body",
+                    )
+                if self._prev_body_x is not None and abs(res.body_x - self._prev_body_x) > 0.16:
+                    delta_bx = res.body_x - self._prev_body_x
+                    self._issue(
+                        "WARN",
+                        "BODY_POSTURE_SNAP",
+                        f"torso jumps Δbody_x={delta_bx:+.3f}m ({self._prev_body_x:+.3f} -> {res.body_x:+.3f})",
+                        abs(delta_bx),
+                        lower_worse=False,
+                        subject="body",
+                    )
+                self._prev_body_x = float(res.body_x)
         q, base = self.robot.q, self.robot.base
         w = self.world
         # chassis
@@ -442,9 +472,10 @@ class DryRun:
             self._issue(sev, "GRASP_EMPTY", f"{side} gripper closes on nothing (no object between fingers)")
             return
         ax = g.gap_axis
+        ap = g.approach_axis
         center = 0.5 * (float(best_pts[:, ax].min()) + float(best_pts[:, ax].max()))
         thickness = float(best_pts[:, ax].max() - best_pts[:, ax].min())
-        engage = float(best_pts[:, 2].max() - best_pts[:, 2].min())
+        engage = float(best_pts[:, ap].max() - best_pts[:, ap].min())
         if abs(center) > self.cfg.grasp_center_warn:
             self._issue("WARN", "GRASP_OFF_CENTER", f"{side}: object centred {center * 1000:+.0f}mm off the finger mid-plane (closing will shove it)", abs(center), lower_worse=False)
         if thickness > 2.0 * g.open_half_gap * max(open_before, 0.05) - 0.002:
@@ -614,6 +645,23 @@ class DryRun:
                 T_o_new = _T(*given[s]) @ T_s_to_o
                 given[o] = (T_o_new[:3, 3], T_o_new[:3, :3])
                 coupled_follow = (s, o, T_s_to_o)
+            elif (
+                len(given) == 2
+                and "left" in self.attach
+                and "right" in self.attach
+                and self.attach["left"][0] == self.attach["right"][0]
+            ):
+                # Single shared rigid body moved by both arms (e.g. dual_arm.place object-aligned):
+                # keep exact rigid inter-hand arc during sweep interpolation only when target preserves
+                # the full relative transform T_l_to_r (so endpoint matches T_r1 identically).
+                T_l0, T_r0 = _T(*self.robot.ee_world("left")), _T(*self.robot.ee_world("right"))
+                T_l1, T_r1 = _T(*given["left"]), _T(*given["right"])
+                T_l_to_r = np.linalg.inv(T_l0) @ T_r0
+                T_r1_pred = T_l1 @ T_l_to_r
+                pos_diff = float(np.linalg.norm(T_r1_pred[:3, 3] - T_r1[:3, 3]))
+                ori_diff_deg = math.degrees(float(np.linalg.norm(log3(T_r1_pred[:3, :3] @ T_r1[:3, :3].T))))
+                if pos_diff < 0.002 and ori_diff_deg < 1.0:
+                    coupled_follow = ("left", "right", T_l_to_r)
             res = None
             if given:
                 targets = {s: given.get(s, self.robot.targets.get(s, self.robot.ee_world(s))) for s in ("left", "right")}
@@ -724,6 +772,7 @@ class DryRun:
             self._check_state(None)
         if not bool(params.get("skip_fsm_change", False)):
             self.robot.modes.fsm = "MOVEJ"
+        self._prev_body_x = None
         self.robot.sync_targets()
         self._record(None)
 
@@ -757,6 +806,7 @@ class DryRun:
             self.robot.base = np.array([goal[0] - back * heading[0], goal[1] - back * heading[1], goal[2]])
             self._update_held()
             self._check_state(None)
+        self._prev_body_x = None
         self.robot.sync_targets()
         self._record(None)
 
@@ -770,6 +820,7 @@ class DryRun:
         merged_queue: Sequence[Any],
         judge_rules: Sequence[Any] = (),
         judge_eval: Callable[..., list[dict[str, Any]]] | None = None,
+        segment: Any = None,
     ) -> SegmentResult:
         from robot_action_composer.sim_backend.base import use_sim_backend  # noqa: PLC0415
         from robot_action_composer.task_runtime.registry import get_skill  # noqa: PLC0415
@@ -801,6 +852,7 @@ class DryRun:
                     use_stamped=bool(task_entry.get("use_stamped", True)),
                     task_key=task_key,
                     scene=scene,
+                    segment=segment,
                 )
             specs = [b if isinstance(b, (BlockSpec, ParallelSpec)) else block_spec_from_mapping(b) for b in merged_queue]
             flat: list[BlockSpec] = []

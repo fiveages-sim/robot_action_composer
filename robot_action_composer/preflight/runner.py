@@ -242,7 +242,10 @@ def run_preflight(
         f"{len(world.visual_points)} visual surface samples"
     )
     report.notes.extend(n for n in world.notes if "AABB" not in n)
+    from robot_action_composer.task_runtime.context import SegmentContext  # noqa: PLC0415
+
     allowed = _merged_queue_allowed_keys()
+    seg_mode = "chain" if is_chain_task(task_entry) else ("batch" if scene_name == "__all__" else "single")
     for idx, (tkey, sname) in enumerate(seg_list):
         entry = tasks[tkey]
         if scene_name == "__all__" and idx > 0:
@@ -251,6 +254,13 @@ def run_preflight(
         runtime, merged_queue = _build_runtime_for_scene(task_entry=entry, scene=sname, allowed=allowed)
         judge_spec = resolve_task_judge_spec(entry, scene=sname)
         evaluator = make_judge_evaluator(runtime.objects, runtime.active_object) if judge_spec.enabled else None
+        seg_ctx = SegmentContext(
+            index=idx,
+            total=len(seg_list),
+            same_task_as_prev=(idx > 0 and seg_list[idx - 1][0] == tkey),
+            same_task_as_next=(idx + 1 < len(seg_list) and seg_list[idx + 1][0] == tkey),
+            mode=seg_mode,
+        )
         seg = dry.run_segment(
             task_entry=entry,
             scene=sname,
@@ -258,6 +268,7 @@ def run_preflight(
             merged_queue=merged_queue,
             judge_rules=judge_spec.rules if judge_spec.enabled else (),
             judge_eval=evaluator,
+            segment=seg_ctx,
         )
         report.segments.append(seg)
     report.elapsed_s = time.monotonic() - t0

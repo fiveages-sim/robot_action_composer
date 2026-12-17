@@ -567,6 +567,12 @@ class _BlockMonitor:
         self.j67_saturated_ever = False
         self.gripper_stalled_interlock_ever = False
         self.fsm_in_hold_samples = 0
+        self.body_x_start: float | None = None
+        self.body_x_end: float | None = None
+        self.body_x_min: float | None = None
+        self.body_x_max: float | None = None
+        self.body_pitch_min_deg: float | None = None
+        self.body_pitch_max_deg: float | None = None
 
     def _ingest(self, snap: Mapping[str, Any]) -> None:
         with self._lock:
@@ -594,6 +600,25 @@ class _BlockMonitor:
                 self.gripper_stalled_interlock_ever = True
             if snap.get("fsm_in_hold") is True:
                 self.fsm_in_hold_samples += 1
+            bp = snap.get("body_pose")
+            if isinstance(bp, Mapping):
+                bx = bp.get("x_m")
+                if isinstance(bx, (int, float)) and math.isfinite(bx):
+                    bx_f = float(bx)
+                    if self.body_x_start is None:
+                        self.body_x_start = bx_f
+                    self.body_x_end = bx_f
+                    if self.body_x_min is None or bx_f < self.body_x_min:
+                        self.body_x_min = bx_f
+                    if self.body_x_max is None or bx_f > self.body_x_max:
+                        self.body_x_max = bx_f
+                bpd = bp.get("pitch_deg")
+                if isinstance(bpd, (int, float)) and math.isfinite(bpd):
+                    bp_f = float(bpd)
+                    if self.body_pitch_min_deg is None or bp_f < self.body_pitch_min_deg:
+                        self.body_pitch_min_deg = bp_f
+                    if self.body_pitch_max_deg is None or bp_f > self.body_pitch_max_deg:
+                        self.body_pitch_max_deg = bp_f
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -646,6 +671,15 @@ class _BlockMonitor:
                 "gripper_stalled_interlock_ever": self.gripper_stalled_interlock_ever,
                 "fsm_in_hold_samples": self.fsm_in_hold_samples,
             }
+            if self.body_x_min is not None and self.body_x_max is not None:
+                out["body_x_start_m"] = round(self.body_x_start, 4) if self.body_x_start is not None else None
+                out["body_x_end_m"] = round(self.body_x_end, 4) if self.body_x_end is not None else None
+                out["body_x_min_m"] = round(self.body_x_min, 4)
+                out["body_x_max_m"] = round(self.body_x_max, 4)
+                out["body_x_span_m"] = round(self.body_x_max - self.body_x_min, 4)
+                out["body_back_lean_ever"] = bool(self.body_x_min < -0.05)
+            if self.body_pitch_min_deg is not None and self.body_pitch_max_deg is not None:
+                out["body_pitch_span_deg"] = round(self.body_pitch_max_deg - self.body_pitch_min_deg, 2)
         if self._base_start is not None:
             bp, bq = self._base_start
             out["base_start_xy_yaw"] = [round(bp[0], 4), round(bp[1], 4), round(_yaw_from_quat_xyzw(bq), 4)]

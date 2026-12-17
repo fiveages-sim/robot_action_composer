@@ -1057,6 +1057,7 @@ def _assemble_bimanual_carry_stages(
                 gripper=gripper_closed,
             ),
             wait_gripper_settle=True,
+            skip_arrival_check=True,
         ),
     )
     idx = si + 1
@@ -1140,7 +1141,7 @@ def build_bimanual_carry_sequence_from_handles(
         pl_app=pl_app,
         pr_app=pr_app,
         has_prepare=has_prepare,
-        emit_forward=has_prepare or abs(merge_d) > 1e-12,
+        emit_forward=abs(merge_d) > 1e-12,
         carry_left_orientation=carry_left_orientation,
         carry_right_orientation=carry_right_orientation,
         ee_pregrasp_lift_offset=ee_pregrasp_lift_offset,
