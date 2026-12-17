@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -140,7 +141,10 @@ class FakeInterface:
     def lookup_transform(self, target_frame: str, source_frame: str, timeout: float = 1.0) -> Any:
         del timeout
         T = np.linalg.inv(self.robot.T_world_frame(target_frame)) @ self.robot.T_world_frame(source_frame)
-        return make_pose(T[:3, 3], T[:3, :3])
+        p = make_pose(T[:3, 3], T[:3, :3])
+        return SimpleNamespace(
+            transform=SimpleNamespace(translation=p.position, rotation=p.orientation)
+        )
 
     def convert_ee_frame_pose(
         self,

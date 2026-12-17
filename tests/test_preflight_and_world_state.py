@@ -442,3 +442,45 @@ def test_p2_verify_summarize_aggregate_and_dry_run(tmp_path: Path) -> None:
         "--dry-run-cmd",
     ])
     assert rc == 0
+
+
+def test_probe_sample_body_pose_transforms_world_to_base_footprint() -> None:
+    from types import SimpleNamespace
+    from robot_action_composer.task_runtime.stream.probes import DeterministicProbeCollector
+
+    def _pose(x: float, y: float, z: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            position=SimpleNamespace(x=x, y=y, z=z),
+            orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+        )
+
+    # Case 1: world frame transformed cleanly to base_footprint
+    iface_tf = SimpleNamespace(
+        body_current_pose_frame_id="world",
+        get_body_current_pose=lambda: _pose(-0.45, -0.60, 0.95),
+        transform_pose=lambda pose, src, dst, timeout=0.05: _pose(0.12, 0.0, 0.95)
+        if (src == "world" and dst == "base_footprint")
+        else None,
+    )
+    probe_tf = DeterministicProbeCollector(interface=iface_tf)
+    bp = probe_tf._sample_body_pose()
+    assert bp is not None
+    assert bp["frame_id"] == "base_footprint"
+    assert bp["x_m"] == pytest.approx(0.12)
+
+    # Case 2: world frame without TF must not misreport world X as torso back-lean
+    iface_no_tf = SimpleNamespace(
+        body_current_pose_frame_id="world",
+        get_body_current_pose=lambda: _pose(-0.45, -0.60, 0.95),
+        transform_pose=lambda pose, src, dst, timeout=0.05: None,
+    )
+    assert DeterministicProbeCollector(interface=iface_no_tf)._sample_body_pose() is None
+
+    # Case 3: base_footprint frame used directly
+    iface_base = SimpleNamespace(
+        body_current_pose_frame_id="base_footprint",
+        get_body_current_pose=lambda: _pose(-0.08, 0.0, 0.92),
+    )
+    bp_base = DeterministicProbeCollector(interface=iface_base)._sample_body_pose()
+    assert bp_base is not None
+    assert bp_base["x_m"] == pytest.approx(-0.08)

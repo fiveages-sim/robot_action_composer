@@ -326,13 +326,74 @@ def stages_in_command_ee_frame(
     return rewritten
 
 
+def _compose_pose_delta(
+    base_pose: Pose,
+    delta_xyz: tuple[float, float, float],
+    delta_xyzw: tuple[float, float, float, float],
+) -> Pose:
+    base_q = pose_quat_xyzw(base_pose)
+    offset = rotate_vector_by_quat(delta_xyz, base_q)
+    out_q = quat_normalize(quat_multiply(base_q, delta_xyzw))
+    out = Pose()
+    out.position.x = float(base_pose.position.x) + offset[0]
+    out.position.y = float(base_pose.position.y) + offset[1]
+    out.position.z = float(base_pose.position.z) + offset[2]
+    out.orientation.x = out_q[0]
+    out.orientation.y = out_q[1]
+    out.orientation.z = out_q[2]
+    out.orientation.w = out_q[3]
+    return out
+
+
 def feedback_pose_as_eef(
     ctx: Any,
     tcp_pose: Pose,
     arm_side: ArmSide,
     timeout: float,
 ) -> Pose | None:
-    """运控反馈按 tcp 解；若配置了 eef/tcp，用 live TF 得到夹指系位姿。无配置则 ``None``。"""
+    """运控反馈按 command frame 解；转换为目标末端系（``ee_tip`` 或 ``ee_target_frame``）位姿。
+
+    与 :func:`stages_in_command_ee_frame` 严格互逆：
+    - 若配置了 ``ee_tip``：先按 live TF ``ee_command_frame`` → ``ee_tip.parent_frame``（若不同），
+      再按 USD ``T_parent_tip`` 得到 ``ee_tip`` 位姿。
+    - 否则若配置了 ``ee_target_frame``：按 live TF ``ee_command_frame`` → ``ee_target_frame``。
+    - 均未配置时返回 ``None``。
+    """
+    pair = resolve_ee_tip_pair(ctx, arm_side.value)
+    if pair is not None:
+        pose = tcp_pose
+        hop = resolve_ee_tip_to_command_frames(ctx, arm_side.value, None)
+        if hop is not None:
+            parent_frame, command_frame = hop
+            lookup = getattr(ctx.interface, "lookup_transform", None)
+            if lookup is None:
+                raise RuntimeError("placement: held eef/tcp diagnostics need lookup_transform")
+            parent_in_cmd = lookup(command_frame, parent_frame, timeout=timeout)
+            if parent_in_cmd is None:
+                raise RuntimeError(
+                    f"placement: TF {command_frame!r} -> {parent_frame!r} failed"
+                )
+            tr = parent_in_cmd.transform.translation
+            rt = parent_in_cmd.transform.rotation
+            pose = _compose_pose_delta(
+                pose,
+                (float(tr.x), float(tr.y), float(tr.z)),
+                (float(rt.x), float(rt.y), float(rt.z), float(rt.w)),
+            )
+        cache = getattr(ctx, "ee_tip_pose_cache", None)
+        if cache is None:
+            cache = {}
+            try:
+                ctx.ee_tip_pose_cache = cache
+            except Exception:
+                pass
+        tip_xyz, tip_xyzw = resolve_prim_relative_pose(
+            pair.parent_prim,
+            pair.tip_prim,
+            cache=cache,
+        )
+        return _compose_pose_delta(pose, tip_xyz, tip_xyzw)
+
     resolved = resolve_ee_frames(ctx, arm_side.value, None, None)
     if resolved is None:
         return None
@@ -347,20 +408,8 @@ def feedback_pose_as_eef(
         )
     translation = eef_in_tcp.transform.translation
     rotation = eef_in_tcp.transform.rotation
-    tcp_q = pose_quat_xyzw(tcp_pose)
-    offset = rotate_vector_by_quat(
-        (translation.x, translation.y, translation.z),
-        tcp_q,
+    return _compose_pose_delta(
+        tcp_pose,
+        (float(translation.x), float(translation.y), float(translation.z)),
+        (float(rotation.x), float(rotation.y), float(rotation.z), float(rotation.w)),
     )
-    eef_q = quat_normalize(
-        quat_multiply(tcp_q, (rotation.x, rotation.y, rotation.z, rotation.w))
-    )
-    out = Pose()
-    out.position.x = float(tcp_pose.position.x) + offset[0]
-    out.position.y = float(tcp_pose.position.y) + offset[1]
-    out.position.z = float(tcp_pose.position.z) + offset[2]
-    out.orientation.x = eef_q[0]
-    out.orientation.y = eef_q[1]
-    out.orientation.z = eef_q[2]
-    out.orientation.w = eef_q[3]
-    return out

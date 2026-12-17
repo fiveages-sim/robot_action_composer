@@ -1199,8 +1199,8 @@ def _execute_world_nav_through_poses(
     return [], _default_meta(ctx)
 
 
-_NAV_QUICK_REJECT_MAX_ATTEMPTS = 12
-_NAV_QUICK_REJECT_MAX_ELAPSED_S = 1.5
+_NAV_QUICK_REJECT_MAX_ATTEMPTS = 60
+_NAV_QUICK_REJECT_MAX_ELAPSED_S = 3.5
 _NAV_QUICK_REJECT_RETRY_SLEEP_S = 0.25
 
 
