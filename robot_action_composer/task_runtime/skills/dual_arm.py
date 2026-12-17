@@ -2025,8 +2025,10 @@ def _resolve_parallel_place_arm_plan(
     q_t = quat_normalize(pose_quat_xyzw(target_pose))
     clearance_raw = arm_params.get("place_clearance", shared_params.get("place_clearance", 0.0))
     clearance = float(0.0 if clearance_raw is None else clearance_raw)
-    clr_vec = rotate_vector_by_quat((0.0, 0.0, clearance), q_t)
-    p_seat = (p_t[0] + clr_vec[0], p_t[1] + clr_vec[1], p_t[2] + clr_vec[2])
+    place_local = _parallel_place_vec3(arm_params, shared_params, "place_offset", (0.0, 0.0, 0.0))
+    seat_local = (place_local[0], place_local[1], place_local[2] + clearance)
+    seat_vec = rotate_vector_by_quat(seat_local, q_t)
+    p_seat = (p_t[0] + seat_vec[0], p_t[1] + seat_vec[1], p_t[2] + seat_vec[2])
 
     if align_mode == "full":
         q_delta = quat_normalize(quat_multiply(q_t, quat_conjugate(q_h)))
@@ -2050,9 +2052,23 @@ def _resolve_parallel_place_arm_plan(
     prep_delta = rotate_vector_by_quat(prep_local, q_t)
     p_ee_prepare = (p_ee_seat[0] + prep_delta[0], p_ee_seat[1] + prep_delta[1], p_ee_seat[2] + prep_delta[2])
 
+    post_rel_local = _parallel_place_vec3(
+        arm_params, shared_params, "post_release_offset", (0.0, 0.0, 0.0)
+    )
+    post_rel_delta = rotate_vector_by_quat(post_rel_local, q_t)
+    p_ee_post_release = (
+        p_ee_seat[0] + post_rel_delta[0],
+        p_ee_seat[1] + post_rel_delta[1],
+        p_ee_seat[2] + post_rel_delta[2],
+    )
+
     spread_local = _resolve_parallel_place_arm_spread(arm_params, shared_params, is_left=is_left)
     spread_delta = rotate_vector_by_quat(spread_local, q_t)
-    p_ee_spread = (p_ee_seat[0] + spread_delta[0], p_ee_seat[1] + spread_delta[1], p_ee_seat[2] + spread_delta[2])
+    p_ee_spread = (
+        p_ee_post_release[0] + spread_delta[0],
+        p_ee_post_release[1] + spread_delta[1],
+        p_ee_post_release[2] + spread_delta[2],
+    )
 
     retreat_delta = _resolve_parallel_place_arm_retreat_in_motion(arm_params, shared_params, q_target=q_t)
     p_ee_retreat = (
@@ -2073,11 +2089,13 @@ def _resolve_parallel_place_arm_plan(
     )
     return {
         "has_prepare": _is_nonzero_vec3(prep_delta),
+        "has_post_release": _is_nonzero_vec3(post_rel_delta),
         "has_spread": _is_nonzero_vec3(spread_delta),
         "has_retreat": _is_nonzero_vec3(retreat_delta),
         "prepare": _pose_with_xyz_quat(p_ee_prepare, q_ee_seat),
         "seat": _pose_with_xyz_quat(p_ee_seat, q_ee_seat),
         "release": _pose_with_xyz_quat(p_ee_seat, q_ee_seat),
+        "post_release": _pose_with_xyz_quat(p_ee_post_release, q_ee_seat),
         "spread": _pose_with_xyz_quat(p_ee_spread, q_ee_seat),
         "retreat": _pose_with_xyz_quat(p_ee_retreat, q_ee_seat),
     }
@@ -2192,6 +2210,19 @@ def skill_parallel_place(
             body_frame_id=body_frame_id,
         )
     )
+    if left_plan["has_post_release"] or right_plan["has_post_release"]:
+        stages.append(
+            StageTarget(
+                name="ParallelPlace-3b-PostRelease",
+                left=ArmTarget(pose=left_plan["post_release"], gripper=gripper_open),
+                right=ArmTarget(pose=right_plan["post_release"], gripper=gripper_open),
+                frame_id=motion_frame,
+                skip_gripper_command=True,
+                wait_gripper_settle=False,
+                body_pose=body_pose,
+                body_frame_id=body_frame_id,
+            )
+        )
     if left_plan["has_spread"] or right_plan["has_spread"]:
         stages.append(
             StageTarget(

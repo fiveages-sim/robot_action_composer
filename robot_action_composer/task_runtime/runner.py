@@ -663,18 +663,111 @@ def _prepare_task_judge_hooks(
     return judge, _composed_pre, _composed_post
 
 
-def _finalize_task_judge(judge: Any | None, judge_spec: Any | None) -> None:
+def _finalize_task_judge(
+    judge: Any | None,
+    judge_spec: Any | None,
+    *,
+    diag_dir: Path | str | None = None,
+) -> None:
     if judge is None:
         return
+    from robot_action_composer.task_runtime.judge import default_diag_report_path
+
     report = judge.finalize()
     print(report.format_summary())
     report_path = getattr(judge_spec, "report_path", None)
+    if not report_path and bool(getattr(judge_spec, "auto_diag_report", True)):
+        eff_diag = getattr(judge_spec, "diag_dir", None) or diag_dir
+        if eff_diag:
+            report_path = str(
+                default_diag_report_path(
+                    eff_diag,
+                    task_key=report.task_key,
+                    scene=report.scene,
+                )
+            )
     if report_path:
         try:
             report.write_json(report_path)
             print(f"[Judge] Report written: {report_path}")
         except Exception as exc:  # noqa: BLE001
             log_warn(f"[Judge] Failed to write report {report_path}: {exc}")
+
+
+def _apply_restore_state_if_needed(
+    restore_state: Mapping[str, Any] | None,
+    *,
+    perturb_xy_m: float = 0.0,
+    perturb_yaw_deg: float = 0.0,
+    perturb_seed: int | None = None,
+) -> dict[str, Any] | None:
+    if not restore_state:
+        return None
+    from robot_action_composer.sim_backend.base import get_sim_backend
+    from robot_action_composer.task_runtime.world_state import apply_world_state
+
+    res = apply_world_state(
+        get_sim_backend(),
+        restore_state,
+        perturb_xy_m=perturb_xy_m,
+        perturb_yaw_deg=perturb_yaw_deg,
+        perturb_seed=perturb_seed,
+    )
+    parts = []
+    for p in res.get("perturbations") or ():
+        short = str(p.get("prim") or "").rsplit("/", 1)[-1]
+        parts.append(
+            f"{short}(dx={p.get('dx_m', 0.0):+.3f}m,dy={p.get('dy_m', 0.0):+.3f}m,dyaw={p.get('dyaw_deg', 0.0):+.1f}deg)"
+        )
+    print(f"[WorldState] Restored {res.get('updated', 0)} body pose(s): {', '.join(parts) or 'none'}")
+    return res
+
+
+def _capture_runtime_world_state(
+    *,
+    runtime: MergedQueueConfig,
+    robot_cfg: Any,
+    task_key: str,
+    scene: str,
+) -> dict[str, Any] | None:
+    try:
+        from robot_action_composer.sim_backend.base import get_sim_backend
+        from robot_action_composer.task_runtime.world_state import (
+            capture_world_state,
+            collect_task_body_prims,
+        )
+
+        prims = collect_task_body_prims(
+            objects=getattr(runtime, "objects", None),
+            active_object=getattr(runtime, "active_object", None),
+        )
+        base_prim = effective_base_link_entity_path(robot_cfg=robot_cfg, runtime=runtime)
+        if not prims and not base_prim:
+            return None
+        return capture_world_state(
+            get_sim_backend(),
+            body_prims=prims,
+            base_prim=base_prim,
+            task_key=task_key,
+            scene=scene,
+        )
+    except Exception:
+        return None
+
+
+def _save_world_state_if_needed(
+    save_state_path: Path | str | None,
+    state: Mapping[str, Any] | None,
+) -> None:
+    if not save_state_path or not state:
+        return
+    try:
+        from robot_action_composer.task_runtime.world_state import save_world_state
+
+        out = save_world_state(save_state_path, state)
+        print(f"[WorldState] Saved: {out}")
+    except Exception as exc:  # noqa: BLE001
+        log_warn(f"[WorldState] Failed to save {save_state_path}: {exc}")
 
 
 def run_task_queue(
@@ -695,6 +788,12 @@ def run_task_queue(
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
     ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
     judge_spec: Any | None = None,
+    diag_dir: Path | str | None = None,
+    restore_state: Mapping[str, Any] | None = None,
+    save_state_path: Path | str | None = None,
+    perturb_xy_m: float = 0.0,
+    perturb_yaw_deg: float = 0.0,
+    perturb_seed: int | None = None,
     pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
@@ -732,6 +831,13 @@ def run_task_queue(
             # Isaac GT odom TF can lag PhysX after STOP→PLAY; nav goals need map←base.
             _wait_nav_tf_ready(interface, sim_time=sim_time)
 
+        _apply_restore_state_if_needed(
+            restore_state,
+            perturb_xy_m=perturb_xy_m,
+            perturb_yaw_deg=perturb_yaw_deg,
+            perturb_seed=perturb_seed,
+        )
+
         ctx = build_queue_runtime_context(
             interface=interface,
             robot_cfg=robot_cfg,
@@ -757,6 +863,12 @@ def run_task_queue(
             pre_block_hook=pre_block_hook,
             post_block_hook=post_block_hook,
         )
+        if task_judge is not None:
+            task_judge.set_world_state_start(
+                _capture_runtime_world_state(
+                    runtime=runtime, robot_cfg=robot_cfg, task_key=task_key, scene=scene
+                )
+            )
 
         for idx, spec in enumerate(specs):
             lbl = f"block {idx + 1}/{len(specs)}"
@@ -790,13 +902,25 @@ def run_task_queue(
         interface.send_fsm_command(FSM_HOLD)
         print("[OK] Task queue completed")
     except Exception as err:
+        if task_judge is not None:
+            task_judge.record_execution_error(err)
         import traceback
 
         traceback.print_exc()
         print(f"[ERROR] Task queue failed: {err}")
         raise
     finally:
-        _finalize_task_judge(task_judge, judge_spec)
+        end_state = (
+            _capture_runtime_world_state(
+                runtime=runtime, robot_cfg=robot_cfg, task_key=task_key, scene=scene
+            )
+            if (task_judge is not None or save_state_path)
+            else None
+        )
+        if task_judge is not None and end_state is not None:
+            task_judge.set_world_state_end(end_state)
+        _save_world_state_if_needed(save_state_path, end_state)
+        _finalize_task_judge(task_judge, judge_spec, diag_dir=diag_dir)
         sim_time.shutdown()
         if robot_connected:
             interface.disconnect()
@@ -825,6 +949,12 @@ def run_task_queue_on_connected_interface(
     ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
     hold_on_finish: bool = True,
     judge_spec: Any | None = None,
+    diag_dir: Path | str | None = None,
+    restore_state: Mapping[str, Any] | None = None,
+    save_state_path: Path | str | None = None,
+    perturb_xy_m: float = 0.0,
+    perturb_yaw_deg: float = 0.0,
+    perturb_seed: int | None = None,
     pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
 ) -> None:
@@ -838,6 +968,13 @@ def run_task_queue_on_connected_interface(
     if reset_env:
         reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
         _wait_nav_tf_ready(interface, sim_time=sim_time)
+
+    _apply_restore_state_if_needed(
+        restore_state,
+        perturb_xy_m=perturb_xy_m,
+        perturb_yaw_deg=perturb_yaw_deg,
+        perturb_seed=perturb_seed,
+    )
 
     ctx = build_queue_runtime_context(
         interface=interface,
@@ -864,6 +1001,12 @@ def run_task_queue_on_connected_interface(
         pre_block_hook=pre_block_hook,
         post_block_hook=post_block_hook,
     )
+    if task_judge is not None:
+        task_judge.set_world_state_start(
+            _capture_runtime_world_state(
+                runtime=runtime, robot_cfg=robot_cfg, task_key=task_key, scene=scene
+            )
+        )
 
     try:
         for idx, spec in enumerate(specs):
@@ -898,8 +1041,22 @@ def run_task_queue_on_connected_interface(
         if hold_on_finish:
             interface.send_fsm_command(FSM_HOLD)
         print("[OK] Task queue completed")
+    except Exception as err:
+        if task_judge is not None:
+            task_judge.record_execution_error(err)
+        raise
     finally:
-        _finalize_task_judge(task_judge, judge_spec)
+        end_state = (
+            _capture_runtime_world_state(
+                runtime=runtime, robot_cfg=robot_cfg, task_key=task_key, scene=scene
+            )
+            if (task_judge is not None or save_state_path)
+            else None
+        )
+        if task_judge is not None and end_state is not None:
+            task_judge.set_world_state_end(end_state)
+        _save_world_state_if_needed(save_state_path, end_state)
+        _finalize_task_judge(task_judge, judge_spec, diag_dir=diag_dir)
 
 
 def _format_interactive_block_prompt(spec: QueueBlock, lbl: str) -> str:

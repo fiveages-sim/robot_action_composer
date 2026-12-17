@@ -23,6 +23,11 @@ class ProbeThresholds:
     drag_vel_min_mps: float = 0.015
     drag_vel_cos_min: float = 0.65
     gripper_link_substrings: tuple[str, ...] = ("gripper", "finger", "pad")
+    j6_limit_deg: float = 58.0
+    j7_limit_deg: float = 78.0
+    j67_diag_limit_deg: float = 110.5
+    j67_slope: float = 1.025
+    j67_margin_warn_deg: float = 3.0
 
 
 def _opt_float(raw: Any) -> float | None:
@@ -240,6 +245,39 @@ class DeterministicProbeCollector:
             ):
                 saturated.append(jname)
         return saturated
+
+    def _sample_j67_margins(self) -> tuple[dict[str, float], float | None, bool]:
+        """Compute wrist J6/J7 octagon coupling margins (deg) when *_joint6/7 exist."""
+        if self._interface is None:
+            return {}, None, False
+        names, positions, _vels, _effs = _joint_state_arrays(
+            getattr(self._interface, "latest_joint_state", None)
+        )
+        by_name: dict[str, float] = {}
+        for idx, jname in enumerate(names):
+            if idx >= len(positions):
+                continue
+            val = _opt_float(positions[idx])
+            if val is not None:
+                by_name[jname.lower()] = val
+        margins: dict[str, float] = {}
+        for side in ("left", "right"):
+            j6_rad = by_name.get(f"{side}_joint6")
+            j7_rad = by_name.get(f"{side}_joint7")
+            if j6_rad is None or j7_rad is None:
+                continue
+            a6 = abs(math.degrees(j6_rad))
+            a7 = abs(math.degrees(j7_rad))
+            margin = min(
+                self._th.j6_limit_deg - a6,
+                self._th.j7_limit_deg - a7,
+                self._th.j67_diag_limit_deg - (self._th.j67_slope * a6 + a7),
+            )
+            margins[side] = round(margin, 2)
+        if not margins:
+            return {}, None, False
+        min_margin = min(margins.values())
+        return margins, min_margin, bool(min_margin <= self._th.j67_margin_warn_deg)
 
     def _sample_fsm_and_wbc(self) -> dict[str, Any]:
         if self._interface is None:
@@ -489,18 +527,13 @@ class DeterministicProbeCollector:
 
         return out
 
-    def sample(
-        self,
-        *,
-        target_prim: str | None = None,
-        step_context: str = "",
-    ) -> dict[str, Any]:
-        """Collect structured telemetry evidence from ROS 2 interface and SimBackend."""
+    def sample_fast(self, *, step_context: str = "") -> dict[str, Any]:
+        """In-memory ROS telemetry snapshot (zero sim service RPCs; safe for high-rate loops)."""
         ee = self._sample_ee_errors()
         sat = self._sample_joint_saturation()
+        j67_margins, min_j67, j67_sat = self._sample_j67_margins()
         fsm_wbc = self._sample_fsm_and_wbc()
         grippers = self._sample_grippers()
-        sim_phys = self._sample_sim_physics(target_prim)
 
         stalled_interlock = any(
             bool(g.get("stalled_interlock")) for g in grippers.values()
@@ -511,12 +544,26 @@ class DeterministicProbeCollector:
             "ee_orient_error_rad": ee.get("ee_orient_error_rad"),
             "ee_errors": ee,
             "saturated_joints": sat,
+            "j67_margins_deg": j67_margins,
+            "min_j67_margin_deg": min_j67,
+            "j67_saturated": j67_sat,
             "fsm_state": fsm_wbc.get("fsm_state"),
             "fsm_in_hold": fsm_wbc.get("fsm_in_hold"),
             "wbc_state": fsm_wbc.get("wbc_state"),
             "grippers": grippers,
             "gripper_stalled_interlock": stalled_interlock,
-            "gripper_contact_active": sim_phys.get("gripper_contact_active"),
-            "velocity_coupled_drag": bool(sim_phys.get("velocity_coupled_drag", False)),
-            "sim_physics": sim_phys,
         }
+
+    def sample(
+        self,
+        *,
+        target_prim: str | None = None,
+        step_context: str = "",
+    ) -> dict[str, Any]:
+        """Collect structured telemetry evidence from ROS 2 interface and SimBackend."""
+        base = self.sample_fast(step_context=step_context)
+        sim_phys = self._sample_sim_physics(target_prim)
+        base["gripper_contact_active"] = sim_phys.get("gripper_contact_active")
+        base["velocity_coupled_drag"] = bool(sim_phys.get("velocity_coupled_drag", False))
+        base["sim_physics"] = sim_phys
+        return base

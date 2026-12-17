@@ -239,6 +239,13 @@ def skill_navigate_to_object(
             负值表示机器人在物体 -X 方向（从 X 前方接近）。
         approach_offset_y (float, 可选): 导航目标相对物体世界 Y 的偏移（米），默认 0.0。
         yaw (float, 可选): 机器人到达时的朝向（弧度），默认 0.0。
+        via_offsets (list, 可选): 途径点列表（相对物体世界坐标 ``[dx, dy]`` 或 ``[dx, dy, yaw]``，
+            缺省 ``yaw`` 沿用终点 ``yaw``）。
+        via_world_waypoints (list, 可选): 途径点列表（世界坐标 ``[x, y]`` 或 ``[x, y, yaw]``，
+            缺省 ``yaw`` 沿用终点 ``yaw``）；在 ``via_offsets`` 之后追加。
+        via_mode (str, 可选): 有途径点时的执行模式：
+            - ``"waypoints"``（默认）：逐个经过每个途径点并等待位置与朝向收敛（适合先原地转向再直行）。
+            - ``"through"`` / ``"through_poses"``：一次发送给 Nav2 ``NavigateThroughPoses`` 连续通过。
         frame_id (str, 可选): TF 帧，默认 ``"map"``。
         timeout (float, 可选): 最大等待时间（秒），默认 60.0。
         poll_period (float, 可选): 轮询间隔（秒），默认 0.1。
@@ -261,7 +268,11 @@ def skill_navigate_to_object(
     frame_id = str(params.get("frame_id", "map")).strip() or "map"
     timeout = float(params.get("timeout", 60.0))
     poll_period = float(params.get("poll_period", 0.1))
-    lateral_offset_m = float(params.get("lateral_offset_m", 0.0) or 0.0)
+    via_mode = str(params.get("via_mode", "waypoints") or "waypoints").strip().lower()
+    if via_mode not in ("waypoints", "through", "through_poses"):
+        raise ValueError(
+            f"nav.navigate_to_object via_mode must be 'waypoints', 'through', or 'through_poses', got {via_mode!r}"
+        )
 
     # Object pose is always resolved in world/map (Isaac GT: map≡world).
     obj_pose = resolve_nav_object_pose_for_task(
@@ -275,19 +286,81 @@ def skill_navigate_to_object(
     nav_x = obj_x + offset_x
     nav_y = obj_y + offset_y
 
-    return _execute_world_nav(
-        ctx,
-        nav_x=nav_x,
-        nav_y=nav_y,
-        yaw=yaw,
-        frame_id=frame_id,
-        timeout=timeout,
-        poll_period=poll_period,
-        label="nav.navigate_to_object",
-        log_context=(
-            f"Object world=({obj_x:.3f}, {obj_y:.3f}, {obj_z:.3f})"
-        ),
-    )
+    via_poses: list[tuple[float, float, float]] = []
+    via_offsets_raw = params.get("via_offsets")
+    if via_offsets_raw is not None:
+        if not isinstance(via_offsets_raw, (list, tuple)):
+            raise ValueError(
+                f"nav.navigate_to_object via_offsets must be a list of [dx, dy(, yaw)], got {via_offsets_raw!r}"
+            )
+        for vi, wp in enumerate(via_offsets_raw):
+            if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+                raise ValueError(
+                    f"nav.navigate_to_object via_offsets[{vi}] must be [dx, dy] or [dx, dy, yaw], got {wp!r}"
+                )
+            vx = obj_x + float(wp[0])
+            vy = obj_y + float(wp[1])
+            vyaw = float(wp[2]) if len(wp) >= 3 else yaw
+            via_poses.append((vx, vy, vyaw))
+
+    via_world_raw = params.get("via_world_waypoints")
+    if via_world_raw is not None:
+        if not isinstance(via_world_raw, (list, tuple)):
+            raise ValueError(
+                f"nav.navigate_to_object via_world_waypoints must be a list of [x, y(, yaw)], got {via_world_raw!r}"
+            )
+        for vi, wp in enumerate(via_world_raw):
+            if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+                raise ValueError(
+                    f"nav.navigate_to_object via_world_waypoints[{vi}] must be [x, y] or [x, y, yaw], got {wp!r}"
+                )
+            vx = float(wp[0])
+            vy = float(wp[1])
+            vyaw = float(wp[2]) if len(wp) >= 3 else yaw
+            via_poses.append((vx, vy, vyaw))
+
+    log_context = f"Object world=({obj_x:.3f}, {obj_y:.3f}, {obj_z:.3f})"
+    if not via_poses:
+        return _execute_world_nav(
+            ctx,
+            nav_x=nav_x,
+            nav_y=nav_y,
+            yaw=yaw,
+            frame_id=frame_id,
+            timeout=timeout,
+            poll_period=poll_period,
+            label="nav.navigate_to_object",
+            log_context=log_context,
+        )
+
+    combined = [*via_poses, (nav_x, nav_y, yaw)]
+    if via_mode in ("through", "through_poses"):
+        return _execute_world_nav_through_poses(
+            ctx,
+            waypoints_world=combined,
+            frame_id=frame_id,
+            timeout=timeout,
+            poll_period=poll_period,
+            label="nav.navigate_to_object",
+            log_context=log_context,
+        )
+
+    last_res: tuple[list[Any], ExecutionMeta] | None = None
+    for idx, (wx, wy, wyaw) in enumerate(combined):
+        stage_ctx = f"{log_context} via[{idx}]" if idx < len(combined) - 1 else log_context
+        last_res = _execute_world_nav(
+            ctx,
+            nav_x=wx,
+            nav_y=wy,
+            yaw=wyaw,
+            frame_id=frame_id,
+            timeout=timeout,
+            poll_period=poll_period,
+            label="nav.navigate_to_object",
+            log_context=stage_ctx,
+        )
+    assert last_res is not None
+    return last_res
 
 
 def skill_navigate_relative(

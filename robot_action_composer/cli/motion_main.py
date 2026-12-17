@@ -1474,6 +1474,14 @@ def run_motion_generation(
     max_jobs: int | None = None,
     keep_sim: bool = False,
     isaac_physics: str | None = None,
+    diag_dir: Path | str | None = None,
+    no_diag: bool = False,
+    restore_state_json: Path | str | None = None,
+    save_state_json: Path | str | None = None,
+    perturb_xy_m: float = 0.0,
+    perturb_yaw_deg: float = 0.0,
+    perturb_seed: int | None = None,
+    runs: int | None = None,
 ) -> None:
     set_language(resolve_language(cli_lang=lang, cached_lang=_load_cached_lang(workspace_dir)))
     from robot_action_composer.task_runtime.config.merged import (  # pyright: ignore[reportMissingImports]
@@ -1533,7 +1541,7 @@ def run_motion_generation(
             raise ValueError(f"Unknown scene {scene!r} for task {cli_task_key!r}")
         robot_key = cli_robot_key
         task_key = cli_task_key
-        num_runs = 1
+        num_runs = max(1, int(runs)) if runs is not None else 1
         reset_env = not no_reset
         sim = cli_sim or "auto"
         entry_kind: Literal[
@@ -1643,7 +1651,7 @@ def run_motion_generation(
             task_entry = robot_entry["tasks"][task_key]
             robot_key = robot_key_sel
             if _is_stream_task(task_entry):
-                num_runs = 1
+                num_runs = max(1, int(runs)) if runs is not None else 1
                 effective_max_jobs = cli_max_jobs if cli_max_jobs is not None else last.get("max_jobs")
             else:
                 effective_max_jobs = None
@@ -2094,6 +2102,20 @@ def run_motion_generation(
             object_resolution_json=object_resolution_json,
         )
 
+        effective_diag_dir: Path | None = None
+        if not no_diag:
+            if diag_dir:
+                effective_diag_dir = Path(diag_dir).expanduser()
+            else:
+                project_root = Path(str(robot_entry.get("scene_project") or workspace_dir))
+                effective_diag_dir = project_root / ".diag" / "runs"
+
+        loaded_restore_state: dict[str, Any] | None = None
+        if restore_state_json:
+            from robot_action_composer.task_runtime.world_state import load_world_state
+
+            loaded_restore_state = load_world_state(restore_state_json)
+
         assert active_backend is not None
         with use_sim_backend(active_backend):
             if execution_chain_segments:
@@ -2164,6 +2186,16 @@ def run_motion_generation(
                             seg_kw: dict[str, Any] = {}
                             if seg_judge.enabled:
                                 seg_kw["judge_spec"] = seg_judge
+                                if effective_diag_dir is not None:
+                                    seg_kw["diag_dir"] = effective_diag_dir
+                            if loaded_restore_state is not None and seg_idx == 0:
+                                seg_kw["restore_state"] = loaded_restore_state
+                                seg_kw["perturb_xy_m"] = float(perturb_xy_m)
+                                seg_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
+                                if perturb_seed is not None:
+                                    seg_kw["perturb_seed"] = int(perturb_seed) + run_idx
+                            if save_state_json and seg_idx == len(execution_chain_segments) - 1:
+                                seg_kw["save_state_path"] = save_state_json
                             same_task_as_next_in_chain = (
                                 seg_idx + 1 < len(execution_chain_segments)
                                 and execution_chain_segments[seg_idx + 1]["task_key"] == tk
@@ -2273,6 +2305,16 @@ def run_motion_generation(
                             seg_kw: dict[str, Any] = {}
                             if seg_judge.enabled:
                                 seg_kw["judge_spec"] = seg_judge
+                                if effective_diag_dir is not None:
+                                    seg_kw["diag_dir"] = effective_diag_dir
+                            if loaded_restore_state is not None and scene_idx == 0:
+                                seg_kw["restore_state"] = loaded_restore_state
+                                seg_kw["perturb_xy_m"] = float(perturb_xy_m)
+                                seg_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
+                                if perturb_seed is not None:
+                                    seg_kw["perturb_seed"] = int(perturb_seed) + run_idx
+                            if save_state_json and scene_idx == len(scenes_to_run) - 1:
+                                seg_kw["save_state_path"] = save_state_json
                             run_task_queue_on_connected_interface(
                                 interface=interface,
                                 sim_time=sim_time,
@@ -2320,6 +2362,16 @@ def run_motion_generation(
                     single_kw: dict[str, Any] = {}
                     if single_judge.enabled:
                         single_kw["judge_spec"] = single_judge
+                        if effective_diag_dir is not None:
+                            single_kw["diag_dir"] = effective_diag_dir
+                    if loaded_restore_state is not None:
+                        single_kw["restore_state"] = loaded_restore_state
+                        single_kw["perturb_xy_m"] = float(perturb_xy_m)
+                        single_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
+                        if perturb_seed is not None:
+                            single_kw["perturb_seed"] = int(perturb_seed) + run_idx
+                    if save_state_json:
+                        single_kw["save_state_path"] = save_state_json
                     run_task_queue(
                         robot_cfg=robot_entry["robot_cfg"],
                         runtime=runtime,
@@ -2510,6 +2562,59 @@ def _parse_args() -> argparse.Namespace:
         help="Override stream.policy.max_jobs for streaming tasks (0 = unlimited)",
     )
     parser.add_argument(
+        "--runs",
+        type=int,
+        default=None,
+        help="Number of runs in non-interactive CLI mode (default: 1)",
+    )
+    parser.add_argument(
+        "--diag-dir",
+        type=str,
+        default=None,
+        help="Directory for automatic judge diagnostic report.json output (default: <project>/.diag/runs)",
+    )
+    parser.add_argument(
+        "--no-diag",
+        action="store_true",
+        default=False,
+        help="Disable automatic judge diagnostic report.json output",
+    )
+    parser.add_argument(
+        "--restore-state",
+        dest="restore_state",
+        type=str,
+        default=None,
+        help="Teleport scene objects from a rac.world_state.v1 JSON (e.g. from motion-preflight --emit-states)",
+    )
+    parser.add_argument(
+        "--save-state",
+        dest="save_state",
+        type=str,
+        default=None,
+        help="Save live object poses + robot base to a rac.world_state.v1 JSON at the end of execution",
+    )
+    parser.add_argument(
+        "--perturb-xy",
+        dest="perturb_xy",
+        type=float,
+        default=0.0,
+        help="Random uniform XY perturbation (m) applied to restored bodies per run (default: 0.0)",
+    )
+    parser.add_argument(
+        "--perturb-yaw",
+        dest="perturb_yaw",
+        type=float,
+        default=0.0,
+        help="Random uniform yaw perturbation (deg) applied to restored bodies per run (default: 0.0)",
+    )
+    parser.add_argument(
+        "--perturb-seed",
+        dest="perturb_seed",
+        type=int,
+        default=None,
+        help="Optional RNG seed for reproducible --perturb-xy/--perturb-yaw stress tests",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -2551,6 +2656,14 @@ def main() -> None:
             max_jobs=args.max_jobs,
             keep_sim=args.keep_sim,
             isaac_physics=args.isaac_physics,
+            diag_dir=args.diag_dir,
+            no_diag=args.no_diag,
+            restore_state_json=args.restore_state,
+            save_state_json=args.save_state,
+            perturb_xy_m=args.perturb_xy,
+            perturb_yaw_deg=args.perturb_yaw,
+            perturb_seed=args.perturb_seed,
+            runs=args.runs,
         )
     except WorkspaceLayoutError as exc:
         raise SystemExit(f"[workspace] {exc}") from None

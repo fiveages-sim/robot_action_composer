@@ -291,3 +291,63 @@ def test_world_nav_quick_reject_retries_at_250ms(monkeypatch) -> None:
     assert slept == [0.25, 0.25]
     assert len(warnings) == 1
     assert "0.25s" in warnings[0]
+
+
+def test_navigate_to_object_via_offsets_waypoints_and_through_modes(monkeypatch) -> None:
+    obj_pose = SimpleNamespace(position=SimpleNamespace(x=-1.45, y=3.20, z=0.10))
+    monkeypatch.setattr(nav_mod, "resolve_nav_object_pose_for_task", lambda *_a, **_kw: obj_pose)
+
+    world_calls: list[tuple[float, float, float, str]] = []
+    through_calls: list[list[tuple[float, float, float]]] = []
+
+    def _fake_world(_ctx, *, nav_x, nav_y, yaw, log_context, **_kw):
+        world_calls.append((nav_x, nav_y, yaw, log_context))
+        return [], nav_mod._default_meta(_ctx)
+
+    def _fake_through(_ctx, *, waypoints_world, **_kw):
+        through_calls.append(list(waypoints_world))
+        return [], nav_mod._default_meta(_ctx)
+
+    monkeypatch.setattr(nav_mod, "_execute_world_nav", _fake_world)
+    monkeypatch.setattr(nav_mod, "_execute_world_nav_through_poses", _fake_through)
+
+    ctx = _make_ctx()
+    base_params = {
+        "object_prim_path": "/World/scene/scene/port3/shelf2/shelf2",
+        "approach_offset_x": 1.55,
+        "approach_offset_y": 0.0,
+        "yaw": 3.1415,
+    }
+
+    # 1. Default via_mode="waypoints": sequential _execute_world_nav calls (turn in aisle, then approach)
+    nav_mod.skill_navigate_to_object(
+        ctx,
+        {**base_params, "via_offsets": [[1.95, 0.0, 3.1415]]},
+    )
+    assert through_calls == []
+    assert len(world_calls) == 2
+    assert world_calls[0][0] == -1.45 + 1.95
+    assert world_calls[0][1] == 3.20
+    assert world_calls[0][2] == 3.1415
+    assert "via[0]" in world_calls[0][3]
+    assert world_calls[1][0] == -1.45 + 1.55
+    assert world_calls[1][1] == 3.20
+    assert world_calls[1][2] == 3.1415
+    assert "via[" not in world_calls[1][3]
+
+    # 2. via_mode="through": dispatches through _execute_world_nav_through_poses once with both poses
+    world_calls.clear()
+    nav_mod.skill_navigate_to_object(
+        ctx,
+        {**base_params, "via_offsets": [[1.95, 0.0, 3.1415]], "via_mode": "through"},
+    )
+    assert world_calls == []
+    assert through_calls == [[(-1.45 + 1.95, 3.20, 3.1415), (-1.45 + 1.55, 3.20, 3.1415)]]
+
+    # 3. No via waypoints: preserves single _execute_world_nav call
+    through_calls.clear()
+    nav_mod.skill_navigate_to_object(ctx, base_params)
+    assert through_calls == []
+    assert len(world_calls) == 1
+    assert world_calls[0][:3] == (-1.45 + 1.55, 3.20, 3.1415)
+

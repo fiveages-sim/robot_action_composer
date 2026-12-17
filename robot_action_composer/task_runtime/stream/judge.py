@@ -285,6 +285,8 @@ def classify_failure(
     raw_ee_err = evidence.get("ee_pos_error_m")
     ee_err = float(raw_ee_err) if isinstance(raw_ee_err, (int, float)) else None
     sat_joints = [str(j) for j in (evidence.get("saturated_joints") or ())]
+    j67_sat = evidence.get("j67_saturated") is True
+    min_j67 = evidence.get("min_j67_margin_deg")
     fsm_hold = evidence.get("fsm_in_hold") is True
     wbc_state = evidence.get("wbc_state")
     base_locked = isinstance(wbc_state, Mapping) and wbc_state.get("base_state") == 0
@@ -297,7 +299,7 @@ def classify_failure(
     if (
         failure_code == "WBC_TRACKING_CONFLICT"
         or (fsm_hold and (phase in _ACTIVE_MANIP_PHASES or phase.startswith("stage:")))
-        or (bool(sat_joints) and ee_or_ok_bad)
+        or ((bool(sat_joints) or j67_sat) and ee_or_ok_bad)
         or (
             ee_err is not None
             and ee_err >= max(0.08, cfg.ee_pos_conflict_m)
@@ -309,7 +311,10 @@ def classify_failure(
         )
     ):
         ee_cm = f"{ee_err * 100.0:.1f}cm" if ee_err is not None else "NA"
-        sat_str = ", ".join(sat_joints) if sat_joints else ("FSM_HOLD(自碰撞/保护触发)" if fsm_hold else "无")
+        sat_parts = list(sat_joints)
+        if j67_sat:
+            sat_parts.append(f"j67_margin={min_j67}deg" if min_j67 is not None else "j67_saturated")
+        sat_str = ", ".join(sat_parts) if sat_parts else ("FSM_HOLD(自碰撞/保护触发)" if fsm_hold else "无")
         feedback = (
             f"WBC/可达性冲突：末端跟踪误差 {ee_cm}，受限关节/状态=[{sat_str}]。"
             "禁止原地微调手部坐标，请优先调用 nav 调整底盘站位或调整 waist 高度/俯仰。"

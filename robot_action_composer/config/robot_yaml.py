@@ -29,7 +29,7 @@ _ROS2_PRESETS: frozenset[str] = frozenset({"auto", "single_arm", "ocs2_single_ar
 
 #: Extra root keys understood by a scene overlay (USD project ``robot.yaml``).
 _OVERLAY_ROOT_KEYS: frozenset[str] = frozenset(
-    {"extends", "robots_root", "default_env_scene", "task_configs_dir"}
+    {"extends", "robots_root", "default_env_scene", "task_configs_dir", "preflight"}
 )
 
 

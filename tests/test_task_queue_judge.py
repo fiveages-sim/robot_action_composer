@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from robot_action_composer.motion_generation.sequence.cartesian_stages import SendMode
+from robot_action_composer.sim_backend import base as sim_backend_base
 from robot_action_composer.task_runtime import judge as judge_mod
 from robot_action_composer.task_runtime import runner as runner_mod
 from robot_action_composer.task_runtime.judge import (
@@ -18,6 +19,12 @@ from robot_action_composer.task_runtime.judge import (
 )
 from robot_action_composer.task_runtime.stream.judge import JudgeAbortError
 from robot_action_composer.task_runtime.types import ExecutionMeta
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sim_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent unit tests from blocking on live ROS2 sim_control services."""
+    monkeypatch.setattr(sim_backend_base, "get_sim_backend", lambda: None)
 
 
 def _q_axis(axis: tuple[float, float, float], deg: float) -> tuple[float, float, float, float]:
@@ -269,6 +276,78 @@ def test_task_judge_rotation_and_held_checks(monkeypatch: pytest.MonkeyPatch) ->
     assert exc_drop.value.failure_code == "TARGET_DROPPED"
 
 
+def test_task_judge_rotation_with_expected_up_axis_accepts_pre_tilted_flip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Blade stands near 270 deg (-y up: q_yaw180 * Rx(270)) and gets pre-tilted +32 deg during pick,
+    # then finishes flip near 360 deg (+z up) with delta=+58 deg.
+    q_270 = _q_mul(_q_axis((0.0, 0.0, 1.0), 180.0), _q_axis((1.0, 0.0, 0.0), 270.0))
+    q_360 = _q_axis((0.0, 0.0, 1.0), 180.0)
+    q_pre_tilted = _q_mul(q_270, _q_axis((1.0, 0.0, 0.0), 32.0))
+    q_after_ok = _q_mul(q_360, _q_axis((1.0, 0.0, 0.0), 4.0))
+
+    world_poses: dict[str, tuple[tuple[float, float, float], tuple[float, float, float, float]]] = {
+        "/World/blade": ((0.30, -1.43, 0.91), q_pre_tilted),
+    }
+    monkeypatch.setattr(judge_mod, "get_entity_pose_world_service", lambda p: world_poses[p])
+    iface = _FakeInterface(0.30, 0.45)
+    ctx = _make_ctx(iface)
+    rot_blk = _block("single_arm.move_relative", "rotate_90")
+
+    spec = resolve_task_judge_spec(
+        {
+            "judge": {
+                "enabled": True,
+                "fail_fast": True,
+                "rules": [
+                    {
+                        "name": "rotate_blade_90",
+                        "after_block": "rotate_90",
+                        "check": "rotation",
+                        "axis_in_object": [1.0, 0.0, 0.0],
+                        "expected_delta_deg": 90.0,
+                        "angle_tol_deg": 22.0,
+                        "axis_tol_deg": 25.0,
+                        "expected_object_up_axis": "+z",
+                        "up_axis_tol_deg": 22.0,
+                        "min_delta_deg": 35.0,
+                        "signed": True,
+                    }
+                ],
+            }
+        },
+        scene="default",
+    )
+
+    # 1. PASS: pre-tilted +32 deg -> lands within 4 deg of +z up with delta=+62 deg (>= 35 deg)
+    judge_ok = TaskQueueJudge(spec, interface=iface)
+    judge_ok.pre_block_hook(ctx, rot_blk)
+    world_poses["/World/blade"] = ((0.30, -1.43, 0.91), q_after_ok)
+    judge_ok.post_block_hook(ctx, rot_blk)
+    report = judge_ok.finalize()
+    assert report.status == "PASS"
+    assert report.checks[0].metrics["up_axis_err_deg"] <= 22.0
+
+    # 2. FAIL: real stall at 142 deg (from 90 deg, delta=+52 deg, target +z up_err=38 deg > 22 deg)
+    q_90 = _q_mul(_q_axis((0.0, 0.0, 1.0), 180.0), _q_axis((1.0, 0.0, 0.0), 90.0))
+    world_poses["/World/blade"] = ((0.30, -1.43, 0.91), q_90)
+    judge_stall = TaskQueueJudge(spec, interface=iface)
+    judge_stall.pre_block_hook(ctx, rot_blk)
+    world_poses["/World/blade"] = ((0.30, -1.43, 0.91), _q_mul(q_90, _q_axis((1.0, 0.0, 0.0), 52.0)))
+    with pytest.raises(JudgeAbortError) as exc_stall:
+        judge_stall.post_block_hook(ctx, rot_blk)
+    assert exc_stall.value.failure_code == "ROTATION_FAILED"
+
+    # 3. FAIL: delta=+5 deg (< min_delta_deg=35 deg) even if near +z up
+    world_poses["/World/blade"] = ((0.30, -1.43, 0.91), _q_mul(q_360, _q_axis((1.0, 0.0, 0.0), -2.0)))
+    judge_tiny = TaskQueueJudge(spec, interface=iface)
+    judge_tiny.pre_block_hook(ctx, rot_blk)
+    world_poses["/World/blade"] = ((0.30, -1.43, 0.91), _q_mul(q_360, _q_axis((1.0, 0.0, 0.0), 3.0)))
+    with pytest.raises(JudgeAbortError) as exc_tiny:
+        judge_tiny.post_block_hook(ctx, rot_blk)
+    assert exc_tiny.value.failure_code == "ROTATION_FAILED"
+
+
 def test_task_judge_place_checks_up_axis_offset_and_grippers_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -384,3 +463,268 @@ def test_runner_executes_task_queue_judge_and_aborts_on_failure(
             scene="default",
         )
     assert exc_info.value.failure_code == "GRASP_MISSED_EMPTY"
+
+
+def test_task_judge_waits_for_motion_settle_before_eval_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    q_270 = _q_mul(_q_axis((0.0, 0.0, 1.0), 180.0), _q_axis((1.0, 0.0, 0.0), 270.0))
+    now_t = {"t": 0.0}
+
+    def fake_sleep(dt: float) -> None:
+        now_t["t"] += float(dt)
+
+    # Simulate live trajectory: at t=0.0, mid-rotation (59.6 deg); finishes 90 deg at t=0.45s
+    iface = _FakeInterface(0.30, 0.45)
+    iface.latest_joint_state["names"] = ["left_joint4", "right_joint4", "left_gripper_joint", "right_gripper_joint"]
+    iface.latest_joint_state["positions"] = [0.0, 0.0, 0.30 * 0.038372, 0.45 * 0.038372]
+
+    def fake_get_pose(prim: str) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        del prim
+        t = now_t["t"]
+        if t < 0.01:
+            ang = 0.0 if now_t["t"] == 0.0 and not pre_done["ok"] else 59.6
+        elif t < 0.45:
+            ang = 59.6 + (90.0 - 59.6) * (t / 0.45)
+        else:
+            ang = 90.0
+        arm_v = 0.35 if t < 0.45 else 0.01
+        iface.latest_joint_state["velocities"] = [arm_v, arm_v, 0.0, 0.0]
+        return ((0.30, -1.43, 0.91), _q_mul(q_270, _q_axis((1.0, 0.0, 0.0), ang)))
+
+    pre_done = {"ok": False}
+    monkeypatch.setattr(judge_mod, "get_entity_pose_world_service", fake_get_pose)
+
+    ctx = _make_ctx(iface)
+    ctx.sim_time = SimpleNamespace(sleep=fake_sleep, now_seconds=lambda: now_t["t"])
+    rot_blk = _block("single_arm.move_relative", "rotate_90")
+
+    spec = resolve_task_judge_spec(
+        {
+            "judge": {
+                "enabled": True,
+                "fail_fast": True,
+                "rules": [
+                    {
+                        "name": "rotate_blade_90",
+                        "after_block": "rotate_90",
+                        "check": "rotation",
+                        "axis_in_object": [1.0, 0.0, 0.0],
+                        "expected_delta_deg": 90.0,
+                        "angle_tol_deg": 22.0,
+                        "axis_tol_deg": 25.0,
+                        "expected_object_up_axis": "+z",
+                        "up_axis_tol_deg": 22.0,
+                        "min_delta_deg": 35.0,
+                        "signed": True,
+                    }
+                ],
+            }
+        },
+        scene="default",
+    )
+
+    # 1. Mid-motion timeout recovery: post_block_hook starts while moving at +59.6deg, waits -> PASS at +90deg
+    judge = TaskQueueJudge(spec, interface=iface)
+    judge.pre_block_hook(ctx, rot_blk)
+    pre_done["ok"] = True
+    judge.post_block_hook(ctx, rot_blk)
+    report = judge.finalize()
+    assert report.status == "PASS"
+    assert now_t["t"] >= 0.45
+
+    # 2. True stall: already settled at +36deg -> exits settle quickly (not burning 6.0s) and FAILS
+    now_stall = {"t": 0.0}
+    iface.latest_joint_state["velocities"] = [0.01, 0.01, 0.0, 0.0]
+    stall_pre = {"ok": False}
+
+    def fake_pose_stall(prim: str) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        del prim
+        ang = 0.0 if not stall_pre["ok"] else 36.0
+        return ((0.30, -1.43, 0.91), _q_mul(q_270, _q_axis((1.0, 0.0, 0.0), ang)))
+
+    monkeypatch.setattr(judge_mod, "get_entity_pose_world_service", fake_pose_stall)
+    ctx_stall = _make_ctx(iface)
+    ctx_stall.sim_time = SimpleNamespace(
+        sleep=lambda dt: now_stall.__setitem__("t", now_stall["t"] + float(dt)),
+        now_seconds=lambda: now_stall["t"],
+    )
+    judge_stall = TaskQueueJudge(spec, interface=iface)
+    judge_stall.pre_block_hook(ctx_stall, rot_blk)
+    stall_pre["ok"] = True
+    with pytest.raises(JudgeAbortError) as exc_stall:
+        judge_stall.post_block_hook(ctx_stall, rot_blk)
+    assert exc_stall.value.failure_code == "ROTATION_FAILED"
+    assert now_stall["t"] < 1.0  # settled in 2 polls (~0.30s), did not wait 6.0s timeout
+
+    # 3. Constant mock clock safety: now_seconds always returns 0.0 -> exits without looping
+    sleep_calls = {"n": 0}
+    ctx_const = _make_ctx(iface)
+    ctx_const.sim_time = SimpleNamespace(
+        sleep=lambda _dt: sleep_calls.__setitem__("n", sleep_calls["n"] + 1),
+        now_seconds=lambda: 0.0,
+    )
+    stall_pre["ok"] = False
+    judge_const = TaskQueueJudge(spec, interface=iface)
+    judge_const.pre_block_hook(ctx_const, rot_blk)
+    stall_pre["ok"] = True
+    with pytest.raises(JudgeAbortError):
+        judge_const.post_block_hook(ctx_const, rot_blk)
+    assert sleep_calls["n"] == 1
+
+
+class _FakeArmPoseHandler:
+    def __init__(self, pos: tuple[float, float, float], quat: tuple[float, float, float, float]) -> None:
+        self._pos = pos
+        self._quat = quat
+        self._target = (pos, quat)
+
+    def set_pose(self, pos: tuple[float, float, float], quat: tuple[float, float, float, float]) -> None:
+        self._pos = pos
+        self._quat = quat
+
+    def set_target(self, pos: tuple[float, float, float], quat: tuple[float, float, float, float]) -> None:
+        self._target = (pos, quat)
+
+    def _to_msg(self, pos: tuple[float, float, float], quat: tuple[float, float, float, float]) -> SimpleNamespace:
+        return SimpleNamespace(
+            position=SimpleNamespace(x=pos[0], y=pos[1], z=pos[2]),
+            orientation=SimpleNamespace(x=quat[0], y=quat[1], z=quat[2], w=quat[3]),
+        )
+
+    def get_pose(self) -> SimpleNamespace:
+        return self._to_msg(self._pos, self._quat)
+
+    def get_target_pose(self) -> SimpleNamespace:
+        return self._to_msg(*self._target)
+
+    def get_frame_id(self) -> str:
+        return "world"
+
+
+def test_in_hand_slip_warn_and_fail_and_block_telemetry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    iface = _FakeInterface(0.30, 0.35)
+    iface.left_arm_handler = _FakeArmPoseHandler((0.20, -1.20, 1.00), (0.0, 0.0, 0.0, 1.0))
+    iface.right_arm_handler = _FakeArmPoseHandler((-0.20, -1.20, 1.00), (0.0, 0.0, 0.0, 1.0))
+    # Include W2 wrist joints near the j67 octagon boundary (|j6|=56deg, |j7|=53deg -> 1.025*56+53 = 110.4 -> margin 0.1deg)
+    iface.latest_joint_state = {
+        "names": ["left_gripper_joint", "right_gripper_joint", "left_joint6", "left_joint7", "right_joint6", "right_joint7"],
+        "positions": [0.30 * 0.038372, 0.35 * 0.038372, math.radians(56.0), math.radians(53.0), math.radians(10.0), math.radians(10.0)],
+    }
+
+    poses = {
+        "/World/blade": ((0.0, -1.20, 0.85), (0.0, 0.0, 0.0, 1.0)),
+        "/World/base": ((0.06, -0.64, 0.0), (0.0, 0.0, 0.0, 1.0)),
+    }
+    monkeypatch.setattr(judge_mod, "get_entity_pose_world_service", lambda p: poses[p])
+
+    ctx = _make_ctx(iface)
+    ctx.base_link_entity_path = "/World/base"
+    ctx.frame_id = "world"
+
+    spec = resolve_task_judge_spec(
+        {
+            "judge": {
+                "enabled": True,
+                "fail_fast": False,
+                "monitor_hz": 0.0,
+                "diag_dir": str(tmp_path / "diag"),
+                "rules": [
+                    {"name": "grasp_blade", "after_block": "pick", "check": "grasp", "lift_min_m": 0.10},
+                    {
+                        "name": "held_warn",
+                        "after_block": "carry_1",
+                        "check": "held",
+                        "warn_in_hand_slip_m": 0.010,
+                        "max_in_hand_slip_m": 0.025,
+                    },
+                    {
+                        "name": "slip_fail",
+                        "after_block": "carry_2",
+                        "check": "slip",
+                        "max_in_hand_slip_m": 0.020,
+                        "max_in_hand_slip_deg": 10.0,
+                    },
+                ],
+            }
+        },
+        scene="default",
+    )
+
+    judge = TaskQueueJudge(spec, task_key="transfer_blade", scene="default", interface=iface)
+
+    # 1. Pick block: lift blade by +0.15m -> PASS and capture grasp reference T_ee_obj
+    pick_blk = _block("dual_arm.parallel_pick", "pick")
+    judge.pre_block_hook(ctx, pick_blk)
+    poses["/World/blade"] = ((0.0, -1.20, 1.00), (0.0, 0.0, 0.0, 1.0))
+    judge.post_block_hook(ctx, pick_blk)
+
+    # 2. Carry 1: hands move +0.10m in Z, blade lags by 15mm -> WARN (> 10mm, <= 25mm); base moves 0.05m
+    carry1 = _block("dual_arm.bimanual_align", "carry_1")
+    judge.pre_block_hook(ctx, carry1)
+    iface.left_arm_handler.set_pose((0.20, -1.20, 1.10), (0.0, 0.0, 0.0, 1.0))
+    iface.right_arm_handler.set_pose((-0.20, -1.20, 1.10), (0.0, 0.0, 0.0, 1.0))
+    poses["/World/blade"] = ((0.0, -1.20, 1.085), (0.0, 0.0, 0.0, 1.0))
+    poses["/World/base"] = ((0.06, -0.59, 0.0), (0.0, 0.0, 0.0, 1.0))
+    judge.post_block_hook(ctx, carry1)
+
+    # 3. Carry 2: blade slips 35mm and tilts 15deg relative to hands -> FAIL IN_HAND_SLIP_EXCEEDED
+    carry2 = _block("dual_arm.bimanual_align", "carry_2")
+    judge.pre_block_hook(ctx, carry2)
+    poses["/World/blade"] = ((0.0, -1.20, 1.065), _q_axis((1.0, 0.0, 0.0), 15.0))
+    judge.post_block_hook(ctx, carry2)
+
+    report = judge.finalize()
+    assert report.status == "FAIL"
+    assert [c.status for c in report.checks] == ["PASS", "WARN", "FAIL"]
+    assert report.checks[1].failure_code == "IN_HAND_SLIP_WARN"
+    assert report.checks[1].metrics["in_hand_slip_pos_m"] == pytest.approx(0.015, abs=1e-4)
+    assert report.checks[2].failure_code == "IN_HAND_SLIP_EXCEEDED"
+    assert report.checks[2].metrics["in_hand_slip_ori_deg"] == pytest.approx(15.0, abs=0.2)
+    assert report.primary_failure_code == "IN_HAND_SLIP_EXCEEDED"
+    assert len(report.block_telemetry) == 3
+    assert report.block_telemetry[1]["base_travel_xy_m"] == pytest.approx(0.05, abs=1e-4)
+    assert report.block_telemetry[0]["min_j67_margin_deg"] == pytest.approx(0.1, abs=0.1)
+    assert report.block_telemetry[0]["j67_saturated_ever"] is True
+
+    # Auto diag report write through runner._finalize_task_judge
+    runner_mod._finalize_task_judge(judge, spec)
+    written = list((tmp_path / "diag").glob("*/report.json"))
+    assert len(written) == 1
+    assert "IN_HAND_SLIP_EXCEEDED" in written[0].read_text(encoding="utf-8")
+
+
+def test_j67_saturated_triggers_wbc_opt_conflict_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
+    iface = _FakeInterface(0.30, 0.35)
+    iface.left_arm_handler = _FakeArmPoseHandler((0.20, -1.20, 1.00), (0.0, 0.0, 0.0, 1.0))
+    iface.left_arm_handler.set_target((0.20, -1.20, 1.08), (0.0, 0.0, 0.0, 1.0))  # 8cm tracking error
+    iface.right_arm_handler = _FakeArmPoseHandler((-0.20, -1.20, 1.00), (0.0, 0.0, 0.0, 1.0))
+    iface.latest_joint_state = {
+        "names": ["left_gripper_joint", "right_gripper_joint", "left_joint6", "left_joint7"],
+        "positions": [0.30 * 0.038372, 0.35 * 0.038372, math.radians(57.5), math.radians(52.0)],
+    }
+    monkeypatch.setattr(
+        judge_mod,
+        "get_entity_pose_world_service",
+        lambda _p: ((0.0, -1.20, 0.85), (0.0, 0.0, 0.0, 1.0)),
+    )
+    spec = resolve_task_judge_spec(
+        {
+            "judge": {
+                "enabled": True,
+                "fail_fast": False,
+                "monitor_hz": 0.0,
+                "rules": [{"name": "grasp_blade", "after_block": "pick", "check": "grasp", "lift_min_m": 0.15}],
+            }
+        },
+        scene="default",
+    )
+    ctx = _make_ctx(iface)
+    judge = TaskQueueJudge(spec, interface=iface)
+    blk = _block("dual_arm.parallel_pick", "pick")
+    judge.pre_block_hook(ctx, blk)
+    judge.post_block_hook(ctx, blk)
+    report = judge.finalize()
+    assert report.status == "FAIL"
+    assert report.primary_failure_category == "WBC_OPT_CONFLICT"
+    assert report.recommended_route == "ADJUST_NAV_OR_WAIST"
