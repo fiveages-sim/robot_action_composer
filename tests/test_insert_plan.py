@@ -402,3 +402,28 @@ def test_skill_insert_release_unhook_offsets_and_duration(monkeypatch: pytest.Mo
     assert unhook.right.pose.position.y == pytest.approx(-0.006, abs=1e-6)
     assert unhook.right.pose.position.z == pytest.approx(1.0 - 0.05 + 0.010, abs=1e-6)
     assert retreat.right.pose.position.z == pytest.approx(1.0 - 0.05 + 0.010 + 0.10, abs=1e-6)
+
+    # World/motion frame unhook ignores tilted EE orientation
+    ee_now.orientation.y = math.sin(math.radians(15.0) / 2.0)
+    ee_now.orientation.w = math.cos(math.radians(15.0) / 2.0)
+    plan_w = sa.skill_insert(
+        ctx,
+        {
+            "arm": "right",
+            "held_object_key": "part",
+            "held_grasp_id": "bottom",
+            "object_key": "slot",
+            "insert_axis": "-z",
+            "align_orientation": "none",
+            "approach_distance": 0.10,
+            "insert_depth": 0.05,
+            "release_unhook_frame": "world",
+            "release_unhook_offsets": [[-0.16, 0.022, 0.010]],
+            "retreat_distance": 0.0,
+            "live_align_compensate": False,
+        },
+    )
+    uh_w = {s.name: s for s in plan_w.stages}["TaskQ-Insert-5b-Unhook-1"]
+    assert uh_w.right.pose.position.x == pytest.approx(0.5 - 0.16, abs=1e-6)
+    assert uh_w.right.pose.position.y == pytest.approx(0.022, abs=1e-6)
+    assert uh_w.right.pose.position.z == pytest.approx(1.0 - 0.05 + 0.010, abs=1e-6)

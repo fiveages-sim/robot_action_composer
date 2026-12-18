@@ -194,6 +194,8 @@ class CinemaOptions:
     resolution: tuple[int, int] | None = None
     no_pip: bool = False
     no_subtitles: bool = False
+    no_post: bool = False
+    variants: tuple[str, ...] = ()
     preview_keyframes: bool = False
     socket_path: Path | None = None
 
@@ -212,6 +214,8 @@ class CinemaOptions:
         cinema_take_dir: str | None = None,
         cinema_no_pip: bool = False,
         cinema_no_subtitles: bool = False,
+        cinema_no_post: bool = False,
+        cinema_variants: list[str] | tuple[str, ...] | None = None,
         cinema_preview_keyframes: bool = False,
         cinema_socket: str | None = None,
     ) -> "CinemaOptions":
@@ -236,6 +240,8 @@ class CinemaOptions:
             resolution=_parse_resolution(cinema_res),
             no_pip=bool(cinema_no_pip),
             no_subtitles=bool(cinema_no_subtitles),
+            no_post=bool(cinema_no_post),
+            variants=tuple(str(v).strip() for v in (cinema_variants or ()) if str(v).strip()),
             preview_keyframes=bool(cinema_preview_keyframes),
             socket_path=sock_path,
         )
@@ -487,6 +493,10 @@ class CinematographySession:
             cmd.append("--no-pip")
         if self.options.no_subtitles:
             cmd.append("--no-subtitles")
+        if self.options.no_post:
+            cmd.append("--no-post")
+        for vspec in self.options.variants:
+            cmd.extend(["--variant", vspec])
         return cmd
 
     def render_offline(self) -> int:

@@ -2787,6 +2787,20 @@ def _parse_args() -> argparse.Namespace:
         help="Disable stage title & simulation-time HUD during Pass 2 render",
     )
     parser.add_argument(
+        "--cinema-no-post",
+        dest="cinema_no_post",
+        action="store_true",
+        default=False,
+        help="Disable cinematic optical post-processing (DoF/Bloom/Vignette) during Pass 2 render",
+    )
+    parser.add_argument(
+        "--cinema-variant",
+        dest="cinema_variants",
+        action="append",
+        default=None,
+        help="Override USD variant in Pass 2: /Prim/Path:VariantSet=Selection (repeatable, e.g. /World/scene:background=warehouse)",
+    )
+    parser.add_argument(
         "--cinema-preview-keyframes",
         dest="cinema_preview_keyframes",
         action="store_true",
@@ -2837,6 +2851,8 @@ def main() -> None:
         cinema_take_dir=args.cinema_take_dir,
         cinema_no_pip=args.cinema_no_pip,
         cinema_no_subtitles=args.cinema_no_subtitles,
+        cinema_no_post=args.cinema_no_post,
+        cinema_variants=args.cinema_variants,
         cinema_preview_keyframes=args.cinema_preview_keyframes,
         cinema_socket=args.cinema_socket,
     )

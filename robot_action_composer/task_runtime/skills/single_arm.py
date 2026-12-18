@@ -1017,6 +1017,11 @@ def skill_insert(
             if not isinstance(item, (list, tuple)) or len(item) != 3:
                 raise ValueError(f"{label}: release_unhook_offsets[{ui}] must be [dx, dy, dz], got {item!r}")
             release_unhook_offsets.append((float(item[0]), float(item[1]), float(item[2])))
+    release_unhook_frame = str(params.get("release_unhook_frame") or "ee").strip().lower()
+    if release_unhook_frame not in ("ee", "tool", "motion", "world"):
+        raise ValueError(
+            f"{label}: release_unhook_frame must be 'ee' or 'world'/'motion', got {release_unhook_frame!r}"
+        )
 
     raw_unhook_dur = params.get("release_unhook_movel_duration")
     unhook_movel_dur = float(raw_unhook_dur) if raw_unhook_dur is not None else None
@@ -1048,7 +1053,11 @@ def skill_insert(
         )
         retreat_origin = deep
         for ui, off_tool in enumerate(release_unhook_offsets):
-            off_exec = rotate_vector_by_quat(off_tool, ori)
+            off_exec = (
+                off_tool
+                if release_unhook_frame in ("motion", "world")
+                else rotate_vector_by_quat(off_tool, ori)
+            )
             unhook_pos = (
                 deep[0] + off_exec[0],
                 deep[1] + off_exec[1],
