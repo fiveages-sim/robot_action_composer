@@ -171,6 +171,7 @@ flowchart TB
 |------|------|------|
 | `single_arm.pick` | `single_arm.py` | 单臂抓取 |
 | `single_arm.move_to_object` | `single_arm.py` | 移到物体附近，不抓 |
+| `single_arm.move_held_to` | `single_arm.py` | 把手中物体标记点移到目标标记点（如倒料口） |
 | `single_arm.place` | `single_arm.py` | 单臂放置 |
 | `single_arm.move_to_pose` | `single_arm.py` | 移到给定末端位姿 |
 | `single_arm.move_relative` | `single_arm.py` | 相对当前末端平移或转向 |

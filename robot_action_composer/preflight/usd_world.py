@@ -96,6 +96,41 @@ class Obb:
         return np.all(np.abs(local[:, horiz]) <= self.half[horiz] + margin, axis=1)
 
 
+class MeshSurfaceObstacle:
+    """Hollow/concave mesh collider (e.g. ``convexDecomposition`` hopper/chute).
+
+    Represented by surface samples + a KDTree instead of a single solid OBB so
+    reaching over or into a hollow bin does not trigger false penetrations.
+    """
+
+    def __init__(self, name: str, points_world: np.ndarray, *, thickness: float = 0.005, kind: str = "mesh_surface") -> None:
+        from scipy.spatial import cKDTree  # noqa: PLC0415
+
+        self.name = name
+        self.points = np.asarray(points_world, dtype=float)
+        self.thickness = float(thickness)
+        self.kind = kind
+        self._tree = cKDTree(self.points)
+        self._xy_tree = cKDTree(self.points[:, :2])
+        self._z = self.points[:, 2]
+
+    def signed_distance(self, pts: np.ndarray) -> np.ndarray:
+        d, _ = self._tree.query(pts, k=1)
+        return np.asarray(d, dtype=float) - self.thickness
+
+    def support_z_under(self, pts: np.ndarray, *, z_tol: float = 0.01, xy_radius: float = 0.03) -> np.ndarray:
+        out = np.full(len(pts), -math.inf, dtype=float)
+        neighbors = self._xy_tree.query_ball_point(pts[:, :2], r=xy_radius)
+        for i, idx in enumerate(neighbors):
+            if not idx:
+                continue
+            zs = self._z[idx]
+            below = zs[zs <= float(pts[i, 2]) + z_tol]
+            if len(below):
+                out[i] = float(below.max())
+        return out
+
+
 @dataclass
 class MovableObject:
     path: str
@@ -334,6 +369,16 @@ class UsdWorld:
                 continue
             T = gf_to_np(self.xc.GetLocalToWorldTransform(prim))
             if prim.IsA(UsdGeom.Mesh) and UsdGeom.Mesh(prim).GetPointsAttr().Get():
+                approx = str(prim.GetAttribute("physics:approximation").Get() or "").strip()
+                if approx in ("convexDecomposition", "none", "meshSimplification"):
+                    tri = _mesh_triangles(UsdGeom.Mesh(prim))
+                    if tri is not None:
+                        P_m, tris_m = tri
+                        Pw = (T[:3, :3] @ P_m.T).T + T[:3, 3]
+                        samp = voxel_downsample(sample_surface(Pw, tris_m, 0.015, 12000, self._rng), 0.015)
+                        if len(samp) > 0:
+                            self.obstacles.append(MeshSurfaceObstacle(path, samp, kind="mesh_surface"))
+                            continue
                 P = np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get(), float)
                 lo, hi = P.min(axis=0), P.max(axis=0)
                 scale = np.linalg.norm(T[:3, :3], axis=0)
@@ -408,7 +453,7 @@ class UsdWorld:
         for root_prim in search_roots:
             if not root_prim or not root_prim.IsValid():
                 continue
-            for sub in self._Usd.PrimRange(root_prim):
+            for sub in self._Usd.PrimRange(root_prim, self._Usd.TraverseInstanceProxies()):
                 if not sub.IsA(UsdGeom.Mesh):
                     continue
                 pts = UsdGeom.Mesh(sub).GetPointsAttr().Get()
@@ -433,7 +478,7 @@ class UsdWorld:
             for root_prim in search_roots:
                 if not root_prim or not root_prim.IsValid():
                     continue
-                for sub in self._Usd.PrimRange(root_prim):
+                for sub in self._Usd.PrimRange(root_prim, self._Usd.TraverseInstanceProxies()):
                     if sub.GetTypeName() != "PhysicsPrismaticJoint":
                         continue
                     ax_tok = str(sub.GetAttribute("physics:axis").Get() or "").strip().upper()
@@ -559,6 +604,14 @@ class UsdWorld:
         tops = np.zeros(len(pts))
         owner = [""] * len(pts)
         for obb in self.obstacles:
+            if isinstance(obb, MeshSurfaceObstacle):
+                zs = obb.support_z_under(pts, z_tol=z_tol)
+                mask = zs > tops
+                if np.any(mask):
+                    tops[mask] = zs[mask]
+                    for i in np.nonzero(mask)[0]:
+                        owner[i] = obb.name
+                continue
             top = obb.top_z
             mask = obb.contains_xy(pts) & (top <= pts[:, 2] + z_tol) & (top > tops)
             if np.any(mask):

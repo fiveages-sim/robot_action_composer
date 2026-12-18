@@ -114,6 +114,9 @@ def make_judge_evaluator(objects: Mapping[str, Any] | None, active_object: str |
                 elif not up_ok:
                     code, msg = "ROTATION_FAILED", f"up_err={metrics.get('up_axis_err_deg')}"
             if code is None and chk == "place":
+                if p.get("world_box_min_xyz") is not None or p.get("world_box_max_xyz") is not None:
+                    # Free-falling material (e.g. poured fruit) is not simulated offline.
+                    metrics["world_box"] = "not predicted offline (dynamic material); verify with motion-verify"
                 ref = _prim(rule, "reference_object_prim_path", str(p.get("reference_object_key") or "") or None)
                 if ref:
                     Tr = dr.world.world_T(ref)

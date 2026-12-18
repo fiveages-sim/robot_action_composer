@@ -1482,6 +1482,7 @@ def run_motion_generation(
     perturb_yaw_deg: float = 0.0,
     perturb_seed: int | None = None,
     runs: int | None = None,
+    cinema_options: Any | None = None,
 ) -> None:
     set_language(resolve_language(cli_lang=lang, cached_lang=_load_cached_lang(workspace_dir)))
     from robot_action_composer.task_runtime.config.merged import (  # pyright: ignore[reportMissingImports]
@@ -1947,6 +1948,35 @@ def run_motion_generation(
     managed_motrix: ManagedMotrixProcess | None = None
     managed_isaac: ManagedIsaacProcess | None = None
     active_backend: Any = None
+    cinema_sessions: list[Any] = []
+    run_failed = False
+
+    def _start_cinema_if_enabled(
+        *,
+        runtime_for_cinema: Any,
+        task_key_for_cinema: str,
+        scene_for_cinema: str,
+        task_entry_for_cinema: Mapping[str, Any] | None,
+    ) -> Any | None:
+        if cinema_options is None or not getattr(cinema_options, "enabled", False):
+            return None
+        from robot_action_composer.task_runtime.cinematography import CinematographySession
+
+        project_root = Path(str(robot_entry.get("scene_project") or workspace_dir))
+        sdg_sock = getattr(managed_isaac, "sdg_socket_path", None) if managed_isaac is not None else None
+        sess = CinematographySession(
+            options=cinema_options,
+            project_root=project_root,
+            robot_key=robot_key,
+            task_key=task_key_for_cinema,
+            scene_name=scene_for_cinema,
+            task_entry=task_entry_for_cinema,
+            scene_usd=env_scene_path,
+            sdg_socket_path=sdg_sock,
+        )
+        sess.prepare(runtime=runtime_for_cinema)
+        cinema_sessions.append(sess)
+        return sess
 
     try:
         if sim_mode in ("motrix", "motrix-headless"):
@@ -2129,6 +2159,7 @@ def run_motion_generation(
                         print(t("motion.chain_connected"))
                         prev_chain_task_key: str | None = None
                         grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
+                        chain_cinema: Any | None = None
                         for seg_idx, seg in enumerate(execution_chain_segments):
                             tk = seg["task_key"]
                             task_entry_seg = robot_entry["tasks"][tk]
@@ -2157,6 +2188,13 @@ def run_motion_generation(
                                 scene=scene_name,
                                 allowed=allowed,
                             )
+                            if seg_idx == 0:
+                                chain_cinema = _start_cinema_if_enabled(
+                                    runtime_for_cinema=runtime,
+                                    task_key_for_cinema=task_key or tk,
+                                    scene_for_cinema=scene_name,
+                                    task_entry_for_cinema=task_entry or task_entry_seg,
+                                )
                             print(format_merged_queue_summary(scene_name, runtime))
                             should_reset_env = reset_env and (seg_idx == 0)
                             print(
@@ -2196,6 +2234,9 @@ def run_motion_generation(
                                     seg_kw["perturb_seed"] = int(perturb_seed) + run_idx
                             if save_state_json and seg_idx == len(execution_chain_segments) - 1:
                                 seg_kw["save_state_path"] = save_state_json
+                            if chain_cinema is not None:
+                                seg_kw["pre_block_hook"] = chain_cinema.pre_block_hook
+                                seg_kw["post_block_hook"] = chain_cinema.post_block_hook
                             same_task_as_next_in_chain = (
                                 seg_idx + 1 < len(execution_chain_segments)
                                 and execution_chain_segments[seg_idx + 1]["task_key"] == tk
@@ -2224,166 +2265,200 @@ def run_motion_generation(
                             )
                             prev_chain_task_key = tk
                     finally:
+                        if chain_cinema is not None:
+                            chain_cinema.stop()
                         sim_time.shutdown()
                         if connected:
                             interface.disconnect()
                             print(t("motion.robot_disconnected"))
-                return
+            else:
+                assert task_entry is not None
+                scene_presets = task_entry["scene_presets"]
+                use_stamped = task_entry.get("use_stamped", True)
+                if _is_stream_task(task_entry):
+                    from robot_action_composer.task_runtime.stream import run_stream_task
 
-            assert task_entry is not None
-            scene_presets = task_entry["scene_presets"]
-            use_stamped = task_entry.get("use_stamped", True)
-            if _is_stream_task(task_entry):
-                from robot_action_composer.task_runtime.stream import run_stream_task
-
-                run_stream_task(
-                    robot_cfg=robot_entry["robot_cfg"],
-                    task_entry=task_entry,
-                    scene=scene,
-                    allowed=allowed,
-                    reset_env=reset_env,
-                    use_stamped=use_stamped,
-                    task_key=task_key,
-                    robot_key=robot_key,
-                    max_jobs_override=effective_max_jobs,
-                )
-                return
-
-            scenes_to_run = list(scene_presets.keys()) if scene == "__all__" else [scene]
-
-            run_all_scenes = len(scenes_to_run) > 1
-            for run_idx in range(num_runs):
-                object_resolution = None
-                if record_object_resolution_json:
-                    record_json_path = object_resolution_json or _default_object_resolution_json_output(
-                        workspace_dir=workspace_dir,
-                        robot_entry=robot_entry,
-                        robot_key=robot_key,
+                    run_stream_task(
+                        robot_cfg=robot_entry["robot_cfg"],
+                        task_entry=task_entry,
+                        scene=scene,
+                        allowed=allowed,
+                        reset_env=reset_env,
+                        use_stamped=use_stamped,
                         task_key=task_key,
-                        scene=scenes_to_run[0] if not run_all_scenes else "__all__",
-                        run_idx=run_idx,
+                        robot_key=robot_key,
+                        max_jobs_override=effective_max_jobs,
                     )
-                    object_resolution = build_object_resolution_session(
-                        mode="live",
-                        record_json_path=str(record_json_path),
-                    )
-                    print(t("motion.sim_recording", path=record_json_path))
+                else:
+                    scenes_to_run = list(scene_presets.keys()) if scene == "__all__" else [scene]
 
-                if run_all_scenes:
-                    interface = build_ros2_interface_from_robot_cfg(robot_entry["robot_cfg"])
-                    sim_time = SimTimeHelper()
-                    connected = False
-                    try:
-                        interface.connect()
-                        connected = True
-                        print(t("motion.all_scenes_connected"))
-                        grasp_offset_cache = {}
-                        for scene_idx, scene_name in enumerate(scenes_to_run):
+                    run_all_scenes = len(scenes_to_run) > 1
+                    for run_idx in range(num_runs):
+                        object_resolution = None
+                        if record_object_resolution_json:
+                            record_json_path = object_resolution_json or _default_object_resolution_json_output(
+                                workspace_dir=workspace_dir,
+                                robot_entry=robot_entry,
+                                robot_key=robot_key,
+                                task_key=task_key,
+                                scene=scenes_to_run[0] if not run_all_scenes else "__all__",
+                                run_idx=run_idx,
+                            )
+                            object_resolution = build_object_resolution_session(
+                                mode="live",
+                                record_json_path=str(record_json_path),
+                            )
+                            print(t("motion.sim_recording", path=record_json_path))
+
+                        if run_all_scenes:
+                            interface = build_ros2_interface_from_robot_cfg(robot_entry["robot_cfg"])
+                            sim_time = SimTimeHelper()
+                            connected = False
+                            batch_cinema: Any | None = None
+                            try:
+                                interface.connect()
+                                connected = True
+                                print(t("motion.all_scenes_connected"))
+                                grasp_offset_cache = {}
+                                for scene_idx, scene_name in enumerate(scenes_to_run):
+                                    runtime, merged_queue = _build_runtime_for_scene(
+                                        task_entry=task_entry, scene=scene_name, allowed=allowed
+                                    )
+                                    if scene_idx == 0:
+                                        batch_cinema = _start_cinema_if_enabled(
+                                            runtime_for_cinema=runtime,
+                                            task_key_for_cinema=task_key,
+                                            scene_for_cinema="all",
+                                            task_entry_for_cinema=task_entry,
+                                        )
+                                    print(format_merged_queue_summary(scene_name, runtime))
+                                    should_reset_env = reset_env and (scene_idx == 0)
+                                    not_first_scene_in_batch = scene_idx > 0
+                                    print(
+                                        _section_header(
+                                            t(
+                                                "motion.all_scenes_header",
+                                                run=run_idx + 1,
+                                                total=num_runs,
+                                                index=scene_idx + 1,
+                                                total_scenes=len(scenes_to_run),
+                                                scene=scene_name,
+                                            )
+                                        )
+                                    )
+                                    if scene_idx > 0 and reset_env:
+                                        print(t("motion.all_scenes_skip_reset"))
+                                    if not_first_scene_in_batch:
+                                        print(t("motion.all_scenes_skip_blocks"))
+                                    seg_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
+                                    seg_kw: dict[str, Any] = {}
+                                    if seg_judge.enabled:
+                                        seg_kw["judge_spec"] = seg_judge
+                                        if effective_diag_dir is not None:
+                                            seg_kw["diag_dir"] = effective_diag_dir
+                                    if loaded_restore_state is not None and scene_idx == 0:
+                                        seg_kw["restore_state"] = loaded_restore_state
+                                        seg_kw["perturb_xy_m"] = float(perturb_xy_m)
+                                        seg_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
+                                        if perturb_seed is not None:
+                                            seg_kw["perturb_seed"] = int(perturb_seed) + run_idx
+                                    if save_state_json and scene_idx == len(scenes_to_run) - 1:
+                                        seg_kw["save_state_path"] = save_state_json
+                                    if batch_cinema is not None:
+                                        seg_kw["pre_block_hook"] = batch_cinema.pre_block_hook
+                                        seg_kw["post_block_hook"] = batch_cinema.post_block_hook
+                                    run_task_queue_on_connected_interface(
+                                        interface=interface,
+                                        sim_time=sim_time,
+                                        robot_cfg=robot_entry["robot_cfg"],
+                                        runtime=runtime,
+                                        blocks=merged_queue,
+                                        reset_env=should_reset_env,
+                                        use_stamped=use_stamped,
+                                        not_first_scene_in_batch=not_first_scene_in_batch,
+                                        segment=SegmentContext(
+                                            index=scene_idx,
+                                            total=len(scenes_to_run),
+                                            same_task_as_prev=(scene_idx > 0),
+                                            same_task_as_next=(scene_idx + 1 < len(scenes_to_run)),
+                                            mode="batch",
+                                        ),
+                                        task_key=task_key,
+                                        scene=scene_name,
+                                        object_resolution=object_resolution,
+                                        grasp_offset_cache=grasp_offset_cache,
+                                        **seg_kw,
+                                    )
+                            finally:
+                                if batch_cinema is not None:
+                                    batch_cinema.stop()
+                                sim_time.shutdown()
+                                if connected:
+                                    interface.disconnect()
+                                    print(t("motion.robot_disconnected"))
+                        else:
+                            scene_name = scenes_to_run[0]
                             runtime, merged_queue = _build_runtime_for_scene(
                                 task_entry=task_entry, scene=scene_name, allowed=allowed
                             )
                             print(format_merged_queue_summary(scene_name, runtime))
-                            should_reset_env = reset_env and (scene_idx == 0)
-                            not_first_scene_in_batch = scene_idx > 0
                             print(
                                 _section_header(
                                     t(
-                                        "motion.all_scenes_header",
+                                        "motion.single_scene_header",
                                         run=run_idx + 1,
                                         total=num_runs,
-                                        index=scene_idx + 1,
-                                        total_scenes=len(scenes_to_run),
                                         scene=scene_name,
                                     )
                                 )
                             )
-                            if scene_idx > 0 and reset_env:
-                                print(t("motion.all_scenes_skip_reset"))
-                            if not_first_scene_in_batch:
-                                print(t("motion.all_scenes_skip_blocks"))
-                            seg_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
-                            seg_kw: dict[str, Any] = {}
-                            if seg_judge.enabled:
-                                seg_kw["judge_spec"] = seg_judge
+                            single_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
+                            single_kw: dict[str, Any] = {}
+                            if single_judge.enabled:
+                                single_kw["judge_spec"] = single_judge
                                 if effective_diag_dir is not None:
-                                    seg_kw["diag_dir"] = effective_diag_dir
-                            if loaded_restore_state is not None and scene_idx == 0:
-                                seg_kw["restore_state"] = loaded_restore_state
-                                seg_kw["perturb_xy_m"] = float(perturb_xy_m)
-                                seg_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
+                                    single_kw["diag_dir"] = effective_diag_dir
+                            if loaded_restore_state is not None:
+                                single_kw["restore_state"] = loaded_restore_state
+                                single_kw["perturb_xy_m"] = float(perturb_xy_m)
+                                single_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
                                 if perturb_seed is not None:
-                                    seg_kw["perturb_seed"] = int(perturb_seed) + run_idx
-                            if save_state_json and scene_idx == len(scenes_to_run) - 1:
-                                seg_kw["save_state_path"] = save_state_json
-                            run_task_queue_on_connected_interface(
-                                interface=interface,
-                                sim_time=sim_time,
-                                robot_cfg=robot_entry["robot_cfg"],
-                                runtime=runtime,
-                                blocks=merged_queue,
-                                reset_env=should_reset_env,
-                                use_stamped=use_stamped,
-                                not_first_scene_in_batch=not_first_scene_in_batch,
-                                segment=SegmentContext(
-                                    index=scene_idx,
-                                    total=len(scenes_to_run),
-                                    same_task_as_prev=(scene_idx > 0),
-                                    same_task_as_next=(scene_idx + 1 < len(scenes_to_run)),
-                                    mode="batch",
-                                ),
-                                task_key=task_key,
-                                scene=scene_name,
-                                object_resolution=object_resolution,
-                                grasp_offset_cache=grasp_offset_cache,
-                                **seg_kw,
+                                    single_kw["perturb_seed"] = int(perturb_seed) + run_idx
+                            if save_state_json:
+                                single_kw["save_state_path"] = save_state_json
+                            single_cinema = _start_cinema_if_enabled(
+                                runtime_for_cinema=runtime,
+                                task_key_for_cinema=task_key,
+                                scene_for_cinema=scene_name,
+                                task_entry_for_cinema=task_entry,
                             )
-                    finally:
-                        sim_time.shutdown()
-                        if connected:
-                            interface.disconnect()
-                            print(t("motion.robot_disconnected"))
-                else:
-                    scene_name = scenes_to_run[0]
-                    runtime, merged_queue = _build_runtime_for_scene(
-                        task_entry=task_entry, scene=scene_name, allowed=allowed
-                    )
-                    print(format_merged_queue_summary(scene_name, runtime))
-                    print(
-                        _section_header(
-                            t(
-                                "motion.single_scene_header",
-                                run=run_idx + 1,
-                                total=num_runs,
-                                scene=scene_name,
-                            )
-                        )
-                    )
-                    single_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
-                    single_kw: dict[str, Any] = {}
-                    if single_judge.enabled:
-                        single_kw["judge_spec"] = single_judge
-                        if effective_diag_dir is not None:
-                            single_kw["diag_dir"] = effective_diag_dir
-                    if loaded_restore_state is not None:
-                        single_kw["restore_state"] = loaded_restore_state
-                        single_kw["perturb_xy_m"] = float(perturb_xy_m)
-                        single_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
-                        if perturb_seed is not None:
-                            single_kw["perturb_seed"] = int(perturb_seed) + run_idx
-                    if save_state_json:
-                        single_kw["save_state_path"] = save_state_json
-                    run_task_queue(
-                        robot_cfg=robot_entry["robot_cfg"],
-                        runtime=runtime,
-                        blocks=merged_queue,
-                        reset_env=reset_env,
-                        use_stamped=use_stamped,
-                        task_key=task_key,
-                        scene=scene_name,
-                        object_resolution=object_resolution,
-                        **single_kw,
-                    )
+                            if single_cinema is not None:
+                                single_kw["pre_block_hook"] = single_cinema.pre_block_hook
+                                single_kw["post_block_hook"] = single_cinema.post_block_hook
+                            try:
+                                run_task_queue(
+                                    robot_cfg=robot_entry["robot_cfg"],
+                                    runtime=runtime,
+                                    blocks=merged_queue,
+                                    reset_env=reset_env,
+                                    use_stamped=use_stamped,
+                                    task_key=task_key,
+                                    scene=scene_name,
+                                    object_resolution=object_resolution,
+                                    **single_kw,
+                                )
+                            finally:
+                                if single_cinema is not None:
+                                    single_cinema.stop()
+    except BaseException:
+        run_failed = True
+        raise
     finally:
+        for sess in cinema_sessions:
+            try:
+                sess.stop()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Cinema] WARN stop during cleanup failed: {exc}", flush=True)
         if isinstance(active_backend, IsaacSimBackend):
             active_backend.close()
         if managed_motrix is not None:
@@ -2397,6 +2472,22 @@ def run_motion_generation(
                 managed_motrix.close()
         if managed_isaac is not None:
             managed_isaac.close()
+        if cinema_sessions and run_failed:
+            import shlex
+
+            for sess in cinema_sessions:
+                if getattr(sess, "pass1_result", None) and sess.pass1_result.get("ok"):
+                    try:
+                        pretty = " ".join(shlex.quote(c) for c in sess.build_render_command())
+                        print(f"[Cinema] Pass 1 take preserved despite task error; render with:\n  {pretty}", flush=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    if cinema_sessions and not run_failed:
+        for sess in cinema_sessions:
+            rc = sess.render_offline()
+            if rc != 0:
+                raise SystemExit(f"[Cinema] Pass 2 offline render failed (exit code {rc})")
 
 
 def resolve_workspace_dir(path: Path | None) -> Path:
@@ -2615,6 +2706,101 @@ def _parse_args() -> argparse.Namespace:
         help="Optional RNG seed for reproducible --perturb-xy/--perturb-yaw stress tests",
     )
     parser.add_argument(
+        "--record-video",
+        dest="record_video",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        help="Record cinematography demo video (optional MP4 or directory path; default under <project>/.diag/cinema/)",
+    )
+    parser.add_argument(
+        "--cinema-mode",
+        dest="cinema_mode",
+        type=str,
+        default="two-stage",
+        choices=("two-stage", "record-only", "live"),
+        help="Cinematography mode: two-stage (Pass 1 pose capture + Pass 2 offline RTX/PT render), record-only, or live",
+    )
+    parser.add_argument(
+        "--camera-script",
+        dest="camera_script",
+        type=str,
+        default=None,
+        help="Optional declarative cinematography YAML (defaults to task inline cinematography or <task>.camera.yaml)",
+    )
+    parser.add_argument(
+        "--cinema-quality",
+        dest="cinema_quality",
+        type=str,
+        default=None,
+        choices=("fast", "hd", "balanced", "high", "ultra"),
+        help="Pass 2 render quality preset: fast (RTPT DLSS), hd (RTPT native DLAA), balanced (PT 8spp), high (PT 16spp), ultra (PT 32spp)",
+    )
+    parser.add_argument(
+        "--cinema-rendermode",
+        dest="cinema_rendermode",
+        type=str,
+        default=None,
+        choices=("RealTimePathTracing", "RaytracedLighting", "PathTracing"),
+        help="Override Pass 2 RTX render mode",
+    )
+    parser.add_argument(
+        "--cinema-subframes",
+        dest="cinema_subframes",
+        type=int,
+        default=None,
+        help="Override Pass 2 rt_subframes per rendered frame",
+    )
+    parser.add_argument(
+        "--cinema-fps",
+        dest="cinema_fps",
+        type=int,
+        default=None,
+        help="Constant simulation-time video FPS (default: camera script fps or 30)",
+    )
+    parser.add_argument(
+        "--cinema-res",
+        dest="cinema_res",
+        type=str,
+        default=None,
+        help="Output video resolution WxH (e.g. 1280x720 or 1920x1080)",
+    )
+    parser.add_argument(
+        "--cinema-take-dir",
+        dest="cinema_take_dir",
+        type=str,
+        default=None,
+        help="Explicit directory to store Pass 1 stage_track.npz & cues.json",
+    )
+    parser.add_argument(
+        "--cinema-no-pip",
+        dest="cinema_no_pip",
+        action="store_true",
+        default=False,
+        help="Disable Picture-in-Picture robot view overlay during Pass 2 render",
+    )
+    parser.add_argument(
+        "--cinema-no-subtitles",
+        dest="cinema_no_subtitles",
+        action="store_true",
+        default=False,
+        help="Disable stage title & simulation-time HUD during Pass 2 render",
+    )
+    parser.add_argument(
+        "--cinema-preview-keyframes",
+        dest="cinema_preview_keyframes",
+        action="store_true",
+        default=False,
+        help="In Pass 2, render 1 keyframe PNG per shot + contact_sheet.png instead of full MP4",
+    )
+    parser.add_argument(
+        "--cinema-socket",
+        dest="cinema_socket",
+        type=str,
+        default=None,
+        help="Override fasim.replicator.sdg Unix socket path (capture.sock)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -2636,6 +2822,23 @@ def main() -> None:
     workspace_dir = resolve_workspace_dir(Path(args.workspace) if args.workspace else None)
     json_path = (
         Path(args.object_resolution_json).expanduser() if args.object_resolution_json else None
+    )
+    from robot_action_composer.task_runtime.cinematography import CinemaOptions
+
+    cinema_options = CinemaOptions.from_cli(
+        record_video=args.record_video,
+        cinema_mode=args.cinema_mode,
+        camera_script=args.camera_script,
+        cinema_quality=args.cinema_quality,
+        cinema_rendermode=args.cinema_rendermode,
+        cinema_subframes=args.cinema_subframes,
+        cinema_fps=args.cinema_fps,
+        cinema_res=args.cinema_res,
+        cinema_take_dir=args.cinema_take_dir,
+        cinema_no_pip=args.cinema_no_pip,
+        cinema_no_subtitles=args.cinema_no_subtitles,
+        cinema_preview_keyframes=args.cinema_preview_keyframes,
+        cinema_socket=args.cinema_socket,
     )
     try:
         run_motion_generation(
@@ -2664,6 +2867,7 @@ def main() -> None:
             perturb_yaw_deg=args.perturb_yaw,
             perturb_seed=args.perturb_seed,
             runs=args.runs,
+            cinema_options=cinema_options,
         )
     except WorkspaceLayoutError as exc:
         raise SystemExit(f"[workspace] {exc}") from None

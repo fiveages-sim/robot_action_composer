@@ -274,6 +274,10 @@ class ArmStage:
     skip_gripper_command: bool = False
     #: 为 True 时不沿用本段预先算好的位姿，改为发送当前反馈位姿（只闭夹爪、不再往前顶）。
     hold_current_pose: bool = False
+    #: 可选单段 movel_duration 覆盖（秒），由 assign_to_arm 透传至 StageTarget。
+    movel_duration: float | None = None
+    #: 与 wait_gripper_settle=True 联用：轮询实时夹爪开度直到达到该比例即提前结束等待。
+    wait_gripper_open_min: float | None = None
 
 
 @dataclass
@@ -694,6 +698,8 @@ def assign_to_arm(
                     skip_arrival_check=spec.skip_arrival_check,
                     skip_gripper_command=spec.skip_gripper_command,
                     hold_current_pose=spec.hold_current_pose,
+                    movel_duration=spec.movel_duration,
+                    wait_gripper_open_min=spec.wait_gripper_open_min,
                 ),
             )
         else:
@@ -705,6 +711,8 @@ def assign_to_arm(
                     skip_arrival_check=spec.skip_arrival_check,
                     skip_gripper_command=spec.skip_gripper_command,
                     hold_current_pose=spec.hold_current_pose,
+                    movel_duration=spec.movel_duration,
+                    wait_gripper_open_min=spec.wait_gripper_open_min,
                 ),
             )
     return result

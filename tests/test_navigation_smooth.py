@@ -351,3 +351,74 @@ def test_navigate_to_object_via_offsets_waypoints_and_through_modes(monkeypatch)
     assert len(world_calls) == 1
     assert world_calls[0][:3] == (-1.45 + 1.55, 3.20, 3.1415)
 
+
+def test_navigate_to_object_object_frame_and_direct_approach(monkeypatch) -> None:
+    def _pose_xy_yaw(x: float, y: float, yaw: float):
+        return SimpleNamespace(
+            position=SimpleNamespace(x=x, y=y, z=0.9),
+            orientation=SimpleNamespace(x=0.0, y=0.0, z=math.sin(yaw / 2.0), w=math.cos(yaw / 2.0)),
+        )
+
+    world_calls: list[tuple[float, float, float]] = []
+    servo_calls: list[tuple[float, float, float]] = []
+
+    def _fake_world(_ctx, *, nav_x, nav_y, yaw, **_kw):
+        world_calls.append((nav_x, nav_y, yaw))
+        return [], nav_mod._default_meta(_ctx)
+
+    def _fake_servo(_ctx, *, target_x, target_y, target_yaw, **_kw):
+        servo_calls.append((target_x, target_y, target_yaw))
+        return True
+
+    monkeypatch.setattr(nav_mod, "_execute_world_nav", _fake_world)
+    monkeypatch.setattr(nav_mod, "_servo_base_to_world_pose", _fake_servo)
+
+    ctx = _make_ctx()
+    obj_params = {
+        "object_prim_path": "/World/scene/bundle/box1/box1",
+        "offset_frame": "object",
+        "approach_offset_x": -0.14,
+        "approach_offset_y": -0.68,
+        "yaw": math.pi / 2.0,
+        "direct_approach_max_dist_m": 0.55,
+    }
+
+    # Case 1: box1 on port1 (yaw=pi), robot far away at origin -> Nav2 to (+1.898, +1.039, yaw=-pi/2)
+    monkeypatch.setattr(
+        nav_mod,
+        "resolve_nav_object_pose_for_task",
+        lambda *_a, **_kw: _pose_xy_yaw(1.758, 0.359, math.pi),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "get_entity_pose_world_service",
+        lambda _p: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+    )
+    nav_mod.skill_navigate_to_object(ctx, obj_params)
+    assert servo_calls == []
+    assert len(world_calls) == 1
+    assert abs(world_calls[0][0] - 1.898) < 1e-6
+    assert abs(world_calls[0][1] - 1.039) < 1e-6
+    assert abs(world_calls[0][2] - (-math.pi / 2.0)) < 1e-6
+
+    # Case 2: box1 moved to transfer (yaw=-pi/2), robot parked nearby at (0.925, -0.717, yaw=0)
+    # -> direct servo to (+1.095, -0.580, yaw=0.0), dist=0.22m <= 0.55m
+    world_calls.clear()
+    monkeypatch.setattr(
+        nav_mod,
+        "resolve_nav_object_pose_for_task",
+        lambda *_a, **_kw: _pose_xy_yaw(1.775, -0.720, -math.pi / 2.0),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "get_entity_pose_world_service",
+        lambda _p: ((0.925, -0.717, 0.0), (0.0, 0.0, 0.0, 1.0)),
+    )
+    nav_mod.skill_navigate_to_object(ctx, obj_params)
+    assert world_calls == []
+    assert len(servo_calls) == 1
+    assert abs(servo_calls[0][0] - 1.095) < 1e-6
+    assert abs(servo_calls[0][1] - (-0.580)) < 1e-6
+    assert abs(servo_calls[0][2] - 0.0) < 1e-6
+
+

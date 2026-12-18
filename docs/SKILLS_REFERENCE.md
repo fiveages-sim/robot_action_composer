@@ -152,7 +152,10 @@
     - `insert_axis`：**目标物体局部系**的插入方向，`+x/-x/+y/-y/+z/-z`，默认 `-z`。轴由目标物体姿态旋转到执行系，不再写死世界竖直。
     - `insert_depth`：孔口 → 落底距离（米，`0 < d <= 0.3`），沿 `insert_axis`。
     - `approach_distance`：孔口前悬停距离（沿插入反方向，米），默认 `0.05`。
-    - `align_orientation`：默认 `true`；用最小旋转把手中物体轴对齐到插入轴（保留绕轴 yaw），并重算 EE 位置使物体底部落在孔口。
+    - `align_orientation`：默认 `true`（=`axis`）；用最小旋转把手中物体轴对齐到插入轴（保留绕轴 yaw），并重算 EE 位置使物体底部落在孔口。
+      - `full`：把 `held_grasp_id` 标记点完整 6D 姿态对齐到目标 `grasp_id` 标记点（含 yaw），用于箱体等非回转体，避免横插。
+      - `false` / `none`：仅平移，保持当前姿态。
+    - `align_symmetry_deg`：仅 `full` 生效；目标绕插入轴的对称步长（矩形箱写 `180`），自动选旋转最小的等效目标。
     - `held_axis`：手中物体的对齐轴，默认 `+z`；对齐到 `-insert_axis`（即物体 +Z 朝孔外）。
   - **持物配置**
     - `held_object_key` / `held_grasp_id`：手中物体实时位姿 + USD 局部 grasp（如 `bottom`）。
@@ -189,6 +192,24 @@
 反馈使用目标物体局部插入轴，不写死世界 Z。先验收当前检查点再推进；最后深度也须实测通过，才松爪。默认 `feedback_failure: abort` 时，非有限姿态、超限修正、超过 `max_tilt_deg` 或次数耗尽会抛出异常，不继续后续松爪。本项目 G1/G1D 数采显式选择 `continue_nominal`：有限但超差的任务反馈不截断动作；TF／连接丢失、非有限反馈和配置错误仍是执行故障，会明确报错。任务 runner 清理连接后向调用方传播异常，以非零退出；正常退出仍不等于物理任务成功。
 
 降低 gain 可减小过冲，也可能增加修正次数，需结合精度和上限验收。step 大于 approach_distance + insert_depth 时只有接近点与终点两处检查，仍不会跳过终点验收。这是低频任务反馈，不是持续 world 位姿保持；参数需按目标几何、运动和等待时间验证，不以特定机器人参数作为平台默认。
+
+### 1.4c 手中物标记点对位（`single_arm.move_held_to`）
+
+- **效果**：实时读取 EE 与手中物体标记点（刚体假设），反算 EE 目标，使手中物体标记点
+  （`held_grasp_id`）到达场景目标标记点（`grasp_id`）的位姿。典型用途：倒料
+  （`black_box/mouth → hopper/pour_pre → hopper/pour_tip`），标定点在 USD 里维护，编排只引用名字。
+- **参数**：
+  - `arm`：`left` / `right`。
+  - `held_object_key` + `held_grasp_id`（或 `held_object_prim_path`）：手中物体及其标记点。
+  - `object_key` + `grasp_id`（或 `object_prim_path` / `grasp_prim_path`）：目标标记点。
+  - `target_offset`：可选，目标标记点局部系的附加位移（米）。
+  - `target_orientation_rpy`：可选，在目标标记点局部系右乘的附加旋转（弧度）。
+  - `align_orientation`：`full`（默认，6D）/ `level`（仅对齐 +Z）/ `none`（仅平移）。
+  - `align_symmetry_deg`：可选，`full` 时目标绕其 +Z 的对称步长。
+  - `prepare_offset`：可选，目标标记点局部系；先到 `目标+offset`（已是最终姿态）再到目标。
+  - `max_rotation_deg`：可选，所需旋转超限直接报错，防止大幅翻腕。
+  - `gripper`：可选；不写则不发夹爪指令。
+  - `motion_frame_id`、`arm_movel_duration`、`ee_target_frame`、`ee_command_frame`、`tf_lookup_timeout`。
 
 ### 1.5 回程缓存末端（`single_arm.goto_cache_pose`）
 

@@ -235,14 +235,19 @@ def skill_navigate_to_object(
         object_prim_path (str): Isaac Sim 物体的 Prim 路径（世界坐标查询用）。
             可与 ``object_key`` 二选一；显式 prim 优先。
         object_key (str): 从任务 ``objects`` / ``.meta/objects`` 解析 ``object_prim_path``。
-        approach_offset_x (float, 可选): 导航目标相对物体世界 X 的偏移（米），默认 -0.20。
-            负值表示机器人在物体 -X 方向（从 X 前方接近）。
-        approach_offset_y (float, 可选): 导航目标相对物体世界 Y 的偏移（米），默认 0.0。
+        approach_offset_x (float, 可选): 导航目标相对物体 X 的偏移（米），默认 -0.20。
+            ``offset_frame="world"``（默认）下按世界系叠加；``offset_frame="object"`` 下按物体当前朝向旋转。
+        approach_offset_y (float, 可选): 导航目标相对物体 Y 的偏移（米），默认 0.0。
         yaw (float, 可选): 机器人到达时的朝向（弧度），默认 0.0。
-        via_offsets (list, 可选): 途径点列表（相对物体世界坐标 ``[dx, dy]`` 或 ``[dx, dy, yaw]``，
-            缺省 ``yaw`` 沿用终点 ``yaw``）。
+            ``offset_frame="object"`` 下解释为相对物体当前偏航角的增量。
+        offset_frame (str, 可选): ``"world"``（默认）或 ``"object"``。
+        direct_approach_max_dist_m (float, 可选): 无途径点且当前底盘到目标点距离不超过该值
+            （且航向差不超过 ``direct_approach_max_yaw_rad``，默认 35°）时，直接用闭环 ``cmd_vel``
+            全向伺服平滑平移到位，跳过 Nav2 全局规划。默认 0.0（禁用）。
+        via_offsets (list, 可选): 途径点列表（相对物体坐标 ``[dx, dy]`` 或 ``[dx, dy, yaw]``，
+            遵循 ``offset_frame``；缺省 ``yaw`` 沿用终点朝向）。
         via_world_waypoints (list, 可选): 途径点列表（世界坐标 ``[x, y]`` 或 ``[x, y, yaw]``，
-            缺省 ``yaw`` 沿用终点 ``yaw``）；在 ``via_offsets`` 之后追加。
+            缺省 ``yaw`` 沿用终点朝向）；在 ``via_offsets`` 之后追加。
         via_mode (str, 可选): 有途径点时的执行模式：
             - ``"waypoints"``（默认）：逐个经过每个途径点并等待位置与朝向收敛（适合先原地转向再直行）。
             - ``"through"`` / ``"through_poses"``：一次发送给 Nav2 ``NavigateThroughPoses`` 连续通过。
@@ -263,6 +268,11 @@ def skill_navigate_to_object(
     offset_x = float(params.get("approach_offset_x", -0.20))
     offset_y = float(params.get("approach_offset_y", 0.0))
     yaw = float(params.get("yaw", 0.0))
+    offset_frame = str(params.get("offset_frame", "world") or "world").strip().lower()
+    if offset_frame not in ("world", "object"):
+        raise ValueError(
+            f"nav.navigate_to_object offset_frame must be 'world' or 'object', got {offset_frame!r}"
+        )
     # Default map: legacy warehouse demos (spawn≈world origin).
     # base_footprint: Isaac GT odom-safe (dex_hand / robot teleported away from origin).
     frame_id = str(params.get("frame_id", "map")).strip() or "map"
@@ -283,8 +293,25 @@ def skill_navigate_to_object(
     obj_x = float(obj_pose.position.x)
     obj_y = float(obj_pose.position.y)
     obj_z = float(obj_pose.position.z)
-    nav_x = obj_x + offset_x
-    nav_y = obj_y + offset_y
+
+    obj_yaw = 0.0
+    cos_obj, sin_obj = 1.0, 0.0
+    if offset_frame == "object":
+        ori = getattr(obj_pose, "orientation", None)
+        if ori is None:
+            raise ValueError(
+                f"nav.navigate_to_object offset_frame='object' requires orientation on resolved pose for {object_path!r}"
+            )
+        obj_yaw = _yaw_from_quat_xyzw((float(ori.x), float(ori.y), float(ori.z), float(ori.w)))
+        cos_obj = math.cos(obj_yaw)
+        sin_obj = math.sin(obj_yaw)
+        nav_x = obj_x + cos_obj * offset_x - sin_obj * offset_y
+        nav_y = obj_y + sin_obj * offset_x + cos_obj * offset_y
+        target_yaw = math.atan2(math.sin(obj_yaw + yaw), math.cos(obj_yaw + yaw))
+    else:
+        nav_x = obj_x + offset_x
+        nav_y = obj_y + offset_y
+        target_yaw = yaw
 
     via_poses: list[tuple[float, float, float]] = []
     via_offsets_raw = params.get("via_offsets")
@@ -298,9 +325,19 @@ def skill_navigate_to_object(
                 raise ValueError(
                     f"nav.navigate_to_object via_offsets[{vi}] must be [dx, dy] or [dx, dy, yaw], got {wp!r}"
                 )
-            vx = obj_x + float(wp[0])
-            vy = obj_y + float(wp[1])
-            vyaw = float(wp[2]) if len(wp) >= 3 else yaw
+            dx, dy = float(wp[0]), float(wp[1])
+            if offset_frame == "object":
+                vx = obj_x + cos_obj * dx - sin_obj * dy
+                vy = obj_y + sin_obj * dx + cos_obj * dy
+                vyaw = (
+                    math.atan2(math.sin(obj_yaw + float(wp[2])), math.cos(obj_yaw + float(wp[2])))
+                    if len(wp) >= 3
+                    else target_yaw
+                )
+            else:
+                vx = obj_x + dx
+                vy = obj_y + dy
+                vyaw = float(wp[2]) if len(wp) >= 3 else target_yaw
             via_poses.append((vx, vy, vyaw))
 
     via_world_raw = params.get("via_world_waypoints")
@@ -316,16 +353,54 @@ def skill_navigate_to_object(
                 )
             vx = float(wp[0])
             vy = float(wp[1])
-            vyaw = float(wp[2]) if len(wp) >= 3 else yaw
+            vyaw = float(wp[2]) if len(wp) >= 3 else target_yaw
             via_poses.append((vx, vy, vyaw))
 
     log_context = f"Object world=({obj_x:.3f}, {obj_y:.3f}, {obj_z:.3f})"
+    if offset_frame == "object":
+        log_context += f" yaw={math.degrees(obj_yaw):+.1f}deg"
+
     if not via_poses:
+        direct_max_dist = float(params.get("direct_approach_max_dist_m", 0.0) or 0.0)
+        direct_max_yaw = float(
+            params.get("direct_approach_max_yaw_rad", math.radians(35.0))
+        )
+        if direct_max_dist > 0.0:
+            base_path = getattr(ctx, "base_link_entity_path", None) or ""
+            if base_path:
+                (bx, by, _bz), bq = get_entity_pose_world_service(base_path)
+                cur_yaw = _yaw_from_quat_xyzw(bq)
+                dist_err = math.hypot(nav_x - float(bx), nav_y - float(by))
+                yaw_err = abs(
+                    math.atan2(math.sin(target_yaw - cur_yaw), math.cos(target_yaw - cur_yaw))
+                )
+                if dist_err <= direct_max_dist and yaw_err <= direct_max_yaw:
+                    log_detail(
+                        f"[Nav] {log_context} direct approach ({dist_err:.3f}m, "
+                        f"dyaw={math.degrees(yaw_err):.1f}deg) → ({nav_x:.3f}, {nav_y:.3f}) "
+                        f"yaw={target_yaw:.3f}"
+                    )
+                    servo_ok = _servo_base_to_world_pose(
+                        ctx,
+                        target_x=nav_x,
+                        target_y=nav_y,
+                        target_yaw=target_yaw,
+                        pos_tol_m=float(params.get("direct_approach_pos_tol_m", 0.025)),
+                        yaw_tol_rad=float(params.get("direct_approach_yaw_tol_rad", 0.035)),
+                        timeout_s=float(params.get("direct_approach_timeout", 8.0)),
+                        max_v_xy=float(params.get("direct_approach_max_v_xy", 0.35)),
+                        max_w_z=float(params.get("direct_approach_max_w_z", 0.55)),
+                        max_initial_err_m=direct_max_dist + 0.05,
+                        log_label="Direct object approach",
+                        sub_prefix=f"nav {log_context} (direct)",
+                    )
+                    if servo_ok:
+                        return [], _default_meta(ctx)
         return _execute_world_nav(
             ctx,
             nav_x=nav_x,
             nav_y=nav_y,
-            yaw=yaw,
+            yaw=target_yaw,
             frame_id=frame_id,
             timeout=timeout,
             poll_period=poll_period,
@@ -333,7 +408,7 @@ def skill_navigate_to_object(
             log_context=log_context,
         )
 
-    combined = [*via_poses, (nav_x, nav_y, yaw)]
+    combined = [*via_poses, (nav_x, nav_y, target_yaw)]
     if via_mode in ("through", "through_poses"):
         return _execute_world_nav_through_poses(
             ctx,

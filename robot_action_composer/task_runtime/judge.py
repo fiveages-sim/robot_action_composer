@@ -1600,6 +1600,22 @@ class TaskQueueJudge:
                     f"实际偏差 {up_err_deg:.1f}deg > {up_tol:.1f}deg"
                 )
 
+        box_min_raw = rule.params.get("world_box_min_xyz")
+        box_max_raw = rule.params.get("world_box_max_xyz")
+        if fail_code is None and (box_min_raw is not None or box_max_raw is not None):
+            if box_min_raw is None or box_max_raw is None:
+                raise ValueError(f"{rule.name}: world_box_min_xyz and world_box_max_xyz must be set together")
+            bmin = _vec3(box_min_raw, name=f"{rule.name}.world_box_min_xyz")
+            bmax = _vec3(box_max_raw, name=f"{rule.name}.world_box_max_xyz")
+            inside = all(bmin[i] <= pos_after[i] <= bmax[i] for i in range(3))
+            metrics["in_world_box"] = inside
+            if not inside:
+                fail_code = "OBJECT_OUTSIDE_TARGET_REGION"
+                fail_advice = (
+                    f"物体最终位置 ({pos_after[0]:.3f},{pos_after[1]:.3f},{pos_after[2]:.3f}) 不在目标区域 "
+                    f"[{bmin[0]:.3f},{bmax[0]:.3f}]x[{bmin[1]:.3f},{bmax[1]:.3f}]x[{bmin[2]:.3f},{bmax[2]:.3f}] 内"
+                )
+
         if fail_code is None and bool(rule.params.get("require_grippers_open", True)):
             open_min = float(rule.params.get("grip_open_min", 0.70))
             grip_by_side = {"left": l_grip, "right": r_grip}

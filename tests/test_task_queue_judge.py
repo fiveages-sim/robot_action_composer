@@ -728,3 +728,55 @@ def test_j67_saturated_triggers_wbc_opt_conflict_attribution(monkeypatch: pytest
     assert report.status == "FAIL"
     assert report.primary_failure_category == "WBC_OPT_CONFLICT"
     assert report.recommended_route == "ADJUST_NAV_OR_WAIST"
+
+
+def test_place_rule_world_box_region_pass_and_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    iface = _FakeInterface(0.0, 0.40)
+    pos_holder = {"p": (-1.60, 1.28, 0.79)}
+    monkeypatch.setattr(
+        judge_mod,
+        "get_entity_pose_world_service",
+        lambda _p: (pos_holder["p"], (0.0, 0.0, 0.0, 1.0)),
+    )
+    spec = resolve_task_judge_spec(
+        {
+            "judge": {
+                "enabled": True,
+                "fail_fast": False,
+                "monitor_hz": 0.0,
+                "rules": [
+                    {
+                        "name": "poured_mango",
+                        "after_block": "pour_return",
+                        "check": "place",
+                        "object_key": "wind_turbo_blade",
+                        "arms": ["right"],
+                        "require_grippers_open": False,
+                        "world_box_min_xyz": [-1.93, 1.05, 0.72],
+                        "world_box_max_xyz": [-1.44, 1.43, 1.10],
+                    }
+                ],
+            }
+        },
+        scene="default",
+    )
+    ctx = _make_ctx(iface)
+    blk = _block("single_arm.move_held_to", "pour_return")
+
+    # Inside hopper box -> PASS even while gripper stays closed on black_box
+    judge_ok = TaskQueueJudge(spec, interface=iface)
+    judge_ok.pre_block_hook(ctx, blk)
+    judge_ok.post_block_hook(ctx, blk)
+    rep_ok = judge_ok.finalize()
+    assert rep_ok.status == "PASS"
+    assert rep_ok.checks[0].metrics["in_world_box"] is True
+
+    # Outside hopper box (still inside raised box) -> FAIL OBJECT_OUTSIDE_TARGET_REGION
+    pos_holder["p"] = (-1.68, 1.32, 1.19)
+    judge_bad = TaskQueueJudge(spec, interface=iface)
+    judge_bad.pre_block_hook(ctx, blk)
+    judge_bad.post_block_hook(ctx, blk)
+    rep_bad = judge_bad.finalize()
+    assert rep_bad.status == "FAIL"
+    assert rep_bad.checks[0].failure_code == "OBJECT_OUTSIDE_TARGET_REGION"
+    assert rep_bad.checks[0].metrics["in_world_box"] is False

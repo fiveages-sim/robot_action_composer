@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from .feedback import InsertionFeedbackError
 
@@ -80,6 +81,79 @@ def align_ee_to_object_axis(
         rim=p_ee_new,
         orientation=q_ee_new,
         correction_deg=angle_deg(axis_now, desired),
+        object_axis_after=normalize(axis_after),
+    )
+
+
+def _quat_angle_deg(q: Quat4) -> float:
+    w = max(-1.0, min(1.0, abs(float(q[3]))))
+    return math.degrees(2.0 * math.acos(w))
+
+
+def _quat_axis_angle(axis: Vec3, angle_rad: float) -> Quat4:
+    a = normalize(axis)
+    s = math.sin(0.5 * angle_rad)
+    return (a[0] * s, a[1] * s, a[2] * s, math.cos(0.5 * angle_rad))
+
+
+def align_ee_to_object_pose(
+    *,
+    ee_pose: Pose,
+    held_pose: Pose,
+    rim_bottom: Vec3,
+    target_object_quat: Quat4,
+    held_axis_label: str = "+z",
+    symmetry_axis: Vec3 | None = None,
+    symmetry_deg: float | None = None,
+) -> AlignedInsertPose:
+    """Re-orient the EE so the held marker matches the **full** target marker pose.
+
+    Unlike :func:`align_ee_to_object_axis` (single-axis, yaw preserved), this
+    aligns all three axes of ``held_pose`` (held grasp marker, e.g. box bottom)
+    to ``target_object_quat`` (target marker, e.g. slot). Use for non-round held
+    objects (boxes) where yaw matters.
+
+    ``symmetry_deg`` (e.g. 180 for a rectangular box) lets the solver pick the
+    nearest equivalent target obtained by rotating it about ``symmetry_axis``
+    (world/execution frame; default target +Z), minimising the EE rotation.
+    """
+    q_ee_now = quat_normalize(pose_quat_xyzw(ee_pose))
+    q_obj = quat_normalize(pose_quat_xyzw(held_pose))
+    q_ee_obj = quat_normalize(quat_multiply(quat_conjugate(q_ee_now), q_obj))
+    p_ee_obj = rotate_vector_by_quat_inverse(vec_sub(xyz(held_pose), xyz(ee_pose)), q_ee_now)
+
+    q_target = quat_normalize(target_object_quat)
+    candidates = [q_target]
+    if symmetry_deg is not None and float(symmetry_deg) > 1e-6:
+        step = float(symmetry_deg)
+        n = max(1, int(round(360.0 / step)))
+        axis = (
+            normalize(symmetry_axis)
+            if symmetry_axis is not None
+            else rotate_vector_by_quat((0.0, 0.0, 1.0), q_target)
+        )
+        candidates = [
+            quat_normalize(quat_multiply(_quat_axis_angle(axis, math.radians(step * k)), q_target))
+            for k in range(n)
+        ]
+
+    def _rot_to(qt: Quat4) -> float:
+        return _quat_angle_deg(quat_multiply(qt, quat_conjugate(q_obj)))
+
+    q_obj_new = min(candidates, key=_rot_to)
+    correction_deg = _rot_to(q_obj_new)
+    q_ee_new = quat_normalize(quat_multiply(q_obj_new, quat_conjugate(q_ee_obj)))
+    if (
+        q_ee_new[0] * q_ee_now[0] + q_ee_new[1] * q_ee_now[1]
+        + q_ee_new[2] * q_ee_now[2] + q_ee_new[3] * q_ee_now[3]
+    ) < 0.0:
+        q_ee_new = (-q_ee_new[0], -q_ee_new[1], -q_ee_new[2], -q_ee_new[3])
+    p_ee_new = vec_sub(rim_bottom, rotate_vector_by_quat(p_ee_obj, q_ee_new))
+    axis_after = rotate_vector_by_quat(axis_vector_from_label(held_axis_label), q_obj_new)
+    return AlignedInsertPose(
+        rim=p_ee_new,
+        orientation=q_ee_new,
+        correction_deg=correction_deg,
         object_axis_after=normalize(axis_after),
     )
 

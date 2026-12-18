@@ -86,6 +86,7 @@ from robot_action_composer.task_runtime.ee_motion_frame import (
 from robot_action_composer.task_runtime.placement import (
     align_correction,
     align_ee_to_object_axis,
+    align_ee_to_object_pose,
     compute_insert_geometry,
     feedback_pose_as_eef,
     object_axis_in_world,
@@ -694,8 +695,12 @@ def skill_insert(
         max_align_corr：补偿上限（米），默认 0.03。
         max_tilt_deg：管轴与插入轴允许夹角，默认 15°（超出只告警）。
         retreat_distance：松爪后沿插入轴**反向**退出的距离，默认等于 insert_depth。
-        align_orientation：默认 true；把手中物体 held_axis 用最小旋转对齐到
+        align_orientation：默认 true（等同 ``axis``）；把手中物体 held_axis 用最小旋转对齐到
             -insert_axis（保留绕轴 yaw），并重算 EE 位置使物体底部落在孔口。
+            ``full``：把 held 标记点（held_grasp_id）完整 6D 姿态对齐到目标标记点
+            （grasp_id），用于箱体等非回转体（yaw 必须正确）。``false``/``none`` 仅平移。
+        align_symmetry_deg：仅 ``full`` 生效；目标绕其 +Z 的对称步长（如矩形箱 180），
+            自动取旋转最小的等效目标。
         held_axis：手中物体参与对齐的局部轴，默认 ``+z``。
         feedback_step：大于零时启用分段反馈插入（米）；默认关闭。
             要求 stamped + hover_compensate + live_align_compensate，motion_frame_id
@@ -725,6 +730,7 @@ def skill_insert(
     base_f = str(ctx.frame_id).strip() or "base_link"
     exec_f = _pick_execution_frame_id(ctx, params.get("motion_frame_id"))
     tft = _pick_tf_timeout(params.get("tf_lookup_timeout"))
+    _refresh_live_base_pose_if_available(ctx)
 
     binding = _binding_params_for_pick(params, pick)
     target_path, target_offset = resolve_pick_object_binding(
@@ -757,7 +763,21 @@ def skill_insert(
         raise ValueError("single_arm.insert requires insert_depth")
     approach_distance = float(params.get("approach_distance", 0.05))
     insert_axis = str(params.get("insert_axis") or "-z")
-    insert_dir = object_axis_in_world(target_pose, insert_axis)
+    axis_frame = str(params.get("insert_axis_frame") or "object").strip().lower()
+    if axis_frame == "grasp":
+        axis_pose = _clone_pose(target_pose)
+        target_grasp_prim = resolve_grasp_prim_path(
+            binding, objects=ctx.objects, object_prim_path=target_path
+        )
+        if target_grasp_prim:
+            q_loc = resolve_object_local_orient_from_grasp_prim(target_path, target_grasp_prim)
+            set_pose_quat_xyzw(
+                axis_pose,
+                quat_normalize(quat_multiply(pose_quat_xyzw(axis_pose), q_loc)),
+            )
+        insert_dir = object_axis_in_world(axis_pose, insert_axis)
+    else:
+        insert_dir = object_axis_in_world(target_pose, insert_axis)
 
     live_compensate = bool(params.get("live_align_compensate", True))
     max_align_corr = float(params.get("max_align_corr", 0.03))
@@ -830,9 +850,66 @@ def skill_insert(
             (float(ori_raw[0]), float(ori_raw[1]), float(ori_raw[2]), float(ori_raw[3]))
         )
 
-    align_orientation = bool(params.get("align_orientation", True))
+    align_raw = params.get("align_orientation", True)
+    if isinstance(align_raw, str):
+        align_mode = align_raw.strip().lower()
+        if align_mode in ("true", "axis", "yes", "1"):
+            align_mode = "axis"
+        elif align_mode in ("false", "none", "no", "0", ""):
+            align_mode = "none"
+        elif align_mode != "full":
+            raise ValueError(
+                f"{label}: align_orientation must be true/false/'axis'/'full'/'none', got {align_raw!r}"
+            )
+    else:
+        align_mode = "axis" if bool(align_raw) else "none"
+    align_orientation = align_mode != "none"
     held_axis_label = str(params.get("held_axis") or "+z")
-    if align_orientation:
+    if align_mode == "full":
+        if explicit_ori is not None:
+            raise ValueError(f"{label}: align_orientation=full conflicts with ee_base_orientation")
+        target_q = quat_normalize(pose_quat_xyzw(target_pose))
+        target_grasp_prim = resolve_grasp_prim_path(
+            binding, objects=ctx.objects, object_prim_path=target_path
+        )
+        if target_grasp_prim:
+            q_loc = resolve_object_local_orient_from_grasp_prim(target_path, target_grasp_prim)
+            target_q = quat_normalize(quat_multiply(target_q, q_loc))
+        held_key = str(params.get("held_object_key") or "").strip()
+        held_grasp = str(params.get("held_grasp_id") or "").strip()
+        held_full = _clone_pose(held_in_exec)
+        if held_key and held_grasp:
+            held_binding = {"object_key": held_key, "grasp_id": held_grasp}
+            held_obj_path, _ = resolve_pick_object_binding(
+                held_binding, objects=ctx.objects, active_object=None, cache=ctx.grasp_offset_cache
+            )
+            held_grasp_prim = resolve_grasp_prim_path(
+                held_binding, objects=ctx.objects, object_prim_path=held_obj_path
+            )
+            if held_grasp_prim:
+                q_hloc = resolve_object_local_orient_from_grasp_prim(held_obj_path, held_grasp_prim)
+                set_pose_quat_xyzw(
+                    held_full,
+                    quat_normalize(quat_multiply(pose_quat_xyzw(held_full), q_hloc)),
+                )
+        sym_raw = params.get("align_symmetry_deg")
+        aligned = align_ee_to_object_pose(
+            ee_pose=align_in_exec,
+            held_pose=held_full,
+            rim_bottom=xyz(target_pose),
+            target_object_quat=target_q,
+            held_axis_label=held_axis_label,
+            symmetry_axis=vec_scale(insert_dir, -1.0),
+            symmetry_deg=float(sym_raw) if sym_raw is not None else None,
+        )
+        rim_ee = aligned.rim
+        ori = aligned.orientation
+        tube_axis_w = aligned.object_axis_after
+        print(
+            f"[Insert] full 6D align held marker -> target marker "
+            f"(rotation {aligned.correction_deg:.1f}deg)"
+        )
+    elif align_orientation:
         aligned = align_ee_to_object_axis(
             ee_pose=align_in_exec,
             held_pose=held_in_exec,
@@ -918,6 +995,8 @@ def skill_insert(
         skip_gripper: bool = True,
         settle: bool = False,
         skip_arrival: bool = False,
+        movel_duration: float | None = None,
+        wait_gripper_open_min: float | None = None,
     ) -> ArmStage:
         return ArmStage(
             name,
@@ -925,7 +1004,27 @@ def skill_insert(
             skip_gripper_command=skip_gripper,
             wait_gripper_settle=settle,
             skip_arrival_check=skip_arrival,
+            movel_duration=movel_duration,
+            wait_gripper_open_min=wait_gripper_open_min,
         )
+
+    raw_unhook = params.get("release_unhook_offsets")
+    release_unhook_offsets: list[tuple[float, float, float]] = []
+    if raw_unhook is not None:
+        if not isinstance(raw_unhook, (list, tuple)):
+            raise ValueError(f"{label}: release_unhook_offsets must be a list of [dx, dy, dz], got {raw_unhook!r}")
+        for ui, item in enumerate(raw_unhook):
+            if not isinstance(item, (list, tuple)) or len(item) != 3:
+                raise ValueError(f"{label}: release_unhook_offsets[{ui}] must be [dx, dy, dz], got {item!r}")
+            release_unhook_offsets.append((float(item[0]), float(item[1]), float(item[2])))
+
+    raw_unhook_dur = params.get("release_unhook_movel_duration")
+    unhook_movel_dur = float(raw_unhook_dur) if raw_unhook_dur is not None else None
+    base_movel_dur = (
+        float(params["arm_movel_duration"])
+        if params.get("arm_movel_duration") is not None
+        else None
+    )
 
     def _post_stages(
         rim: tuple[float, float, float],
@@ -944,11 +1043,30 @@ def skill_insert(
                 gripper_open,
                 skip_gripper=False,
                 settle=True,
+                wait_gripper_open_min=(0.96 if gripper_open >= 0.5 else None),
             )
         )
+        retreat_origin = deep
+        for ui, off_tool in enumerate(release_unhook_offsets):
+            off_exec = rotate_vector_by_quat(off_tool, ori)
+            unhook_pos = (
+                deep[0] + off_exec[0],
+                deep[1] + off_exec[1],
+                deep[2] + off_exec[2],
+            )
+            stages.append(
+                _stage(
+                    f"TaskQ-Insert-5b-Unhook-{ui + 1}",
+                    unhook_pos,
+                    gripper_open,
+                    skip_gripper=False,
+                    movel_duration=unhook_movel_dur,
+                )
+            )
+            retreat_origin = unhook_pos
         if retreat_distance > 1e-9:
             retreat = retreat_point(
-                deep=deep,
+                deep=retreat_origin,
                 insert_dir=geometry.insert_dir,
                 distance=retreat_distance,
             )
@@ -958,6 +1076,9 @@ def skill_insert(
                     retreat,
                     gripper_open,
                     skip_gripper=False,
+                    movel_duration=(
+                        base_movel_dur if (release_unhook_offsets and unhook_movel_dur is not None) else None
+                    ),
                 )
             )
         return stages
@@ -1645,9 +1766,193 @@ def skill_slide_in_on_pallet(
     )
 
 
+def _held_marker_pose(ctx: QueueRuntimeContext, params: Mapping[str, Any], *, label: str) -> tuple[Pose, str]:
+    """Live held-object marker pose (position + **marker** orientation) in ``ctx.frame_id``."""
+    held = resolve_held_object_pose(ctx, params)
+    if held is None:
+        raise ValueError(f"{label} requires held_object_key/held_grasp_id (or held_object_prim_path)")
+    pose, held_label = held
+    out = _clone_pose(pose)
+    key = str(params.get("held_object_key") or "").strip()
+    grasp = str(params.get("held_grasp_id") or "").strip()
+    if key and grasp:
+        binding = {"object_key": key, "grasp_id": grasp}
+        obj_path, _ = resolve_pick_object_binding(
+            binding, objects=ctx.objects, active_object=None, cache=ctx.grasp_offset_cache
+        )
+        grasp_prim = resolve_grasp_prim_path(binding, objects=ctx.objects, object_prim_path=obj_path)
+        if grasp_prim:
+            q_loc = resolve_object_local_orient_from_grasp_prim(obj_path, grasp_prim)
+            set_pose_quat_xyzw(out, quat_normalize(quat_multiply(pose_quat_xyzw(out), q_loc)))
+    return out, held_label
+
+
+def skill_move_held_to(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any]
+) -> tuple[list[StageTarget], ExecutionMeta]:
+    """把手中物体的标记点（held_grasp_id）移动到目标物体标记点（grasp_id）的位姿。
+
+    用于"按场景标定点"摆放手中物体，如倒料：``black_box/mouth -> hopper/pour_tip``。
+    抓取关系由实时 EE 与手中物位姿测得（刚体假设），再反算 EE 目标。
+
+    params:
+        arm: ``left`` | ``right``（必填）。
+        held_object_key / held_grasp_id（或 held_object_prim_path）：手中物体及其标记点。
+        object_key / grasp_id（或 object_prim_path / grasp_prim_path）：目标标记点。
+        target_offset: 可选 [x,y,z]，在**目标标记点局部系**下的附加位移（米）。
+        target_orientation_rpy: 可选 [r,p,y]（弧度），在目标标记点局部系右乘。
+        align_orientation: ``full``（默认，6D）| ``level``（仅对齐 +Z）| ``none``（仅平移，保持当前姿态）。
+        align_symmetry_deg: 可选，``full`` 时目标绕其 +Z 的对称步长（如矩形箱 180）。
+        prepare_offset: 可选 [x,y,z]，目标标记点局部系；先到 target+offset（已是最终姿态）再到目标。
+        max_rotation_deg: 可选，对齐所需旋转超过该值则报错（防止大幅翻腕）。
+        gripper: 可选；不写则不发夹爪指令。
+        motion_frame_id / arm_movel_duration / ee_target_frame / ee_command_frame / tf_lookup_timeout。
+    """
+    label = "single_arm.move_held_to"
+    arm = str(params.get("arm", "")).strip().lower()
+    if arm not in ("left", "right"):
+        raise ValueError(f"{label}: 'arm' must be 'left' or 'right', got {params.get('arm')!r}")
+    arm_side = ArmSide.RIGHT if arm == "right" else ArmSide.LEFT
+    iface = ctx.interface
+    handler = iface.right_arm_handler if arm_side == ArmSide.RIGHT else iface.left_arm_handler
+    if handler is None:
+        raise TypeError(f"{label}: {arm} arm handler is not available")
+    base_f = str(ctx.frame_id).strip() or "base_link"
+    tft = _pick_tf_timeout(params.get("tf_lookup_timeout"))
+    _refresh_live_base_pose_if_available(ctx)
+
+    binding: dict[str, Any] = {}
+    for key in ("object_prim_path", "object_key", "grasp_id", "grasp_prim_path", "object_position_offset"):
+        if params.get(key) is not None:
+            binding[key] = params[key]
+    if not (binding.get("object_prim_path") or binding.get("object_key")):
+        raise ValueError(f"{label} requires object_key/object_prim_path for the target marker")
+    target_path, target_offset = resolve_pick_object_binding(
+        binding, objects=ctx.objects, active_object=None, cache=ctx.grasp_offset_cache
+    )
+    target_pose, _obj_orient, exec_f = _resolve_object_target_pose_from_pick_like_params(
+        ctx=ctx,
+        object_prim_path=target_path,
+        object_position_offset=target_offset,
+        motion_frame_id=params.get("motion_frame_id"),
+        tf_lookup_timeout=tft,
+        label=label,
+        object_role="move_held_target",
+        arm_side=arm,
+    )
+    q_target = quat_normalize(pose_quat_xyzw(target_pose))
+    grasp_prim = resolve_grasp_prim_path(binding, objects=ctx.objects, object_prim_path=target_path)
+    if grasp_prim:
+        q_target = quat_normalize(
+            quat_multiply(q_target, resolve_object_local_orient_from_grasp_prim(target_path, grasp_prim))
+        )
+    rpy = params.get("target_orientation_rpy")
+    if rpy is not None:
+        r, p, y = param_vec3(params, "target_orientation_rpy", (0.0, 0.0, 0.0))
+        q_target = quat_normalize(quat_multiply(q_target, euler_rpy_to_quat_xyzw(r, p, y)))
+    p_target = vec_add(
+        xyz(target_pose),
+        rotate_vector_by_quat(param_vec3(params, "target_offset", (0.0, 0.0, 0.0)), q_target),
+    )
+
+    def _to_exec(pose: Pose, what: str) -> Pose:
+        if exec_f == base_f:
+            return pose
+        out = iface.transform_pose(pose, base_f, exec_f, timeout=tft)
+        if out is None:
+            raise RuntimeError(f"{label}: TF {base_f!r} -> {exec_f!r} failed for {what}")
+        return out
+
+    ee_params = dict(params)
+    ee_params["motion_frame_id"] = base_f
+    tcp_pose, _ = read_current_ee_pose_in_motion_frame(iface, handler, base_f, ee_params, label=label)
+    eef_pose = feedback_pose_as_eef(ctx, tcp_pose, arm_side, tft)
+    ee_now = _to_exec(eef_pose if eef_pose is not None else tcp_pose, "current EE pose")
+    held_pose, held_label = _held_marker_pose(ctx, params, label=label)
+    held_now = _to_exec(held_pose, "held object pose")
+
+    mode = str(params.get("align_orientation", "full") or "full").strip().lower()
+    if mode == "full":
+        sym = params.get("align_symmetry_deg")
+        aligned = align_ee_to_object_pose(
+            ee_pose=ee_now,
+            held_pose=held_now,
+            rim_bottom=p_target,
+            target_object_quat=q_target,
+            symmetry_axis=rotate_vector_by_quat((0.0, 0.0, 1.0), q_target),
+            symmetry_deg=float(sym) if sym is not None else None,
+        )
+        p_ee, q_ee, rot_deg = aligned.rim, aligned.orientation, aligned.correction_deg
+    elif mode == "level":
+        aligned = align_ee_to_object_axis(
+            ee_pose=ee_now,
+            held_pose=held_now,
+            rim_bottom=p_target,
+            desired_object_axis=rotate_vector_by_quat((0.0, 0.0, 1.0), q_target),
+        )
+        p_ee, q_ee, rot_deg = aligned.rim, aligned.orientation, aligned.correction_deg
+    elif mode == "none":
+        q_ee = quat_normalize(pose_quat_xyzw(ee_now))
+        p_ee = vec_add(p_target, vec_sub(xyz(ee_now), xyz(held_now)))
+        rot_deg = 0.0
+    else:
+        raise ValueError(f"{label}: align_orientation must be full|level|none, got {mode!r}")
+    max_rot = params.get("max_rotation_deg")
+    if max_rot is not None and rot_deg > float(max_rot):
+        raise ValueError(
+            f"{label}: aligning {held_label} needs {rot_deg:.1f}deg > max_rotation_deg={float(max_rot):.1f}"
+        )
+
+    _apply_arm_movel_duration(ctx, duration=params.get("arm_movel_duration"), label=label)
+    grip_raw = params.get("gripper")
+    grip_default = getattr(ctx, "gripper_for_return_home", None)
+    if grip_default is None:
+        grip_default = ctx.gripper_closed
+    grip = float(grip_raw) if grip_raw is not None else float(grip_default)
+    arm_stages: list[ArmStage] = []
+    if params.get("prepare_offset") is not None:
+        prep = rotate_vector_by_quat(param_vec3(params, "prepare_offset", (0.0, 0.0, 0.0)), q_target)
+        arm_stages.append(
+            ArmStage(
+                "TaskQ-MoveHeld-1-Prepare",
+                ArmTarget(pose=pose_from_tuple(vec_add(p_ee, prep), q_ee), gripper=grip),
+                skip_gripper_command=grip_raw is None,
+            )
+        )
+    arm_stages.append(
+        ArmStage(
+            "TaskQ-MoveHeld-2-Target",
+            ArmTarget(pose=pose_from_tuple(p_ee, q_ee), gripper=grip),
+            skip_gripper_command=grip_raw is None,
+        )
+    )
+    log_sub(
+        f"move_held {arm}: {short_prim(held_label)} -> {short_prim(grasp_prim or target_path)} "
+        f"@ {fmt_xyz(p_target)} align={mode}({rot_deg:.1f}deg) ({exec_f})"
+    )
+    stages = _stages_in_command_ee_frame(
+        ctx,
+        assign_to_arm(arm_stages, arm_side),
+        arm_side=arm_side,
+        ee_target_frame=params.get("ee_target_frame"),
+        ee_command_frame=params.get("ee_command_frame"),
+        tf_lookup_timeout=tft,
+        label=label,
+    )
+    if ctx.use_stamped:
+        for st in stages:
+            st.frame_id = exec_f
+    return stages, ExecutionMeta(
+        send_mode=_stamped_mode(ctx),
+        frame_id=exec_f,
+        warn_prefix="TaskQ move_held_to timeout",
+    )
+
+
 def register_single_arm_skills() -> None:
     register_skill("single_arm.pick", skill_pick)
     register_skill("single_arm.move_to_object", skill_move_to_object)
+    register_skill("single_arm.move_held_to", skill_move_held_to)
     register_skill("single_arm.place", skill_place)
     register_skill("single_arm.insert", skill_insert)
     register_skill("single_arm.goto_cache_pose", skill_goto_cache_pose)

@@ -16,7 +16,7 @@ from robot_action_composer.task_chain import (
 _FORBIDDEN_ROOT_KEYS: frozenset[str] = frozenset({"pick", "place", "handover", "carry", "drawer"})
 # skill_params / objects / active_object / stream / chain / judge live on task or scene root but are not runtime_defaults
 _STRIPPED_ROOT_KEYS: frozenset[str] = frozenset(
-    {"skill_params", "objects", "active_object", "stream", "chain", "judge"}
+    {"skill_params", "objects", "active_object", "stream", "chain", "judge", "cinematography"}
 )
 RUNTIME_DEFAULTS_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
@@ -93,10 +93,12 @@ def load_task_dict_from_yaml(path: Path) -> dict[str, Any]:
 
 
 def _should_skip_task_cfg_path(path: Path, *, root: Path) -> bool:
-    """Skip hidden path segments and ``__pycache__`` under ``task_configs``."""
+    """Skip hidden path segments, ``__pycache__``, and companion ``*.camera.yaml`` scripts."""
     try:
         rel = path.relative_to(root)
     except ValueError:
+        return True
+    if path.name.lower().endswith((".camera.yaml", ".camera.yml")):
         return True
     return any(part == "__pycache__" or part.startswith(".") for part in rel.parts)
 

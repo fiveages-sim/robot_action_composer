@@ -178,6 +178,10 @@ _MODE_TOKENS = {
     "BASE_UNLOCK": ("base_locked", False),
     "ARMS_COUPLED": ("arms_coupled", True),
     "ARMS_INDEPENDENT": ("arms_coupled", False),
+    "LEFT_ARM_ENABLE": ("left_arm_active", True),
+    "LEFT_ARM_DISABLE": ("left_arm_active", False),
+    "RIGHT_ARM_ENABLE": ("right_arm_active", True),
+    "RIGHT_ARM_DISABLE": ("right_arm_active", False),
     "BODY_RELATIVE": ("body_mode", "relative"),
     "BODY_FREE": ("body_mode", "free"),
     "BODY_LOCK": ("body_mode", "locked"),
@@ -572,7 +576,11 @@ class DryRun:
             n = max(1, min(cfg.max_sweep_samples, n))
         m = self.robot.modes
         body_mode = {"relative": "relative", "free": "free", "locked": "locked", "tracking": "free"}.get(m.body_mode, "free")
-        locked = self.custom_locked if m.body_mode == "custom" else set()
+        locked = set(self.custom_locked) if m.body_mode == "custom" else set()
+        if not m.left_arm_active:
+            locked.update(self.model.arm_idx["left"])
+        if not m.right_arm_active:
+            locked.update(self.model.arm_idx["right"])
         res: IkResult | None = None
         for k in range(1, n + 1):
             t = k / n
@@ -664,8 +672,14 @@ class DryRun:
                     coupled_follow = ("left", "right", T_l_to_r)
             res = None
             if given:
-                targets = {s: given.get(s, self.robot.targets.get(s, self.robot.ee_world(s))) for s in ("left", "right")}
-                res = self._move_to(targets, coupled_follow=coupled_follow)
+                active_sides = [
+                    s
+                    for s in ("left", "right")
+                    if (m.left_arm_active if s == "left" else m.right_arm_active)
+                ]
+                targets = {s: given.get(s, self.robot.targets.get(s, self.robot.ee_world(s))) for s in active_sides}
+                if targets:
+                    res = self._move_to(targets, coupled_follow=coupled_follow)
             closing = any(frac < self.robot.grip_open.get(side, 1.0) - 0.3 for side, frac in grips.items())
             for side, frac in grips.items():
                 self._set_gripper(side, frac)
@@ -733,6 +747,10 @@ class DryRun:
             if tok in _MODE_TOKENS:
                 attr, val = _MODE_TOKENS[tok]
                 setattr(m, attr, val)
+                if tok == "LEFT_ARM_ENABLE":
+                    self.robot.targets["left"] = self.robot.ee_world("left")
+                elif tok == "RIGHT_ARM_ENABLE":
+                    self.robot.targets["right"] = self.robot.ee_world("right")
             elif tok.startswith("HEAD_"):
                 m.head_mode = tok
         self._stage = "modes:" + ",".join(str(c) for c in cmds)
@@ -785,7 +803,19 @@ class DryRun:
                 params, objects=getattr(ctx, "objects", None), prim_param="object_prim_path", key_params="object_key", required=True, label=skill
             )
             T = self.world.world_T(str(path))
-            goal = np.array([T[0, 3] + float(params.get("approach_offset_x", -0.20)), T[1, 3] + float(params.get("approach_offset_y", 0.0)), float(params.get("yaw", 0.0))])
+            ox = float(params.get("approach_offset_x", -0.20))
+            oy = float(params.get("approach_offset_y", 0.0))
+            oyaw = float(params.get("yaw", 0.0))
+            offset_frame = str(params.get("offset_frame", "world") or "world").strip().lower()
+            if offset_frame == "object":
+                obj_yaw = math.atan2(float(T[1, 0]), float(T[0, 0]))
+                c, s = math.cos(obj_yaw), math.sin(obj_yaw)
+                gx = float(T[0, 3]) + c * ox - s * oy
+                gy = float(T[1, 3]) + s * ox + c * oy
+                gyaw = math.atan2(math.sin(obj_yaw + oyaw), math.cos(obj_yaw + oyaw))
+                goal = np.array([gx, gy, gyaw])
+            else:
+                goal = np.array([float(T[0, 3]) + ox, float(T[1, 3]) + oy, oyaw])
         elif skill == "nav.navigate_to_pose":
             goal = np.array([float(params["x"]), float(params["y"]), float(params.get("yaw", 0.0))])
         elif skill == "nav.navigate_relative":
@@ -808,6 +838,10 @@ class DryRun:
             self._check_state(None)
         self._prev_body_x = None
         self.robot.sync_targets()
+        if str(getattr(ctx, "frame_id", "") or "").strip().lower() != "world" and self.base_path:
+            p_b, q_b = T_to_pose(self._robot_prim_T(self.base_path))
+            ctx.base_world_pos = p_b
+            ctx.base_world_quat = q_b
         self._record(None)
 
     # ------------------------------------------------------------ segments

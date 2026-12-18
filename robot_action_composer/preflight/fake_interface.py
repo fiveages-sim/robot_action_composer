@@ -43,6 +43,8 @@ class ModeState:
     fsm: str = "UNKNOWN"
     base_locked: bool = False
     arms_coupled: bool = False
+    left_arm_active: bool = True
+    right_arm_active: bool = True
     body_mode: str = "custom"  # relative | free | locked | custom | tracking
     home_joint_ref: bool = False
     head_mode: str = ""
@@ -52,6 +54,8 @@ class ModeState:
             "fsm": self.fsm,
             "base_locked": self.base_locked,
             "arms_coupled": self.arms_coupled,
+            "left_arm_active": self.left_arm_active,
+            "right_arm_active": self.right_arm_active,
             "body_mode": self.body_mode,
             "home_joint_ref": self.home_joint_ref,
         }

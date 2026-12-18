@@ -31,6 +31,7 @@ from .insert import (  # noqa: F401
     InsertGeometry,
     align_correction,
     align_ee_to_object_axis,
+    align_ee_to_object_pose,
     compute_insert_geometry,
     retreat_point,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "InsertGeometry",
     "align_correction",
     "align_ee_to_object_axis",
+    "align_ee_to_object_pose",
     "axis_vector_from_label",
     "compute_insert_geometry",
     "feedback_pose_as_eef",

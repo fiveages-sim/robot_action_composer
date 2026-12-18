@@ -163,6 +163,18 @@ class ManagedIsaacProcess:
         self.log_path: Path = _default_log_path()
         self.ready_file: Path = _default_ready_path()
         self.ready_file.unlink(missing_ok=True)
+        self.sdg_socket_path: Path | None = None
+        self._owned_sdg_runtime: Path | None = None
+
+        proc_env = dict(os.environ)
+        if not proc_env.get("FASIM_SDG_RUNTIME", "").strip():
+            dom = proc_env.get("ROS_DOMAIN_ID", "0").strip() or "0"
+            self._owned_sdg_runtime = Path(f"/tmp/rac_fasim_sdg_d{dom}_{os.getpid()}")
+            self._owned_sdg_runtime.mkdir(parents=True, exist_ok=True)
+            proc_env["FASIM_SDG_RUNTIME"] = str(self._owned_sdg_runtime)
+            self.sdg_socket_path = self._owned_sdg_runtime / "capture.sock"
+        else:
+            self.sdg_socket_path = Path(proc_env["FASIM_SDG_RUNTIME"]).expanduser().resolve() / "capture.sock"
 
         runner = find_fasim_isaac_runner()
         cmd: list[str] = [
@@ -190,6 +202,7 @@ class ManagedIsaacProcess:
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(self.usd_path.parent),
+            env=proc_env,
             stdin=subprocess.DEVNULL,
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
@@ -240,6 +253,9 @@ class ManagedIsaacProcess:
                         pid_val = data.get("pid")
                         if isinstance(pid_val, int) and pid_val > 0:
                             self._runner_pid = pid_val
+                        sock_val = str(data.get("sdg_socket") or "").strip()
+                        if sock_val:
+                            self.sdg_socket_path = Path(sock_val)
                         break
             if time.monotonic() >= deadline:
                 tail = _tail_text(self.log_path)
@@ -342,6 +358,13 @@ class ManagedIsaacProcess:
             self.ready_file.unlink(missing_ok=True)
         except Exception:
             pass
+        if self._owned_sdg_runtime is not None:
+            try:
+                (self._owned_sdg_runtime / "capture.sock").unlink(missing_ok=True)
+                self._owned_sdg_runtime.rmdir()
+            except Exception:
+                pass
+            self._owned_sdg_runtime = None
         if log_file is not None:
             try:
                 log_file.close()

@@ -484,3 +484,30 @@ def test_probe_sample_body_pose_transforms_world_to_base_footprint() -> None:
     bp_base = DeterministicProbeCollector(interface=iface_base)._sample_body_pose()
     assert bp_base is not None
     assert bp_base["x_m"] == pytest.approx(-0.08)
+
+
+def test_mesh_surface_obstacle_hollow_bin_clearance_and_support() -> None:
+    import numpy as np
+    from robot_action_composer.preflight.usd_world import MeshSurfaceObstacle
+
+    # Open-top U-shaped hopper: floor at z=0.80, back wall at y=0.0 up to z=1.40
+    xs = np.linspace(-0.20, 0.20, 21)
+    ys = np.linspace(0.0, 0.40, 21)
+    zs = np.linspace(0.80, 1.40, 31)
+    gx, gy = np.meshgrid(xs, ys)
+    floor = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, 0.80)])
+    wx, wz = np.meshgrid(xs, zs)
+    back_wall = np.column_stack([wx.ravel(), np.zeros(wx.size), wz.ravel()])
+    obs = MeshSurfaceObstacle("/World/hopper/Mesh_12", np.vstack([floor, back_wall]), thickness=0.005)
+
+    # Point floating inside the open top (well above floor, clear of back wall) must be positive
+    inside_open = np.array([[0.0, 0.25, 1.20]])
+    assert float(obs.signed_distance(inside_open)[0]) > 0.20
+
+    # Point touching the back wall must be negative
+    hitting_wall = np.array([[0.0, 0.002, 1.20]])
+    assert float(obs.signed_distance(hitting_wall)[0]) < 0.0
+
+    # Support surface under a point above the hopper floor must report z=0.80
+    sup = obs.support_z_under(np.array([[0.0, 0.20, 1.00]]), z_tol=0.01)
+    assert sup[0] == pytest.approx(0.80, abs=1e-3)
