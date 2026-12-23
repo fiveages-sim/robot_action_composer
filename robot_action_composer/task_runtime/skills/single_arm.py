@@ -1006,62 +1006,125 @@ def skill_insert(
                 "approach_distance 可能小于夹持点到管底的距离，纠偏将贴着孔沿进行。"
             )
         deep_adj = vec_add(geometry.deep, corr)
-        # 空中先在同一悬停高度横移到孔心正上方，再垂直下探：
-        #   AlignAbove 的 Z 用原本的 approach 高度（不是 rim），保证横移时仍悬空；
-        #   AlignAbove 与 Insert 的 XY 相同 → 下探是纯垂直。
-        #
-        # 到位检查只在 AlignAbove 上做（唯一真正决定成败的一步：XY 必须对准孔心，
-        # 你实测孔心到孔沿只有 2mm 余量）。之后的 Insert / Release / Retreat 一律
-        # 跳过到达判定 —— 它们只是沿已对准的竖直轴往下走，再等 3mm 容差收敛会白等
-        # 十几秒，而且管子进孔后接触力本来就会顶偏，等不到位还会刷超时告警。
+        # 空中先在同一悬停高度横移到孔心正上方，再垂直下探。
+        # 一次 corr 不够：运控稳态误差约 10mm，而试管半径 8mm、孔径 10mm，
+        # 管心偏离超过约 2mm 就会搁在孔沿上。所以横移后再测一次，把剩余偏差
+        # 加进下探目标。松爪也改到下探之后：管心仍偏离孔心时不张开，
+        # 避免手指扫过试管把它打出架子。
         align_adj = vec_add(geometry.approach, corr)
-        stages = [
-            # AlignAbove 也跳过「等到 1.5mm」的判定。
-            # 实测运控在这一步的稳态误差约 10mm（日志 pos_dist=0.0102，等满 8s 超时），
-            # 收紧阈值只会变成固定 8 秒空等，并不能真的把管子挪得更准 ——
-            # 真正的精度来自上面的 corr（把偏差算进目标），不是靠等。
-            _stage(
-                "TaskQ-Insert-2-AlignAbove",
-                align_adj,
-                0.0,
-                skip_arrival=True,
-                settle=True,
-            ),
-            # 下探：沿已对准的竖直轴往下，同样只给固定时间。
-            _stage(
-                "TaskQ-Insert-3-Insert",
-                deep_adj,
-                0.0,
-                skip_arrival=True,
-                settle=True,
-            ),
-            _stage(
-                "TaskQ-Insert-4-Release",
-                deep_adj,
-                gripper_open,
-                skip_gripper=False,
-                settle=True,
-                skip_arrival=True,
-            ),
-        ]
-        if retreat_distance > 1e-9:
-            retreat = retreat_point(
-                deep=deep_adj,
-                insert_dir=geometry.insert_dir,
-                distance=retreat_distance,
+        insert_pose = [deep_adj]
+        seat_xy_m = 0.004
+
+        def _read_bottom() -> tuple[float, float, float] | None:
+            held_live = resolve_held_object_pose(ctx, params)
+            if held_live is None:
+                return None
+            bottom_now = xyz(_held_in_exec(held_live[0]))
+            if not all(math.isfinite(v) for v in bottom_now):
+                return None
+            return bottom_now
+
+        def _keep_closed(reason: str) -> SkillPlan:
+            print(f"[Insert] WARN {reason}; gripper stays closed")
+            ctx.gripper_for_return_home = 0.0
+            return SkillPlan([], meta)
+
+        def _release_if_seated() -> SkillPlan:
+            bottom_now = _read_bottom()
+            if bottom_now is None:
+                return _keep_closed("tube pose lost before release")
+            rim_xy = xyz(target_pose)
+            dx = float(rim_xy[0]) - float(bottom_now[0])
+            dy = float(rim_xy[1]) - float(bottom_now[1])
+            err = math.hypot(dx, dy)
+            below = float(rim_xy[2]) - float(bottom_now[2])
+            print(
+                f"[Insert] seat check bottom=({bottom_now[0]:.3f},{bottom_now[1]:.3f},"
+                f"{bottom_now[2]:.3f}) |xy|={err:.4f}m below_rim={below:+.4f}m"
             )
-            stages.append(
+            # 管底已经低于孔口 20mm 时，试管在孔里。此时管底 XY 会因倾斜
+            # 偏离孔心（这次实测 17mm，同时 below_rim=+57mm），4mm 阈值会误判
+            # 并保持夹紧，随后抬手把管子带出孔。搁在板面上的失败是 below_rim≈0。
+            inserted = below >= 0.020 and err <= 0.025
+            aligned = err <= seat_xy_m and below >= -0.008
+            if not (inserted or aligned):
+                return _keep_closed(
+                    f"tube is not in the hole (|xy|={err:.4f}m, below_rim={below:+.4f}m)"
+                )
+            ctx.gripper_for_return_home = float(gripper_open)
+            release_at = insert_pose[0]
+            release_stages = [
                 _stage(
-                    "TaskQ-Insert-5-Retreat",
-                    retreat,
+                    "TaskQ-Insert-4-Release",
+                    release_at,
                     gripper_open,
                     skip_gripper=False,
+                    settle=True,
                     skip_arrival=True,
                 )
+            ]
+            if retreat_distance > 1e-9:
+                retreat = retreat_point(
+                    deep=release_at,
+                    insert_dir=geometry.insert_dir,
+                    distance=retreat_distance,
+                )
+                release_stages.append(
+                    _stage(
+                        "TaskQ-Insert-5-Retreat",
+                        retreat,
+                        gripper_open,
+                        skip_gripper=False,
+                        skip_arrival=True,
+                    )
+                )
+            return SkillPlan(_finalize(release_stages), meta)
+
+        def _descend_after_realign() -> SkillPlan:
+            bottom_now = _read_bottom()
+            if bottom_now is None:
+                return _keep_closed("tube pose lost before insertion")
+            rim_xy = xyz(target_pose)
+            dx = float(rim_xy[0]) - float(bottom_now[0])
+            dy = float(rim_xy[1]) - float(bottom_now[1])
+            err = math.hypot(dx, dy)
+            print(
+                f"[Insert] second hover bottom=({bottom_now[0]:.3f},{bottom_now[1]:.3f},"
+                f"{bottom_now[2]:.3f}) corr_xy=({dx:.4f},{dy:.4f}) |corr_xy|={err:.4f}m"
             )
-        # Insert 之后按固定时间补偿：skip_arrival 不再等 MPC 收敛，这里给足
-        # 下探与松爪的时间，避免松爪发生在管子还没到底的时候。
-        return _finalize(stages)
+            limit = float(max_align_corr)
+            if limit > 0.0 and err > limit:
+                return _keep_closed(
+                    f"second alignment {err:.4f}m exceeds max_align_corr={limit:.4f}m"
+                )
+            insert_pose[0] = vec_add(insert_pose[0], (dx, dy, 0.0))
+            return SkillPlan(
+                _finalize([
+                    _stage(
+                        "TaskQ-Insert-3-Insert",
+                        insert_pose[0],
+                        0.0,
+                        skip_arrival=True,
+                        settle=True,
+                    )
+                ]),
+                meta,
+                _release_if_seated,
+            )
+
+        return SkillPlan(
+            _finalize([
+                _stage(
+                    "TaskQ-Insert-2-AlignAbove",
+                    align_adj,
+                    0.0,
+                    skip_arrival=True,
+                    settle=True,
+                )
+            ]),
+            meta,
+            _descend_after_realign,
+        )
 
     ctx.task_cfg = replace(
         ctx.task_cfg, common=qt.common, pick=qt.pick, place=qt.place

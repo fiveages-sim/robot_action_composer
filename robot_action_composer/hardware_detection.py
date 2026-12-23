@@ -12,6 +12,8 @@ SIMULATION_ROS2_CONTROL_PLUGINS = {
     "gz_ros2_control/GazeboSimSystem",
     # In-process Controller Manager (FaSim ROS2ControlLaunch / Isaac Sim 6.2).
     "isaacsim_ros2_control/IsaacSimSystem",
+    # In-process Controller Manager inside FaSim-Motrix.
+    "motrix_ros2_control/MotrixSystem",
     # "mock_components/GenericSystem",
 }
 
