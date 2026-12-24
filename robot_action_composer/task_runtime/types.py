@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any, Mapping, Union
@@ -218,3 +218,18 @@ def block_spec_from_mapping(raw: Mapping[str, Any]) -> QueueBlock:
         run_on=run_on,
         skip_when_not_first_scene=skip_nf,
     )
+
+
+def is_navigation_skill(spec: BlockSpec) -> bool:
+    return spec.skill.startswith("nav.")
+
+
+def queue_has_navigation(blocks: Iterable[QueueBlock | Mapping[str, Any]]) -> bool:
+    """Check parsed blocks or a rendered stream queue, stopping at the first nav skill."""
+    def has_nav(block: QueueBlock | Mapping[str, Any]) -> bool:
+        spec = block_spec_from_mapping(block) if isinstance(block, Mapping) else block
+        if isinstance(spec, ParallelSpec):
+            return any(is_navigation_skill(child) for child in spec.skills)
+        return is_navigation_skill(spec)
+
+    return any(has_nav(block) for block in blocks)
