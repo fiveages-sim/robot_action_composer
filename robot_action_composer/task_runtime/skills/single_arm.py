@@ -999,6 +999,7 @@ def skill_insert(
         skip_gripper: bool = True,
         settle: bool = False,
         skip_arrival: bool = False,
+        hold_current_pose: bool = False,
         movel_duration: float | None = None,
         wait_gripper_open_min: float | None = None,
     ) -> ArmStage:
@@ -1008,6 +1009,7 @@ def skill_insert(
             skip_gripper_command=skip_gripper,
             wait_gripper_settle=settle,
             skip_arrival_check=skip_arrival,
+            hold_current_pose=hold_current_pose,
             movel_duration=movel_duration,
             wait_gripper_open_min=wait_gripper_open_min,
         )
@@ -1045,6 +1047,11 @@ def skill_insert(
         if compensate:
             stages.append(_stage("TaskQ-Insert-3-FineAlign", rim, 0.0))
         stages.append(_stage("TaskQ-Insert-4-Insert", deep, 0.0))
+        raw_open_min = params.get("wait_gripper_open_min")
+        if raw_open_min is not None:
+            release_open_min: float | None = float(raw_open_min)
+        else:
+            release_open_min = 0.96 if gripper_open >= 0.5 else None
         stages.append(
             _stage(
                 "TaskQ-Insert-5-Release",
@@ -1052,7 +1059,9 @@ def skill_insert(
                 gripper_open,
                 skip_gripper=False,
                 settle=True,
-                wait_gripper_open_min=(0.96 if gripper_open >= 0.5 else None),
+                skip_arrival=True,
+                hold_current_pose=True,
+                wait_gripper_open_min=release_open_min,
             )
         )
         retreat_origin = deep

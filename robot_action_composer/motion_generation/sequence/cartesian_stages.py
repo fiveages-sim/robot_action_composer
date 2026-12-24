@@ -2255,27 +2255,61 @@ def _wait_gripper_open_barrier(
     sleep_fn: Callable[[float], None],
 ) -> None:
     wait_s = max(0.0, float(gripper_action_wait))
-    min_open = stage.wait_gripper_open_min
-    if min_open is None or wait_s <= 0.0:
-        sleep_fn(wait_s)
+    if wait_s <= 0.0:
         return
+    min_open = stage.wait_gripper_open_min
     open_indices = [
         idx
         for idx, arm_t in ((0, stage.left), (1, stage.right))
         if arm_t is not None and not arm_t.skip_gripper_command and float(arm_t.gripper) >= 0.5
     ]
-    if not open_indices:
+    close_indices = [
+        idx
+        for idx, arm_t in ((0, stage.left), (1, stage.right))
+        if arm_t is not None and not arm_t.skip_gripper_command and float(arm_t.gripper) < 0.5
+    ]
+    use_open_barrier = min_open is not None and bool(open_indices)
+    # Closing-gripper convergence early-exit: wait at least 0.35s for jaw travel/contact,
+    # then exit once every closing gripper stabilizes (<0.5mm / ~0.006 normalized delta) for 3 polls.
+    close_min_wait = 0.35
+    close_delta_tol = 0.006
+    close_stable_req = 3
+    use_close_barrier = (not use_open_barrier) and bool(close_indices) and wait_s > close_min_wait
+    if not use_open_barrier and not use_close_barrier:
         sleep_fn(wait_s)
         return
     t0 = float(time_now_fn())
     deadline = t0 + wait_s
     poll_dt = max(0.01, min(float(arrival_poll), 0.05))
     elapsed_fallback = 0.0
+    prev_fr: tuple[float | None, float | None] | None = None
+    stable_ticks = 0
     while True:
         fr = _live_gripper_open_fractions(interface)
-        if all(fr[i] is not None and fr[i] >= float(min_open) for i in open_indices):
-            return
         now = float(time_now_fn())
+        eff_elapsed = max(now - t0, elapsed_fallback)
+        if use_open_barrier:
+            if all(fr[i] is not None and fr[i] >= float(min_open) for i in open_indices):
+                return
+        elif use_close_barrier:
+            if all(fr[i] is not None for i in close_indices):
+                if (
+                    eff_elapsed >= close_min_wait
+                    and prev_fr is not None
+                    and all(
+                        prev_fr[i] is not None
+                        and abs(float(fr[i]) - float(prev_fr[i])) <= close_delta_tol
+                        for i in close_indices
+                    )
+                ):
+                    stable_ticks += 1
+                    if stable_ticks >= close_stable_req:
+                        return
+                else:
+                    stable_ticks = 0
+            else:
+                stable_ticks = 0
+            prev_fr = fr
         rem = deadline - now
         if rem <= 0.0 or elapsed_fallback >= wait_s:
             return

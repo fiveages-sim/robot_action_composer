@@ -576,7 +576,7 @@ def skill_fsm_command(
     if raw_then is not None:
         seq.append(_resolve(raw_then, "then"))
 
-    settle = float(params.get("settle_time", 0.3))
+    raw_settle = params.get("settle_time")
     require = bool(params.get("require_confirmed", False))
     timeout = float(params.get("wait_timeout", 8.0))
 
@@ -591,9 +591,11 @@ def skill_fsm_command(
         cname = name_of.get(code, code)
         log_detail(f"[Session] robot.fsm_command → {cname}")
         iface.send_fsm_command(code)
-        sleep_fn(max(0.0, settle))
         getter = getattr(iface, "get_fsm_state", None)
         if getter is None:
+            fallback_settle = float(raw_settle) if raw_settle is not None else 0.3
+            if fallback_settle > 0.0:
+                sleep_fn(fallback_settle)
             log_sub(f"fsm: {cname} -> SENT")
             continue
         t0 = time.monotonic()
@@ -605,8 +607,11 @@ def skill_fsm_command(
                     break
             except Exception:  # noqa: BLE001
                 pass
-            sleep_fn(0.1)
+            sleep_fn(0.05)
         if ok:
+            post_settle = float(raw_settle) if raw_settle is not None else 0.08
+            if post_settle > 0.0:
+                sleep_fn(post_settle)
             log_detail(f"[Session] robot.fsm_command confirmed {cname}")
             log_sub(f"fsm: {cname} -> OK")
         else:

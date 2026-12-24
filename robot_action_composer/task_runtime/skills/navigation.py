@@ -858,8 +858,8 @@ def _try_direct_relative_move(
         target_x=gx,
         target_y=gy,
         target_yaw=yaw,
-        pos_tol_m=float(params.get("pos_tol_m", 0.03)),
-        yaw_tol_rad=float(params.get("yaw_tol_rad", 0.05)),
+        pos_tol_m=float(params.get("pos_tol_m", 0.04)),
+        yaw_tol_rad=float(params.get("yaw_tol_rad", 0.06)),
         timeout_s=float(params.get("direct_timeout", min(timeout, 10.0))),
         max_v_xy=float(params.get("max_v_xy", 0.42)),
         max_w_z=float(params.get("max_w_z", 0.60)),
@@ -884,7 +884,7 @@ def _servo_base_to_world_pose(
     max_v_xy: float = 0.16,
     max_w_z: float = 0.35,
     max_initial_err_m: float = 0.30,
-    settle_timeout_s: float = 1.5,
+    settle_timeout_s: float = 0.8,
     linear_gain: float = 1.5,
     angular_gain: float = 1.8,
     min_creep_v: float = 0.035,
@@ -999,10 +999,10 @@ def _servo_base_to_world_pose(
                 prev_x, prev_y, prev_yaw = bx, by, cur_yaw
                 settled_ticks = (
                     settled_ticks + 1
-                    if (step_xy <= 0.0005 and step_yaw <= 0.001)
+                    if (step_xy <= 0.002 and step_yaw <= 0.003)
                     else 0
                 )
-                if settled_ticks >= 3 or (
+                if settled_ticks >= 2 or (
                     float(now_fn()) - t_stop >= float(settle_timeout_s)
                 ):
                     break
@@ -1028,7 +1028,7 @@ def _fine_align_base_cmd_vel(
     max_v_xy: float = 0.16,
     max_w_z: float = 0.35,
     max_initial_err_m: float = 0.30,
-    settle_timeout_s: float = 1.5,
+    settle_timeout_s: float = 0.8,
 ) -> None:
     """Closed-loop holonomic ``cmd_vel`` micro-trim after Nav2 pallet approach."""
     _servo_base_to_world_pose(
