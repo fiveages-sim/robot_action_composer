@@ -197,6 +197,17 @@ def resolve_active_object(
     return None
 
 
+class _LocalChainOffset(tuple):
+    """3-tuple offset carrying whether any segment authored ``xformOp:translate``."""
+
+    authored_any: bool
+
+    def __new__(cls, x: float, y: float, z: float, *, authored_any: bool) -> "_LocalChainOffset":
+        obj = super().__new__(cls, (float(x), float(y), float(z)))
+        obj.authored_any = bool(authored_any)
+        return obj
+
+
 def _compose_local_chain_translation(
     object_prim_path: str,
     grasp_prim_path: str,
@@ -217,7 +228,7 @@ def _compose_local_chain_translation(
     if not obj or not grasp:
         raise ValueError("object_prim_path and grasp_prim_path are required")
     if grasp == obj:
-        return _IDENTITY_XYZ
+        return _LocalChainOffset(0.0, 0.0, 0.0, authored_any=True)
     ensure_get_prim_attribute_service()
     prefix = obj + "/"
     if not grasp.startswith(prefix):
@@ -226,16 +237,19 @@ def _compose_local_chain_translation(
         )
     segments = [s for s in grasp[len(prefix) :].split("/") if s]
     if not segments:
-        return _IDENTITY_XYZ
+        return _LocalChainOffset(0.0, 0.0, 0.0, authored_any=True)
 
     acc_t = _IDENTITY_XYZ
     acc_q = _IDENTITY_XYZW
+    authored_any = False
     current = obj
     for seg in segments:
         current = f"{current}/{seg}"
         local_t = try_get_prim_translate_local(current)
         if local_t is None:
             local_t = _IDENTITY_XYZ
+        else:
+            authored_any = True
         local_q = try_get_prim_orient_local_xyzw(current)
         if local_q is None:
             local_q = _IDENTITY_XYZW
@@ -245,7 +259,7 @@ def _compose_local_chain_translation(
         rotated = rotate_vector_by_quat(local_t, acc_q)
         acc_t = (acc_t[0] + rotated[0], acc_t[1] + rotated[1], acc_t[2] + rotated[2])
         acc_q = quat_normalize(quat_multiply(acc_q, local_q))
-    return float(acc_t[0]), float(acc_t[1]), float(acc_t[2])
+    return _LocalChainOffset(acc_t[0], acc_t[1], acc_t[2], authored_any=authored_any)
 
 
 def _compose_local_chain_orient(
@@ -351,6 +365,7 @@ def resolve_object_local_offset_from_grasp_prim(
 
     backend = get_sim_backend()
     rel = backend.get_prim_relative_pose(obj, grasp)
+    authored_any = True
     if rel is not None:
         offset = (float(rel[0][0]), float(rel[0][1]), float(rel[0][2]))
         log_detail(
@@ -359,12 +374,14 @@ def resolve_object_local_offset_from_grasp_prim(
         )
     else:
         log_detail(f"[ObjectBind] resolving grasp offset via /get_prim_attribute: {obj} → {grasp}")
-        offset = _compose_local_chain_translation(obj, grasp)
+        raw_offset = _compose_local_chain_translation(obj, grasp)
+        authored_any = bool(getattr(raw_offset, "authored_any", False))
+        offset = (float(raw_offset[0]), float(raw_offset[1]), float(raw_offset[2]))
         log_detail(
             f"[ObjectBind] grasp offset xyz=({offset[0]:.6f}, {offset[1]:.6f}, {offset[2]:.6f})"
         )
     norm = (offset[0] ** 2 + offset[1] ** 2 + offset[2] ** 2) ** 0.5
-    if norm < 1e-6:
+    if norm < 1e-6 and not authored_any:
         log_warn(
             f"[ObjectBind] grasp offset for {obj} → {grasp} is ~zero; "
             "xformOp attributes may be missing (would grasp the object origin)."

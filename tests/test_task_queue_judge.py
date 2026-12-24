@@ -780,3 +780,174 @@ def test_place_rule_world_box_region_pass_and_fail(monkeypatch: pytest.MonkeyPat
     assert rep_bad.status == "FAIL"
     assert rep_bad.checks[0].failure_code == "OBJECT_OUTSIDE_TARGET_REGION"
     assert rep_bad.checks[0].metrics["in_world_box"] is False
+
+
+def test_batched_multi_rule_settle_skips_arm_jitter_and_pre_rpcs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """10 poured-apple place rules on one block settle once in batch and ignore arm PD chatter."""
+    now_t = {"t": 0.0}
+    pose_calls = {"single": 0, "batch": 0, "vel": 0}
+
+    class _FakeIsaacSim:
+        name = "isaac"
+
+        def query_contacts(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"available": False}
+
+        def get_entity_poses_world(self, entities: Any) -> dict[str, Any]:
+            pose_calls["batch"] += 1
+            t = now_t["t"]
+            out: dict[str, Any] = {}
+            for idx, ent in enumerate(entities):
+                # Apple 10 rolls until t=0.30s; apples 1..9 are already stationary.
+                if ent.endswith("apple_10") and t < 0.30:
+                    x = -0.30 + 0.15 * t
+                    spd = 0.15
+                else:
+                    x = -0.30 + 0.01 * idx
+                    spd = 0.0
+                out[ent] = ((x, 1.40, 0.90), (0.0, 0.0, 0.0, 1.0), spd)
+            return out
+
+        def get_body_velocities(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            pose_calls["vel"] += 1
+            return {}
+
+    def _fail_if_single_called(prim: str) -> Any:
+        pose_calls["single"] += 1
+        return ((-0.30, 1.40, 0.90), (0.0, 0.0, 0.0, 1.0))
+
+    # Keep default symbol identity so batch path is exercised when sim_backend is provided.
+    fake_sim = _FakeIsaacSim()
+    iface = _FakeInterface(0.60, 0.60)
+    # Simulate noisy PhysX arm velocity chatter (0.12 rad/s) even though apples are decoupled
+    iface.latest_joint_state = {
+        "names": ["left_joint1", "right_joint1", "left_gripper_joint", "right_gripper_joint"],
+        "positions": [0.1, -0.1, 0.60 * 0.038372, 0.60 * 0.038372],
+        "velocities": [0.12, -0.11, 0.0, 0.0],
+    }
+
+    objects = {
+        f"apple_{i:02d}": {"object_prim_path": f"/World/scene/bundle/apple_{i:02d}"}
+        for i in range(1, 11)
+    }
+    ctx = SimpleNamespace(
+        interface=iface,
+        active_object="box1",
+        objects=objects,
+        sim_time=SimpleNamespace(
+            sleep=lambda dt: now_t.__setitem__("t", now_t["t"] + float(dt)),
+            now_seconds=lambda: now_t["t"],
+        ),
+    )
+
+    rules = [
+        {
+            "name": f"poured_apple_{i:02d}",
+            "after_block": "hold_before_end_nav",
+            "check": "place",
+            "object_key": f"apple_{i:02d}",
+            "arms": ["left", "right"],
+            "require_grippers_open": False,
+            "world_box_min_xyz": [-0.55, 1.05, 0.72],
+            "world_box_max_xyz": [0.08, 2.05, 1.15],
+        }
+        for i in range(1, 11)
+    ]
+    spec = resolve_task_judge_spec(
+        {"judge": {"enabled": True, "fail_fast": False, "monitor_hz": 0.0, "rules": rules}},
+        scene="default",
+    )
+    blk = _block("robot.fsm_command", "hold_before_end_nav")
+
+    judge = TaskQueueJudge(spec, interface=iface, sim_backend=fake_sim)
+    judge.pre_block_hook(ctx, blk)
+    # `place` rules never use pre_entry -> zero pre-block entity RPCs!
+    assert pose_calls["batch"] == 0
+    assert pose_calls["single"] == 0
+
+    judge.post_block_hook(ctx, blk)
+    rep = judge.finalize()
+    assert rep.status == "PASS"
+    assert len(rep.checks) == 10
+    # Waited until apple_10 stopped rolling at 0.30s + 2 stable polls (~0.50s), NOT 10 x 6.0s!
+    assert 0.30 <= now_t["t"] < 1.0
+    # Zero redundant single-entity or get_body_velocities RPCs on Isaac backend!
+    assert pose_calls["single"] == 0
+    assert pose_calls["vel"] == 0
+    assert pose_calls["batch"] <= 8
+
+
+def test_settle_ignores_physx_velocity_chatter_and_hold_fsm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stationary PhysX joints with noisy velocities settle fast; real motion still waits."""
+    monkeypatch.setattr(
+        judge_mod,
+        "get_entity_pose_world_service",
+        lambda _p: ((0.06, -1.25, 0.93), (0.0, 0.0, 0.0, 1.0)),
+    )
+
+    # Case 1: FSM in HOLD (state == 2) -> skips arm_v even with raw_vel = 0.15 rad/s
+    now1 = {"t": 0.0}
+    iface1 = _FakeInterface(1.0, 1.0)
+    iface1._current_fsm_state = 2
+    iface1.latest_joint_state = {
+        "names": ["left_joint1", "right_joint1", "left_gripper_joint", "right_gripper_joint"],
+        "positions": [0.0, 0.0, 0.038372, 0.038372],
+        "velocities": [0.15, -0.14, 0.0, 0.0],
+    }
+    ctx1 = _make_ctx(iface1)
+    ctx1.sim_time = SimpleNamespace(
+        sleep=lambda dt: now1.__setitem__("t", now1["t"] + float(dt)),
+        now_seconds=lambda: now1["t"],
+    )
+    spec = resolve_task_judge_spec(
+        {
+            "judge": {
+                "enabled": True,
+                "fail_fast": False,
+                "monitor_hz": 0.0,
+                "rules": [
+                    {
+                        "name": "place_check",
+                        "after_block": "place_blk",
+                        "check": "place",
+                        "require_grippers_open": True,
+                    }
+                ],
+            }
+        },
+        scene="default",
+    )
+    blk = _block("dual_arm.place", "place_blk")
+    judge1 = TaskQueueJudge(spec, interface=iface1)
+    judge1.post_block_hook(ctx1, blk)
+    assert judge1.finalize().status == "PASS"
+    assert now1["t"] < 0.5  # settled in 2 polls (~0.20s), did not time out
+
+    # Case 2: Not in HOLD, PhysX velocity chatter (0.12 rad/s) while positions jitter by 1e-5 rad
+    now2 = {"t": 0.0}
+    poll_idx = {"n": 0}
+    iface2 = _FakeInterface(1.0, 1.0)
+    iface2._current_fsm_state = 3  # OCS2 active
+
+    def _sleep2(dt: float) -> None:
+        now2["t"] += float(dt)
+        poll_idx["n"] += 1
+        # Tiny 1e-5 rad position jitter (0.0001 rad/s), noisy 0.12 rad/s raw velocity
+        jitter = 1e-5 * (1 if poll_idx["n"] % 2 else -1)
+        iface2.latest_joint_state["positions"] = [0.5 + jitter, -0.5 - jitter, 0.038372, 0.038372]
+
+    iface2.latest_joint_state = {
+        "names": ["left_joint1", "right_joint1", "left_gripper_joint", "right_gripper_joint"],
+        "positions": [0.5, -0.5, 0.038372, 0.038372],
+        "velocities": [0.12, -0.12, 0.0, 0.0],
+    }
+    ctx2 = _make_ctx(iface2)
+    ctx2.sim_time = SimpleNamespace(sleep=_sleep2, now_seconds=lambda: now2["t"])
+    judge2 = TaskQueueJudge(spec, interface=iface2)
+    judge2.post_block_hook(ctx2, blk)
+    assert judge2.finalize().status == "PASS"
+    assert now2["t"] < 0.5  # immune to PhysX velocity chatter, settled in ~0.20s

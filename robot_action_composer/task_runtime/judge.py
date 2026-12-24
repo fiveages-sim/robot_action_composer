@@ -23,6 +23,8 @@ from ros2_robot_interface.utils.quat_pose import (  # pyright: ignore[reportMiss
 from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingImports]
     get_entity_pose_world_service,
 )
+
+_DEFAULT_GET_ENTITY_POSE_WORLD_SERVICE = get_entity_pose_world_service
 from robot_action_composer.task_runtime.object_binding import (
     deep_merge_dicts,
     normalize_prim_path,
@@ -381,25 +383,99 @@ def _read_prim_pose_world(prim_path: str) -> tuple[Vec3, QuatXyzw]:
     )
 
 
-def _max_arm_joint_speed(iface: Any, arms: Sequence[str]) -> float | None:
-    """Return max |joint velocity| (rad/s) across requested arms/body, or None if unavailable."""
+def _is_fsm_in_hold(iface: Any) -> bool:
+    """Return True if the robot controller FSM reports HOLD (state == 2)."""
+    if iface is None:
+        return False
+    fsm_state: int | None = None
+    get_fsm = getattr(iface, "get_fsm_state", None)
+    if callable(get_fsm):
+        try:
+            raw = get_fsm()
+            if raw is not None:
+                fsm_state = int(raw)
+        except Exception:
+            fsm_state = None
+    if fsm_state is None:
+        raw_attr = getattr(iface, "_current_fsm_state", None)
+        if raw_attr is not None:
+            try:
+                fsm_state = int(raw_attr)
+            except (TypeError, ValueError):
+                fsm_state = None
+    return fsm_state == 2
+
+
+def _arm_joint_positions(iface: Any, arms: Sequence[str]) -> dict[str, float] | None:
+    """Snapshot arm/body/waist joint positions (rad) for finite-difference velocity checks."""
     js = getattr(iface, "latest_joint_state", None)
     if not isinstance(js, Mapping):
         return None
     names = js.get("names")
-    vels = js.get("velocities")
-    if not names or not vels or len(names) != len(vels):
+    positions = js.get("positions")
+    if not names or not positions or len(names) != len(positions):
         return None
     arm_tokens = tuple(a.strip().lower() for a in arms if str(a).strip())
-    max_speed: float | None = None
-    for raw_name, raw_vel in zip(names, vels):
+    out: dict[str, float] = {}
+    for raw_name, raw_pos in zip(names, positions):
         name = str(raw_name).lower()
         if any(tok in name for tok in ("gripper", "finger", "wheel", "steer")):
             continue
         if any(tok in name for tok in (*arm_tokens, "body", "waist")):
-            val = abs(float(raw_vel))
-            max_speed = val if max_speed is None or val > max_speed else max_speed
-    return max_speed
+            out[name] = float(raw_pos)
+    return out or None
+
+
+def _max_arm_joint_speed(
+    iface: Any,
+    arms: Sequence[str],
+    *,
+    prev_positions: Mapping[str, float] | None = None,
+    dt: float | None = None,
+) -> tuple[float | None, dict[str, float] | None]:
+    """Return (max |joint velocity| in rad/s, current_positions) across requested arms/body.
+
+    When live joint positions update across polls (``max |Δq| > 0``), computes
+    ``min(raw_vel, max |Δq| / dt)`` so high-frequency PhysX PD velocity chatter on
+    stationary joints does not cause false motion-settle timeouts.
+    """
+    js = getattr(iface, "latest_joint_state", None)
+    if not isinstance(js, Mapping):
+        return None, None
+    names = js.get("names")
+    vels = js.get("velocities")
+    cur_pos = _arm_joint_positions(iface, arms)
+
+    raw_max: float | None = None
+    if names and vels and len(names) == len(vels):
+        arm_tokens = tuple(a.strip().lower() for a in arms if str(a).strip())
+        for raw_name, raw_vel in zip(names, vels):
+            name = str(raw_name).lower()
+            if any(tok in name for tok in ("gripper", "finger", "wheel", "steer")):
+                continue
+            if any(tok in name for tok in (*arm_tokens, "body", "waist")):
+                val = abs(float(raw_vel))
+                raw_max = val if raw_max is None or val > raw_max else raw_max
+
+    pos_speed: float | None = None
+    if cur_pos and prev_positions and dt is not None and dt > 1e-9:
+        max_dq = 0.0
+        for k, q_cur in cur_pos.items():
+            q_prev = prev_positions.get(k)
+            if q_prev is not None:
+                dq = abs(q_cur - q_prev)
+                if dq > max_dq:
+                    max_dq = dq
+        # Only trust finite-difference speed when positions are live-updating (max_dq > 0);
+        # constant mock positions (max_dq == 0 with non-zero velocities) keep raw_max.
+        if max_dq > 0.0:
+            pos_speed = max_dq / dt
+
+    if raw_max is not None and pos_speed is not None:
+        return min(raw_max, pos_speed), cur_pos
+    if raw_max is not None:
+        return raw_max, cur_pos
+    return pos_speed, cur_pos
 
 
 def _yaw_from_quat_xyzw(q: QuatXyzw) -> float:
@@ -916,6 +992,50 @@ class TaskQueueJudge:
             )
         return res
 
+    def _read_prim_poses_batch(
+        self,
+        prim_paths: Sequence[str],
+    ) -> tuple[dict[str, tuple[Vec3, QuatXyzw]], dict[str, float]]:
+        """Read world poses (and optional linear speeds) for unique prims in one batch RPC when supported."""
+        unique = list(dict.fromkeys(p for p in prim_paths if p))
+        if not unique:
+            return {}, {}
+        poses: dict[str, tuple[Vec3, QuatXyzw]] = {}
+        speeds: dict[str, float] = {}
+
+        sim = getattr(self._probe, "_sim", None)
+        batch_fn = getattr(sim, "get_entity_poses_world", None) if sim is not None else None
+        use_batch = (
+            callable(batch_fn)
+            and get_entity_pose_world_service is _DEFAULT_GET_ENTITY_POSE_WORLD_SERVICE
+        )
+        if use_batch:
+            try:
+                raw = batch_fn(unique)
+                if isinstance(raw, Mapping):
+                    for prim in unique:
+                        entry = raw.get(prim)
+                        if isinstance(entry, Sequence) and len(entry) >= 2:
+                            pos, quat = entry[0], entry[1]
+                            poses[prim] = (
+                                (float(pos[0]), float(pos[1]), float(pos[2])),
+                                quat_normalize(
+                                    (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+                                ),
+                            )
+                            if len(entry) >= 3 and entry[2] is not None:
+                                speeds[prim] = float(entry[2])
+            except Exception:
+                pass
+
+        for prim in unique:
+            if prim not in poses:
+                try:
+                    poses[prim] = _read_prim_pose_world(prim)
+                except Exception:
+                    pass
+        return poses, speeds
+
     def pre_block_hook(self, ctx: Any, spec: Any) -> None:
         if not self._spec.enabled:
             return
@@ -937,6 +1057,10 @@ class TaskQueueJudge:
         matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
         if not matching:
             return
+        # Only rules that compare against pre-block pose (grasp/held/rotation) or need
+        # an initial grasp ref (slip without prior grasp) require pre-block entity RPCs.
+        # `place` rules ignore pre_entry completely, so skip them to avoid wasted RPCs.
+        rules_needing_pre: list[tuple[TaskJudgeRule, str, bool]] = []
         for rule in matching:
             prim_path = _resolve_rule_prim_path(
                 ctx,
@@ -945,51 +1069,79 @@ class TaskQueueJudge:
             )
             if not prim_path:
                 continue
-            try:
-                pos, quat = _read_prim_pose_world(prim_path)
-            except Exception:
+            with self._lock:
+                has_ref = prim_path in self._grasp_refs
+            needs_pose = rule.check in ("grasp", "held", "rotation") or (
+                rule.check == "slip" and not has_ref
+            )
+            if needs_pose:
+                rules_needing_pre.append((rule, prim_path, has_ref))
+
+        if not rules_needing_pre:
+            return
+        poses_batch, _ = self._read_prim_poses_batch([p for _, p, _ in rules_needing_pre])
+        for rule, prim_path, has_ref in rules_needing_pre:
+            pq = poses_batch.get(prim_path)
+            if pq is None:
                 continue
+            pos, quat = pq
             with self._lock:
                 self._pre_poses[rule.name] = (prim_path, pos, quat)
-                has_ref = prim_path in self._grasp_refs
             # If a held/rotation/slip check runs without a preceding grasp rule, establish the
             # reference T_ee_obj right before the block begins.
             if rule.check in ("held", "rotation", "slip") and not has_ref:
                 self._capture_grasp_ref(ctx, iface, prim_path, rule.arms, obj_pose=(pos, quat))
 
-    def _wait_for_motion_settle(
+    @staticmethod
+    def _rule_needs_arm_settle(rule: TaskJudgeRule) -> bool:
+        if "settle_check_arm" in rule.params and rule.params["settle_check_arm"] is not None:
+            return bool(rule.params["settle_check_arm"])
+        # Decoupled `place` checks (e.g. poured payloads with require_grippers_open=False)
+        # judge independent object landing; robot arm micro-jitter is irrelevant.
+        if rule.check == "place" and not bool(rule.params.get("require_grippers_open", True)):
+            return False
+        return True
+
+    def _wait_for_block_motion_settle(
         self,
         ctx: Any,
-        rule: TaskJudgeRule,
+        block_label: str,
+        rules_with_prims: Sequence[tuple[TaskJudgeRule, str]],
         iface: Any,
-        prim_path: str,
-    ) -> dict[str, Any]:
-        """Wait until robot arm joints and target object settle before judging."""
-        default_wait = rule.check in ("rotation", "place")
-        wait_enabled = bool(rule.params.get("wait_until_settled", default_wait))
-        settle_timeout = float(rule.params.get("settle_timeout_s", 6.0))
+    ) -> tuple[dict[str, Any], dict[str, tuple[Vec3, QuatXyzw]], dict[str, float]]:
+        """Wait once per block until all waiting rules' target objects (and arms when relevant) settle."""
+        waiting: list[tuple[TaskJudgeRule, str]] = []
+        for rule, prim_path in rules_with_prims:
+            default_wait = rule.check in ("rotation", "place")
+            if bool(rule.params.get("wait_until_settled", default_wait)):
+                waiting.append((rule, prim_path))
+        if not waiting:
+            return {"waited_s": 0.0, "settled": True}, {}, {}
+
         sim_time = getattr(ctx, "sim_time", None)
         now_fn = getattr(sim_time, "now_seconds", None) if sim_time is not None else None
         sleep_fn = getattr(sim_time, "sleep", None) if sim_time is not None else None
-        if not wait_enabled or settle_timeout <= 0.0 or not callable(now_fn) or not callable(sleep_fn):
-            return {"waited_s": 0.0, "settled": True}
+        settle_timeout = max(float(r.params.get("settle_timeout_s", 3.0)) for r, _ in waiting)
+        if settle_timeout <= 0.0 or not callable(now_fn) or not callable(sleep_fn):
+            return {"waited_s": 0.0, "settled": True}, {}, {}
 
-        poll_s = max(0.02, float(rule.params.get("settle_poll_s", 0.15)))
-        arm_vel_tol = float(rule.params.get("settle_arm_vel_tol", 0.06))
-        obj_lin_tol = float(rule.params.get("settle_obj_lin_vel_tol", 0.02))
-        obj_ang_tol = float(rule.params.get("settle_obj_ang_vel_tol", 4.0))
-        req_samples = max(1, int(rule.params.get("settle_stable_samples", 2)))
+        poll_s = min(max(0.02, float(r.params.get("settle_poll_s", 0.10))) for r, _ in waiting)
+        arm_vel_tol = min(float(r.params.get("settle_arm_vel_tol", 0.08)) for r, _ in waiting)
+        obj_lin_tol = min(float(r.params.get("settle_obj_lin_vel_tol", 0.02)) for r, _ in waiting)
+        obj_ang_tol = min(float(r.params.get("settle_obj_ang_vel_tol", 4.0)) for r, _ in waiting)
+        req_samples = max(max(1, int(r.params.get("settle_stable_samples", 2))) for r, _ in waiting)
+
+        arm_rules = [r for r, _ in waiting if self._rule_needs_arm_settle(r)]
+        check_arm = bool(arm_rules) and not _is_fsm_in_hold(iface)
+        arm_sides: tuple[str, ...] = tuple(
+            dict.fromkeys(side for r in arm_rules for side in r.arms)
+        )
+        unique_prims = list(dict.fromkeys(p for _, p in waiting if p))
 
         t_start = float(now_fn())
         t_prev = t_start
-        p_prev: Vec3 | None = None
-        q_prev: QuatXyzw | None = None
-        if prim_path:
-            try:
-                p_prev, q_prev = _read_prim_pose_world(prim_path)
-            except Exception:
-                p_prev = None
-                q_prev = None
+        prev_poses, last_speeds = self._read_prim_poses_batch(unique_prims)
+        prev_arm_pos = _arm_joint_positions(iface, arm_sides) if check_arm else None
 
         stable = 0
         settled = False
@@ -997,6 +1149,7 @@ class TaskQueueJudge:
         last_arm_v: float | None = None
         last_lin_v = 0.0
         last_ang_v = 0.0
+        label_str = waiting[0][0].name if len(waiting) == 1 else f"{block_label} ({len(waiting)} rules)"
 
         while True:
             elapsed = float(now_fn()) - t_start
@@ -1011,25 +1164,43 @@ class TaskQueueJudge:
                 settled = True
                 break
 
-            last_arm_v = _max_arm_joint_speed(iface, rule.arms)
+            if check_arm:
+                if _is_fsm_in_hold(iface):
+                    last_arm_v = None
+                else:
+                    last_arm_v, prev_arm_pos = _max_arm_joint_speed(
+                        iface, arm_sides, prev_positions=prev_arm_pos, dt=dt
+                    )
+            else:
+                last_arm_v = None
+
             last_lin_v = 0.0
             last_ang_v = 0.0
-            if prim_path:
-                try:
-                    p_cur, q_cur = _read_prim_pose_world(prim_path)
-                    if p_prev is not None and q_prev is not None:
-                        last_lin_v = math.sqrt(
+            if unique_prims:
+                cur_poses, cur_speeds = self._read_prim_poses_batch(unique_prims)
+                if cur_speeds:
+                    last_speeds = cur_speeds
+                for prim in unique_prims:
+                    cur_pq = cur_poses.get(prim)
+                    prev_pq = prev_poses.get(prim)
+                    if cur_pq is not None and prev_pq is not None:
+                        p_cur, q_cur = cur_pq
+                        p_prev, q_prev = prev_pq
+                        lv = math.sqrt(
                             (p_cur[0] - p_prev[0]) ** 2
                             + (p_cur[1] - p_prev[1]) ** 2
                             + (p_cur[2] - p_prev[2]) ** 2
                         ) / dt
-                        last_ang_v = _quat_geodesic_deg(q_prev, q_cur) / dt
-                    p_prev, q_prev = p_cur, q_cur
-                except Exception:
-                    pass
+                        av = _quat_geodesic_deg(q_prev, q_cur) / dt
+                        if lv > last_lin_v:
+                            last_lin_v = lv
+                        if av > last_ang_v:
+                            last_ang_v = av
+                if cur_poses:
+                    prev_poses = cur_poses
             t_prev = t_cur
 
-            arm_ok = last_arm_v is None or last_arm_v <= arm_vel_tol
+            arm_ok = (not check_arm) or last_arm_v is None or last_arm_v <= arm_vel_tol
             obj_ok = last_lin_v <= obj_lin_tol and last_ang_v <= obj_ang_tol
             if arm_ok and obj_ok:
                 stable += 1
@@ -1041,7 +1212,7 @@ class TaskQueueJudge:
                 if not logged_wait:
                     arm_str = f"{last_arm_v:.3f}rad/s" if last_arm_v is not None else "n/a"
                     print(
-                        f"[Judge] waiting for motion settle ({rule.name}: "
+                        f"[Judge] waiting for motion settle ({label_str}: "
                         f"arm_v={arm_str}, obj_v={last_lin_v:.3f}m/s, obj_w={last_ang_v:.1f}deg/s)"
                     )
                     logged_wait = True
@@ -1051,10 +1222,23 @@ class TaskQueueJudge:
             arm_str = f"{last_arm_v:.3f}rad/s" if last_arm_v is not None else "n/a"
             status_txt = "settled" if settled else f"settle timeout ({settle_timeout:.1f}s)"
             print(
-                f"[Judge] motion {status_txt} after {waited_s:.2f}s ({rule.name}: "
+                f"[Judge] motion {status_txt} after {waited_s:.2f}s ({label_str}: "
                 f"arm_v={arm_str}, obj_v={last_lin_v:.3f}m/s, obj_w={last_ang_v:.1f}deg/s)"
             )
-        return {"waited_s": round(waited_s, 3), "settled": settled}
+        return {"waited_s": round(waited_s, 3), "settled": settled}, prev_poses, last_speeds
+
+    def _wait_for_motion_settle(
+        self,
+        ctx: Any,
+        rule: TaskJudgeRule,
+        iface: Any,
+        prim_path: str,
+    ) -> dict[str, Any]:
+        """Single-rule compatibility wrapper around :meth:`_wait_for_block_motion_settle`."""
+        info, _, _ = self._wait_for_block_motion_settle(
+            ctx, rule.name, [(rule, prim_path)], iface
+        )
+        return info
 
     def _merge_monitor_into_evidence(
         self,
@@ -1115,6 +1299,8 @@ class TaskQueueJudge:
         matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
         if not matching:
             return
+
+        resolved: list[tuple[TaskJudgeRule, str, tuple[str, Vec3, QuatXyzw] | None]] = []
         for rule in matching:
             prim_path = _resolve_rule_prim_path(
                 ctx,
@@ -1125,22 +1311,73 @@ class TaskQueueJudge:
                 pre_entry = self._pre_poses.get(rule.name)
             if not prim_path and pre_entry is not None:
                 prim_path = pre_entry[0]
-            self._wait_for_motion_settle(ctx, rule, iface, prim_path)
+            resolved.append((rule, prim_path, pre_entry))
+
+        # 1. Single batched motion-settle pass for all waiting rules on this block.
+        _, pose_cache, speed_cache = self._wait_for_block_motion_settle(
+            ctx,
+            block_label,
+            [(r, p) for r, p, _ in resolved],
+            iface,
+        )
+
+        # 2. Fetch any uncached target/reference prim poses in a single batch RPC.
+        needed_prims: list[str] = []
+        for rule, prim_path, _ in resolved:
+            if prim_path and prim_path not in pose_cache:
+                needed_prims.append(prim_path)
+            if rule.check == "place":
+                ref_key = rule.params.get("reference_object_key")
+                ref_prim = _resolve_rule_prim_path(
+                    ctx,
+                    object_key=str(ref_key).strip() if ref_key else None,
+                    params=rule.params,
+                    param_name="reference_object_prim_path",
+                )
+                if ref_prim and ref_prim not in pose_cache:
+                    needed_prims.append(ref_prim)
+        if needed_prims:
+            extra_poses, extra_speeds = self._read_prim_poses_batch(needed_prims)
+            pose_cache.update(extra_poses)
+            speed_cache.update(extra_speeds)
+
+        # 3. Sample shared robot ROS telemetry once per block; reuse batched sim speeds
+        #    on Isaac Sim (where contact queries are unavailable) to avoid N extra RPCs.
+        shared_fast = self._probe.sample_fast(step_context=f"block:{block_label}")
+        sim = getattr(self._probe, "_sim", None)
+        sim_is_isaac = getattr(sim, "name", None) == "isaac"
+
+        for rule, prim_path, pre_entry in resolved:
+            sim_override: dict[str, Any] | None = None
+            if sim_is_isaac and prim_path in speed_cache:
+                sim_override = {
+                    "contact_available": False,
+                    "gripper_contact_active": None,
+                    "contacting_gripper_links": [],
+                    "all_contacting_links": [],
+                    "target_net_contact_force_n": None,
+                    "target_net_contact_force_norm_n": None,
+                    "target_linear_vel_mps": None,
+                    "target_linear_speed_mps": round(float(speed_cache[prim_path]), 5),
+                    "velocity_coupled_drag": False,
+                }
             evidence = self._probe.sample(
                 target_prim=prim_path or None,
                 step_context=f"rule:{rule.name}",
+                base_fast=shared_fast,
+                sim_physics_override=sim_override,
             )
             evidence = self._merge_monitor_into_evidence(evidence, mon_summary)
             if rule.check == "grasp":
-                self._eval_grasp(ctx, rule, block_label, iface, prim_path, pre_entry, evidence)
+                self._eval_grasp(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=pose_cache)
             elif rule.check == "held":
-                self._eval_held(ctx, rule, block_label, iface, prim_path, pre_entry, evidence)
+                self._eval_held(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=pose_cache)
             elif rule.check == "rotation":
-                self._eval_rotation(ctx, rule, block_label, iface, prim_path, pre_entry, evidence)
+                self._eval_rotation(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=pose_cache)
             elif rule.check == "place":
-                self._eval_place(ctx, rule, block_label, iface, prim_path, pre_entry, evidence)
+                self._eval_place(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=pose_cache)
             elif rule.check == "slip":
-                self._eval_slip(ctx, rule, block_label, iface, prim_path, pre_entry, evidence)
+                self._eval_slip(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=pose_cache)
 
     def _check_grippers_closed(
         self,
@@ -1195,6 +1432,8 @@ class TaskQueueJudge:
         prim_path: str,
         pre_entry: tuple[str, Vec3, QuatXyzw] | None,
         evidence: Mapping[str, Any],
+        *,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None = None,
     ) -> JudgeCheckResult:
         metrics, fail_code, fail_advice = self._check_grippers_closed(
             rule,
@@ -1202,7 +1441,9 @@ class TaskQueueJudge:
             empty_code="GRASP_MISSED_EMPTY",
             open_code="GRASP_GRIPPER_NOT_CLOSED",
         )
-        pos_after, q_after = _read_prim_pose_world(prim_path)
+        pos_after, q_after = (
+            pose_cache[prim_path] if pose_cache and prim_path in pose_cache else _read_prim_pose_world(prim_path)
+        )
         metrics["after_z_m"] = round(pos_after[2], 4)
 
         lift_dz: float | None = None
@@ -1272,6 +1513,8 @@ class TaskQueueJudge:
         prim_path: str,
         pre_entry: tuple[str, Vec3, QuatXyzw] | None,
         evidence: Mapping[str, Any],
+        *,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None = None,
     ) -> JudgeCheckResult:
         metrics, fail_code, fail_advice = self._check_grippers_closed(
             rule,
@@ -1279,7 +1522,9 @@ class TaskQueueJudge:
             empty_code="HELD_GRIPPER_EMPTY",
             open_code="HELD_GRIPPER_OPEN",
         )
-        pos_after, q_after = _read_prim_pose_world(prim_path)
+        pos_after, q_after = (
+            pose_cache[prim_path] if pose_cache and prim_path in pose_cache else _read_prim_pose_world(prim_path)
+        )
         metrics["after_z_m"] = round(pos_after[2], 4)
 
         drift_deg: float | None = None
@@ -1336,6 +1581,8 @@ class TaskQueueJudge:
         prim_path: str,
         pre_entry: tuple[str, Vec3, QuatXyzw] | None,
         evidence: Mapping[str, Any],
+        *,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None = None,
     ) -> JudgeCheckResult:
         metrics: dict[str, Any] = {}
         fail_code: str | None = None
@@ -1355,7 +1602,9 @@ class TaskQueueJudge:
         if pre_entry is None:
             raise RuntimeError(f"judge rule {rule.name!r}: missing pre-block pose for {prim_path!r}")
         _, _pos_before, q_before = pre_entry
-        pos_after, q_after = _read_prim_pose_world(prim_path)
+        pos_after, q_after = (
+            pose_cache[prim_path] if pose_cache and prim_path in pose_cache else _read_prim_pose_world(prim_path)
+        )
         metrics["after_z_m"] = round(pos_after[2], 4)
 
         min_z = rule.params.get("min_z_m")
@@ -1493,9 +1742,13 @@ class TaskQueueJudge:
         prim_path: str,
         pre_entry: tuple[str, Vec3, QuatXyzw] | None,
         evidence: Mapping[str, Any],
+        *,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None = None,
     ) -> JudgeCheckResult:
         del pre_entry
-        pos_after, q_after = _read_prim_pose_world(prim_path)
+        pos_after, q_after = (
+            pose_cache[prim_path] if pose_cache and prim_path in pose_cache else _read_prim_pose_world(prim_path)
+        )
         metrics: dict[str, Any] = {"after_z_m": round(pos_after[2], 4), "arms": list(rule.arms)}
         slip_status, slip_code, slip_advice = self._evaluate_slip_metrics(
             ctx, rule, iface, prim_path, (pos_after, q_after), metrics
@@ -1529,9 +1782,13 @@ class TaskQueueJudge:
         prim_path: str,
         pre_entry: tuple[str, Vec3, QuatXyzw] | None,
         evidence: Mapping[str, Any],
+        *,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None = None,
     ) -> JudgeCheckResult:
         del pre_entry
-        pos_after, q_after = _read_prim_pose_world(prim_path)
+        pos_after, q_after = (
+            pose_cache[prim_path] if pose_cache and prim_path in pose_cache else _read_prim_pose_world(prim_path)
+        )
         l_grip, r_grip = _gripper_open_fractions(iface)
         metrics: dict[str, Any] = {
             "world_pos_m": [round(x, 4) for x in pos_after],
@@ -1549,7 +1806,9 @@ class TaskQueueJudge:
             param_name="reference_object_prim_path",
         )
         if ref_prim:
-            ref_pos, ref_q = _read_prim_pose_world(ref_prim)
+            ref_pos, ref_q = (
+                pose_cache[ref_prim] if pose_cache and ref_prim in pose_cache else _read_prim_pose_world(ref_prim)
+            )
             rel_xyz = rotate_vector_by_quat_inverse(
                 (
                     pos_after[0] - ref_pos[0],

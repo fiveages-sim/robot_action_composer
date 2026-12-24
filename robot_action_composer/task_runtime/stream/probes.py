@@ -613,10 +613,20 @@ class DeterministicProbeCollector:
         *,
         target_prim: str | None = None,
         step_context: str = "",
+        base_fast: Mapping[str, Any] | None = None,
+        sim_physics_override: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Collect structured telemetry evidence from ROS 2 interface and SimBackend."""
-        base = self.sample_fast(step_context=step_context)
-        sim_phys = self._sample_sim_physics(target_prim)
+        if base_fast is not None:
+            base = dict(base_fast)
+            base["step_context"] = step_context
+        else:
+            base = self.sample_fast(step_context=step_context)
+        sim_phys = (
+            dict(sim_physics_override)
+            if sim_physics_override is not None
+            else self._sample_sim_physics(target_prim)
+        )
         base["gripper_contact_active"] = sim_phys.get("gripper_contact_active")
         base["velocity_coupled_drag"] = bool(sim_phys.get("velocity_coupled_drag", False))
         base["sim_physics"] = sim_phys

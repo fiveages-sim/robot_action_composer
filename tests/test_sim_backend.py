@@ -414,3 +414,33 @@ def test_read_robot_description_returns_immediately_from_latched_topic(monkeypat
     assert time_mod.monotonic() - t0 < 0.3
     assert xml == "<robot name='w2'/>"
     assert fake_node.destroyed is True
+
+
+def test_resolve_object_local_offset_zero_authored_vs_missing_warn(monkeypatch, capsys) -> None:
+    """Explicitly authored (0,0,0) marker (e.g. box1/bottom) must not trigger missing-xformOp WARN."""
+    from robot_action_composer import isaac_sim
+    from robot_action_composer.sim_backend import IsaacSimBackend, use_sim_backend
+    from robot_action_composer.task_runtime import object_binding
+
+    monkeypatch.setattr(isaac_sim, "ensure_get_prim_attribute_service", lambda **kw: None)
+    monkeypatch.setattr(isaac_sim, "try_get_prim_orient_local_xyzw", lambda _p, **kw: (0.0, 0.0, 0.0, 1.0))
+
+    with use_sim_backend(IsaacSimBackend()):
+        # Case 1: xformOp:translate explicitly authored as (0, 0, 0) -> no warning
+        monkeypatch.setattr(isaac_sim, "try_get_prim_translate_local", lambda _p, **kw: (0.0, 0.0, 0.0))
+        off_authored = object_binding.resolve_object_local_offset_from_grasp_prim(
+            "/World/box1", "/World/box1/bottom", cache={}
+        )
+        assert off_authored == pytest.approx((0.0, 0.0, 0.0))
+        out1 = capsys.readouterr().out
+        assert "[WARN] [ObjectBind]" not in out1
+
+        # Case 2: xformOp:translate missing (returns None) -> warning preserved
+        monkeypatch.setattr(isaac_sim, "try_get_prim_translate_local", lambda _p, **kw: None)
+        off_missing = object_binding.resolve_object_local_offset_from_grasp_prim(
+            "/World/box1", "/World/box1/missing_marker", cache={}
+        )
+        assert off_missing == pytest.approx((0.0, 0.0, 0.0))
+        out2 = capsys.readouterr().out
+        assert "[WARN] [ObjectBind]" in out2
+        assert "xformOp attributes may be missing" in out2
