@@ -46,6 +46,8 @@ from robot_action_composer.task_runtime.types import (
     BlockSpec,
     ParallelSpec,
     QueueBlock,
+    is_navigation_skill,
+    queue_has_navigation,
     SkillPlan,
     block_spec_from_mapping,
 )
@@ -116,10 +118,6 @@ def _block_label(spec: BlockSpec) -> str:
 
 def _block_param_key(spec: BlockSpec) -> str:
     return spec.id if spec.id else spec.skill
-
-
-def _is_navigation_skill(spec: BlockSpec) -> bool:
-    return spec.skill.startswith("nav.")
 
 
 def _set_current_block(
@@ -853,7 +851,8 @@ def run_task_queue(
         if reset_env:
             reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
             # Isaac GT odom TF can lag PhysX after STOP→PLAY; nav goals need map←base.
-            _wait_nav_tf_ready(interface, sim_time=sim_time)
+            if queue_has_navigation(specs):
+                _wait_nav_tf_ready(interface, sim_time=sim_time)
 
         _apply_restore_state_if_needed(
             restore_state,
@@ -992,7 +991,8 @@ def run_task_queue_on_connected_interface(
 
     if reset_env:
         reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
-        _wait_nav_tf_ready(interface, sim_time=sim_time)
+        if queue_has_navigation(specs):
+            _wait_nav_tf_ready(interface, sim_time=sim_time)
 
     _apply_restore_state_if_needed(
         restore_state,
@@ -1134,7 +1134,7 @@ def _filter_interactive_parallel_navigation(
         if skip_reason is not None:
             print(f"[TaskQ] {sub_lbl} {_block_label(sub)} -> skipped ({skip_reason})")
             continue
-        if _is_navigation_skill(sub):
+        if is_navigation_skill(sub):
             action = _prompt_nav_block_action(sub, sub_lbl)
             if action == "quit":
                 return "quit", active
@@ -1184,7 +1184,8 @@ def run_task_queue_interactive_on_connected_interface(
 
     if reset_env:
         reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
-        _wait_nav_tf_ready(interface, sim_time=sim_time)
+        if queue_has_navigation(specs):
+            _wait_nav_tf_ready(interface, sim_time=sim_time)
 
     ctx = build_queue_runtime_context(
         interface=interface,
@@ -1247,7 +1248,7 @@ def run_task_queue_interactive_on_connected_interface(
             )
             continue
 
-        if _is_navigation_skill(spec):
+        if is_navigation_skill(spec):
             action = _prompt_nav_block_action(spec, lbl)
             if action == "quit":
                 print(f"[info] Stopped before {lbl} (user quit)")

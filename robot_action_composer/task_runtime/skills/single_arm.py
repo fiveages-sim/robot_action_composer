@@ -414,7 +414,11 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
     if use_ee_tip and "ee_base_orientation" not in params:
         ee_base_orientation = (0.0, 0.0, 0.0, 1.0)
     _apply_arm_movel_duration(ctx, duration=arm_movel_duration, label="single_arm.pick")
-    gripper_open = float(ctx.gripper_open)
+    gripper_open = (
+        float(params["gripper_open"])
+        if params.get("gripper_open") is not None
+        else float(ctx.gripper_open)
+    )
     gripper_closed = (
         float(pk.gripper_closed) if pk.gripper_closed is not None else float(ctx.gripper_closed)
     )

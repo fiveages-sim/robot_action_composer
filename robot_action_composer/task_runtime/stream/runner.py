@@ -33,6 +33,7 @@ from robot_action_composer.task_runtime.stream.models import (
 )
 from robot_action_composer.task_runtime.stream.scheduler import StreamScheduler
 from robot_action_composer.task_runtime.stream.template import build_job_runtime
+from robot_action_composer.task_runtime.types import queue_has_navigation
 from robot_action_composer.task_runtime.stream.world_flow import WorldFlowController
 from robot_action_composer.task_runtime.stream.world_state import WorldStateObserver
 
@@ -277,16 +278,23 @@ def run_stream_task(
             robot_connected = True
             print("[OK] Robot connected (streaming task runner)")
 
-        if reset_env:
-            from robot_action_composer.task_runtime.runner import _wait_nav_tf_ready
+        nav_wait_pending = reset_env
 
+        def ensure_nav_tf() -> None:
+            nonlocal nav_wait_pending
+            if nav_wait_pending:
+                from robot_action_composer.task_runtime.runner import _wait_nav_tf_ready
+
+                _wait_nav_tf_ready(interface, sim_time=sim_time)
+                nav_wait_pending = False
+
+        if reset_env:
             reset_simulation_state(
                 base_path,
                 post_reset_wait=float(getattr(robot_cfg, "post_reset_wait", 1.0)),
                 sleep_fn=sim_time.sleep,
                 also_settle_entity_path=base_path,
             )
-            _wait_nav_tf_ready(interface, sim_time=sim_time)
             if owns_sim_time:
                 sim_time.sleep(2.0)
 
@@ -370,6 +378,7 @@ def run_stream_task(
                         f"[Stream] Backing off to park pose {config.policy.park_pose_world} "
                         f"so WorldFlow can service {flow_res.blocked_by_robot_zones}"
                     )
+                    ensure_nav_tf()
                     parked = _navigate_to_world_park_pose(
                         interface,
                         sim_time=sim_time,
@@ -428,6 +437,7 @@ def run_stream_task(
                                     f"[Stream] Transit via wide-aisle waypoint ({wp[0]:.2f}, {wp[1]:.2f}) "
                                     f"before approaching {job.source_zone.zone_id} ({pick_side})"
                                 )
+                                ensure_nav_tf()
                                 _navigate_to_world_park_pose(
                                     interface,
                                     sim_time=sim_time,
@@ -441,6 +451,8 @@ def run_stream_task(
                 item_pool=config.items,
                 allowed=allowed,
             )
+            if nav_wait_pending and queue_has_navigation(merged_queue):
+                ensure_nav_tf()
             if job.bindings.get("can_bimanual_pick", False):
                 pick_mode_tag = "bimanual"
             else:
