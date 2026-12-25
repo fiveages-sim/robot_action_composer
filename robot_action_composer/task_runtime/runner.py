@@ -180,8 +180,13 @@ def _execute_block(
         log_detail(f"delaying {spec.start_delay_s:.3f}s before dispatch")
         ctx.sim_time.sleep(spec.start_delay_s)
     if pre_block_hook is not None:
+        from robot_action_composer.task_runtime.stream.judge import JudgeAbortError
+
         try:
             pre_block_hook(ctx, spec)
+        except JudgeAbortError:
+            # Deferred async fail_fast verdicts are raised at block boundaries.
+            raise
         except Exception as exc:  # noqa: BLE001
             log_warn(f"pre_block_hook failed on {label}: {exc}")
     skill_fn = get_skill(spec.skill)
@@ -661,13 +666,45 @@ def _prepare_task_judge_hooks(
     return judge, _composed_pre, _composed_post
 
 
+_BACKGROUND_JUDGE_FINALIZERS: list[threading.Thread] = []
+_BACKGROUND_JUDGE_LOCK = threading.Lock()
+
+
+def wait_background_judge_finalizers(timeout: float | None = 60.0) -> None:
+    """Join async judges still observing windows from earlier chain segments.
+
+    Call before an environment reset or process shutdown (never mid-queue), so the
+    pending observation windows see the same world the queue left behind.
+    """
+    with _BACKGROUND_JUDGE_LOCK:
+        threads = list(_BACKGROUND_JUDGE_FINALIZERS)
+        _BACKGROUND_JUDGE_FINALIZERS.clear()
+    for th in threads:
+        th.join(timeout=timeout)
+        if th.is_alive():
+            log_warn(f"[Judge] background finalizer {th.name} still running after {timeout}s")
+
+
 def _finalize_task_judge(
     judge: Any | None,
     judge_spec: Any | None,
     *,
     diag_dir: Path | str | None = None,
+    background: bool = False,
 ) -> None:
     if judge is None:
+        return
+    if background and getattr(judge, "_async", False):
+        th = threading.Thread(
+            target=_finalize_task_judge,
+            args=(judge, judge_spec),
+            kwargs={"diag_dir": diag_dir, "background": False},
+            name=f"rac-judge-finalize-{getattr(judge, '_task_key', '')[:20]}",
+            daemon=True,
+        )
+        th.start()
+        with _BACKGROUND_JUDGE_LOCK:
+            _BACKGROUND_JUDGE_FINALIZERS.append(th)
         return
     from robot_action_composer.task_runtime.judge import default_diag_report_path
 
@@ -990,6 +1027,8 @@ def run_task_queue_on_connected_interface(
         raise ValueError("task queue blocks list is empty")
 
     if reset_env:
+        # Earlier segments' async judges must finish observing before the world is reset.
+        wait_background_judge_finalizers()
         reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
         if queue_has_navigation(specs):
             _wait_nav_tf_ready(interface, sim_time=sim_time)
@@ -1082,7 +1121,8 @@ def run_task_queue_on_connected_interface(
         if task_judge is not None and end_state is not None:
             task_judge.set_world_state_end(end_state)
         _save_world_state_if_needed(save_state_path, end_state)
-        _finalize_task_judge(task_judge, judge_spec, diag_dir=diag_dir)
+        # Async judges keep observing pending windows while the next chain segment runs.
+        _finalize_task_judge(task_judge, judge_spec, diag_dir=diag_dir, background=True)
 
 
 def _format_interactive_block_prompt(spec: QueueBlock, lbl: str) -> str:

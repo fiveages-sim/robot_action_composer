@@ -174,5 +174,7 @@ def test_fine_align_waits_for_base_settle_before_refresh(monkeypatch) -> None:
 
     assert ctx.base_world_pos[1] == 0.018
     assert ctx.base_world_quat[2] == math.sin(0.008)
-    assert len(published) >= 6
+    # Settle gate: 2 consecutive reads with step_xy <= 2mm & step_yaw <= 3mrad (zero-twist
+    # stops are published while coasting 0.010 -> 0.018 until the base settles).
+    assert len(published) >= 5
     assert published[-1] == (0.0, 0.0, 0.0)

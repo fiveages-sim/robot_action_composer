@@ -43,6 +43,7 @@ def build_trial_command(
     keep_sim: bool,
     no_ensure_ros2_stack: bool,
     verbose: bool,
+    judge_mode: str | None = None,
 ) -> list[str]:
     cmd: list[str] = [
         python_exe,
@@ -79,6 +80,8 @@ def build_trial_command(
         cmd.append("--no-ensure-ros2-stack")
     if verbose:
         cmd.append("-v")
+    if judge_mode:
+        cmd.extend(["--judge-mode", str(judge_mode)])
     return cmd
 
 
@@ -362,10 +365,26 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run-cmd", action="store_true", default=False, help="Print trial commands without executing")
     p.add_argument("--json", action="store_true", default=False, help="Print JSON summary to stdout")
     p.add_argument("-v", "--verbose", action="store_true", default=False, help="Verbose motion-generation output")
+    p.add_argument(
+        "--judge-mode",
+        choices=("async", "blocking", "off"),
+        default=None,
+        help="Judge mode passed to motion-generation (default: task YAML, async)",
+    )
+    p.add_argument(
+        "--rejudge",
+        default=None,
+        help="Offline mode: re-judge a Pass-1 take dir (see motion-verify --rejudge DIR --help)",
+    )
     return p.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if any(a == "--rejudge" or a.startswith("--rejudge=") for a in raw_argv):
+        from robot_action_composer.cli.rejudge_main import main as rejudge_main
+
+        return rejudge_main(raw_argv)
     args = _parse_args(argv)
     ws = Path(args.workspace).expanduser().resolve()
     n_trials = max(1, int(args.trials))
@@ -405,6 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             keep_sim=not bool(args.no_keep_sim),
             no_ensure_ros2_stack=bool(args.no_ensure_ros2_stack),
             verbose=bool(args.verbose),
+            judge_mode=args.judge_mode,
         )
         if args.dry_run_cmd:
             print(f"[verify:dry-run] trial {trial_no}/{n_trials}: {' '.join(cmd)}")

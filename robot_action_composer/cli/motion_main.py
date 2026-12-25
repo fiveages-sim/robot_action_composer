@@ -1900,6 +1900,7 @@ def run_motion_generation(
         run_task_queue,
         run_task_queue_on_connected_interface,
         run_task_queue_interactive_on_connected_interface,
+        wait_background_judge_finalizers,
     )
     from robot_action_composer.record.time_helpers import WallTimeHelper
     from robot_action_composer.ros2_stack.ensure import ensure_ros2_stack_for_motion
@@ -2265,6 +2266,8 @@ def run_motion_generation(
                             )
                             prev_chain_task_key = tk
                     finally:
+                        # Let async judges finish their observation windows while the take is still recording.
+                        wait_background_judge_finalizers()
                         if chain_cinema is not None:
                             chain_cinema.stop()
                         sim_time.shutdown()
@@ -2390,6 +2393,7 @@ def run_motion_generation(
                                         **seg_kw,
                                     )
                             finally:
+                                wait_background_judge_finalizers()
                                 if batch_cinema is not None:
                                     batch_cinema.stop()
                                 sim_time.shutdown()
@@ -2671,6 +2675,20 @@ def _parse_args() -> argparse.Namespace:
         help="Disable automatic judge diagnostic report.json output",
     )
     parser.add_argument(
+        "--judge-mode",
+        dest="judge_mode",
+        choices=("async", "blocking", "off"),
+        default=None,
+        help="Override task judge mode: async (non-blocking observer, default), blocking (legacy settle wait), off",
+    )
+    parser.add_argument(
+        "--no-judge",
+        dest="no_judge",
+        action="store_true",
+        default=False,
+        help="Disable the task judge entirely (same as --judge-mode off)",
+    )
+    parser.add_argument(
         "--restore-state",
         dest="restore_state",
         type=str,
@@ -2833,6 +2851,12 @@ def main() -> None:
     args = _parse_args()
     if getattr(args, "verbose", False):
         set_verbose(True)
+    judge_mode = "off" if getattr(args, "no_judge", False) else getattr(args, "judge_mode", None)
+    if judge_mode:
+        import os
+
+        os.environ["RAC_JUDGE_MODE"] = str(judge_mode)
+        print(f"[Judge] mode override: {judge_mode}")
     workspace_dir = resolve_workspace_dir(Path(args.workspace) if args.workspace else None)
     json_path = (
         Path(args.object_resolution_json).expanduser() if args.object_resolution_json else None

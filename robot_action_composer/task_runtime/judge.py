@@ -7,10 +7,12 @@ from dataclasses import asdict, dataclass, field
 import datetime as _dt
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Literal
+import weakref
 
 from ros2_robot_interface.utils.quat_pose import (  # pyright: ignore[reportMissingImports]
     quat_conjugate,
@@ -25,6 +27,12 @@ from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingIm
 )
 
 _DEFAULT_GET_ENTITY_POSE_WORLD_SERVICE = get_entity_pose_world_service
+from robot_action_composer.task_runtime.judge_observer import (
+    JudgeWorker,
+    ObservationWindow,
+    SettleParams,
+    apply_settle_policy,
+)
 from robot_action_composer.task_runtime.object_binding import (
     deep_merge_dicts,
     normalize_prim_path,
@@ -87,6 +95,21 @@ class TaskJudgeSpec:
     j67_warn_deg: float = 3.0
     diag_dir: str | None = None
     auto_diag_report: bool = True
+    mode: str = "async"
+    observer_hz: float = 10.0
+
+
+JUDGE_MODES = frozenset({"async", "blocking"})
+JUDGE_MODE_ENV = "RAC_JUDGE_MODE"
+
+
+def _env_judge_mode() -> str | None:
+    raw = str(os.environ.get(JUDGE_MODE_ENV, "") or "").strip().lower()
+    if not raw:
+        return None
+    if raw not in (*JUDGE_MODES, "off"):
+        raise ValueError(f"{JUDGE_MODE_ENV} must be async|blocking|off, got {raw!r}")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -107,6 +130,9 @@ class TaskJudgeReport:
     world_state_end: dict[str, Any] | None = None
     execution_error: str | None = None
     created: str = ""
+    judge_mode: str = "blocking"
+    judge_trace: tuple[dict[str, Any], ...] = ()
+    async_stats: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -219,6 +245,15 @@ def parse_task_judge_config(raw: Mapping[str, Any] | None) -> TaskJudgeSpec:
     diag_dir = str(diag_raw).strip() if diag_raw not in (None, "") else None
     auto_diag_report = bool(raw.get("auto_diag_report", True))
     monitor_hz = max(0.0, float(raw.get("monitor_hz", 5.0)))
+    mode = str(raw.get("mode", "async") or "async").strip().lower()
+    if mode not in JUDGE_MODES:
+        raise ValueError(f"judge.mode must be one of {sorted(JUDGE_MODES)}, got {mode!r}")
+    env_mode = _env_judge_mode()
+    if env_mode == "off":
+        enabled = False
+    elif env_mode is not None:
+        mode = env_mode
+    observer_hz = max(0.5, float(raw.get("observer_hz", 10.0)))
     j67_warn_deg = float(raw.get("j67_warn_deg", 3.0))
     raw_rules = raw.get("rules") or ()
     if not isinstance(raw_rules, Sequence) or isinstance(raw_rules, (str, bytes)):
@@ -233,6 +268,8 @@ def parse_task_judge_config(raw: Mapping[str, Any] | None) -> TaskJudgeSpec:
         j67_warn_deg=j67_warn_deg,
         diag_dir=diag_dir,
         auto_diag_report=auto_diag_report,
+        mode=mode,
+        observer_hz=observer_hz,
     )
 
 
@@ -312,6 +349,8 @@ def resolve_task_judge_spec(task_entry: Mapping[str, Any], *, scene: str) -> Tas
             j67_warn_deg=spec.j67_warn_deg,
             diag_dir=spec.diag_dir,
             auto_diag_report=spec.auto_diag_report,
+            mode=spec.mode,
+            observer_hz=spec.observer_hz,
         )
     return spec
 
@@ -614,6 +653,245 @@ def _compute_in_hand_slip(
     return max_pos, max_ori, per_arm
 
 
+def format_place_summary(metrics: Mapping[str, Any]) -> str:
+    parts: list[str] = [_format_grip_pair(metrics.get("l_grip"), metrics.get("r_grip"))]
+    if "err_xy_m" in metrics:
+        parts.append(f"err_xy={metrics['err_xy_m']:.3f}m")
+    if "up_axis_err_deg" in metrics:
+        parts.append(f"up_err={metrics['up_axis_err_deg']:.1f}deg")
+    return " ".join(parts)
+
+
+def evaluate_place_predicate(
+    rule: TaskJudgeRule,
+    pos_after: Vec3,
+    q_after: QuatXyzw,
+    ref_pose: tuple[Vec3, QuatXyzw] | None,
+    l_grip: float | None,
+    r_grip: float | None,
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Pure ``place`` predicate shared by the online judge and offline rejudge."""
+    metrics: dict[str, Any] = {
+        "world_pos_m": [round(x, 4) for x in pos_after],
+        "l_grip": l_grip,
+        "r_grip": r_grip,
+    }
+    fail_code: str | None = None
+    fail_advice: str | None = None
+
+    if ref_pose is not None:
+        ref_pos, ref_q = ref_pose
+        rel_xyz = rotate_vector_by_quat_inverse(
+            (
+                pos_after[0] - ref_pos[0],
+                pos_after[1] - ref_pos[1],
+                pos_after[2] - ref_pos[2],
+            ),
+            ref_q,
+        )
+        metrics["rel_offset_m"] = [round(x, 4) for x in rel_xyz]
+        if rule.params.get("target_offset_xyz") is not None:
+            tx, ty, tz = _vec3(rule.params["target_offset_xyz"], name=f"{rule.name}.target_offset_xyz")
+            err_xy = math.hypot(rel_xyz[0] - tx, rel_xyz[1] - ty)
+            err_z = abs(rel_xyz[2] - tz)
+            metrics["err_xy_m"] = round(err_xy, 4)
+            metrics["err_z_m"] = round(err_z, 4)
+            tol_xy = rule.params.get("tol_xy_m")
+            tol_z = rule.params.get("tol_z_m")
+            if tol_xy is not None and err_xy > float(tol_xy):
+                fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
+                fail_advice = f"放置水平偏移过大：err_xy={err_xy:.3f}m > tol={float(tol_xy):.3f}m"
+            elif tol_z is not None and err_z > float(tol_z):
+                fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
+                fail_advice = f"放置高度偏移过大：err_z={err_z:.3f}m > tol={float(tol_z):.3f}m"
+
+        min_z_off = rule.params.get("min_z_offset_m")
+        max_z_off = rule.params.get("max_z_offset_m")
+        if fail_code is None and min_z_off is not None and rel_xyz[2] < float(min_z_off):
+            fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
+            fail_advice = f"放置相对高度 {rel_xyz[2]:.3f}m 低于台面下限 {float(min_z_off):.3f}m（可能跌落）"
+        if fail_code is None and max_z_off is not None and rel_xyz[2] > float(max_z_off):
+            fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
+            fail_advice = f"放置相对高度 {rel_xyz[2]:.3f}m 高于上限 {float(max_z_off):.3f}m"
+
+    if fail_code is None and rule.params.get("expected_object_up_axis") is not None:
+        up_local = _axis_unit(
+            rule.params["expected_object_up_axis"],
+            name=f"{rule.name}.expected_object_up_axis",
+        )
+        world_dir = rotate_vector_by_quat(up_local, q_after)
+        up_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, world_dir[2]))))
+        up_tol = float(rule.params.get("up_axis_tol_deg", 22.0))
+        metrics["expected_up_axis"] = rule.params["expected_object_up_axis"]
+        metrics["up_axis_err_deg"] = round(up_err_deg, 2)
+        if up_err_deg > up_tol:
+            fail_code = "PLACE_WRONG_ORIENTATION"
+            fail_advice = (
+                f"放置后物体朝向错误：期望局部轴 {rule.params['expected_object_up_axis']} 朝上，"
+                f"实际偏差 {up_err_deg:.1f}deg > {up_tol:.1f}deg"
+            )
+
+    box_min_raw = rule.params.get("world_box_min_xyz")
+    box_max_raw = rule.params.get("world_box_max_xyz")
+    if fail_code is None and (box_min_raw is not None or box_max_raw is not None):
+        if box_min_raw is None or box_max_raw is None:
+            raise ValueError(f"{rule.name}: world_box_min_xyz and world_box_max_xyz must be set together")
+        bmin = _vec3(box_min_raw, name=f"{rule.name}.world_box_min_xyz")
+        bmax = _vec3(box_max_raw, name=f"{rule.name}.world_box_max_xyz")
+        inside = all(bmin[i] <= pos_after[i] <= bmax[i] for i in range(3))
+        metrics["in_world_box"] = inside
+        if not inside:
+            fail_code = "OBJECT_OUTSIDE_TARGET_REGION"
+            fail_advice = (
+                f"物体最终位置 ({pos_after[0]:.3f},{pos_after[1]:.3f},{pos_after[2]:.3f}) 不在目标区域 "
+                f"[{bmin[0]:.3f},{bmax[0]:.3f}]x[{bmin[1]:.3f},{bmax[1]:.3f}]x[{bmin[2]:.3f},{bmax[2]:.3f}] 内"
+            )
+
+    if fail_code is None and bool(rule.params.get("require_grippers_open", True)):
+        open_min = float(rule.params.get("grip_open_min", 0.70))
+        grip_by_side = {"left": l_grip, "right": r_grip}
+        stuck = [a for a in rule.arms if grip_by_side.get(a) is not None and float(grip_by_side[a]) < open_min]
+        if stuck:
+            fail_code = "GRIPPER_NOT_OPEN_AFTER_PLACE"
+            fail_advice = (
+                f"放置后夹爪 [{', '.join(stuck)}] 未完全张开 ({_format_grip_pair(l_grip, r_grip)}, "
+                f"threshold>={open_min:.2f})"
+            )
+    return metrics, fail_code, fail_advice
+
+
+def evaluate_rotation_angle(
+    rule: TaskJudgeRule,
+    q_before: QuatXyzw,
+    q_after: QuatXyzw,
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Pure rotation-angle/axis/up-axis predicate shared by online judge and offline rejudge."""
+    metrics: dict[str, Any] = {}
+    fail_code: str | None = None
+    fail_advice: str | None = None
+    q_rel = quat_normalize(quat_multiply(quat_conjugate(q_before), q_after))
+    if q_rel[3] < 0.0:
+        q_rel = (-q_rel[0], -q_rel[1], -q_rel[2], -q_rel[3])
+    vec_norm = math.sqrt(q_rel[0] * q_rel[0] + q_rel[1] * q_rel[1] + q_rel[2] * q_rel[2])
+    theta_deg = math.degrees(2.0 * math.atan2(vec_norm, max(0.0, min(1.0, q_rel[3]))))
+    metrics["total_angle_deg"] = round(theta_deg, 2)
+
+    expected_deg = float(rule.params.get("expected_delta_deg", 90.0))
+    angle_tol = float(rule.params.get("angle_tol_deg", 20.0))
+    axis_tol = float(rule.params.get("axis_tol_deg", 25.0))
+    signed = bool(rule.params.get("signed", True))
+
+    expected_up_raw = rule.params.get("expected_object_up_axis")
+    up_tol = float(rule.params.get("up_axis_tol_deg", 22.0))
+    min_delta_deg = float(rule.params.get("min_delta_deg", 35.0))
+    up_err_deg: float | None = None
+    target_up_ok = False
+    if expected_up_raw is not None:
+        up_local = _axis_unit(expected_up_raw, name=f"{rule.name}.expected_object_up_axis")
+        world_dir = rotate_vector_by_quat(up_local, q_after)
+        up_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, world_dir[2]))))
+        metrics["expected_up_axis"] = expected_up_raw
+        metrics["up_axis_err_deg"] = round(up_err_deg, 2)
+        target_up_ok = up_err_deg <= up_tol
+
+    if rule.params.get("axis_in_object") is not None:
+        u = _axis_unit(rule.params["axis_in_object"], name=f"{rule.name}.axis_in_object")
+        proj = q_rel[0] * u[0] + q_rel[1] * u[1] + q_rel[2] * u[2]
+        signed_angle = math.degrees(2.0 * math.atan2(proj, q_rel[3]))
+        actual_deg = _canonical_wrap_deg(signed_angle) if signed else abs(_canonical_wrap_deg(signed_angle))
+        if vec_norm > 1e-6:
+            rot_axis = (q_rel[0] / vec_norm, q_rel[1] / vec_norm, q_rel[2] / vec_norm)
+            cos_axis = rot_axis[0] * u[0] + rot_axis[1] * u[1] + rot_axis[2] * u[2]
+            if signed and expected_deg != 0.0:
+                cos_axis *= 1.0 if expected_deg > 0.0 else -1.0
+            else:
+                cos_axis = abs(cos_axis)
+            axis_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, cos_axis))))
+        else:
+            axis_err_deg = 180.0
+        metrics["actual_angle_deg"] = round(actual_deg, 2)
+        metrics["expected_angle_deg"] = round(expected_deg, 2)
+        metrics["axis_err_deg"] = round(axis_err_deg, 2)
+        ang_diff = abs(_canonical_wrap_deg(actual_deg - expected_deg)) if signed else abs(actual_deg - abs(expected_deg))
+        if expected_up_raw is not None:
+            if signed:
+                delta_progress_ok = (
+                    actual_deg >= min_delta_deg
+                    if expected_deg >= 0.0
+                    else actual_deg <= -min_delta_deg
+                )
+            else:
+                delta_progress_ok = abs(actual_deg) >= min_delta_deg
+            rot_ok = (axis_err_deg <= axis_tol) and target_up_ok and (ang_diff <= angle_tol or delta_progress_ok)
+        else:
+            rot_ok = (ang_diff <= angle_tol) and (axis_err_deg <= axis_tol)
+        if not rot_ok:
+            fail_code = "ROTATION_FAILED"
+            fail_advice = (
+                f"翻面角度/轴向未达预期：actual={actual_deg:+.1f}deg "
+                f"(expected={expected_deg:+.1f}±{angle_tol:.1f}deg), "
+                f"axis_err={axis_err_deg:.1f}deg (tol={axis_tol:.1f}deg)"
+            )
+            if up_err_deg is not None:
+                fail_advice += f", up_err={up_err_deg:.1f}deg (tol={up_tol:.1f}deg)"
+    else:
+        exp_abs = abs(expected_deg)
+        metrics["actual_angle_deg"] = round(theta_deg, 2)
+        metrics["expected_angle_deg"] = round(exp_abs, 2)
+        if expected_up_raw is not None:
+            delta_progress_ok = theta_deg >= min_delta_deg
+            rot_ok = target_up_ok and (abs(theta_deg - exp_abs) <= angle_tol or delta_progress_ok)
+        else:
+            rot_ok = abs(theta_deg - exp_abs) <= angle_tol
+        if not rot_ok:
+            fail_code = "ROTATION_FAILED"
+            fail_advice = (
+                f"翻面角度未达预期：actual={theta_deg:.1f}deg (expected={exp_abs:.1f}±{angle_tol:.1f}deg)"
+            )
+            if up_err_deg is not None:
+                fail_advice += f", up_err={up_err_deg:.1f}deg (tol={up_tol:.1f}deg)"
+    return metrics, fail_code, fail_advice
+
+
+def rule_uses_window(rule: TaskJudgeRule) -> bool:
+    """True when a rule is evaluated through a non-blocking settle observation window.
+
+    Only released objects are observed (``place``, or ``rotation`` with ``require_held: false``);
+    in-hand checks are snapshots at block end because the next block moves the object immediately.
+    """
+    if rule.check not in ("place", "rotation"):
+        return False
+    if not bool(rule.params.get("wait_until_settled", True)):
+        return False
+    if rule.check == "rotation" and bool(rule.params.get("require_held", True)):
+        return False
+    return True
+
+
+def _block_mentions(spec: Any, needles: Sequence[str]) -> bool:
+    """True when a block's params reference any of ``needles`` (object keys / prim paths)."""
+    wanted = {str(n).strip() for n in needles if str(n or "").strip()}
+    if not wanted:
+        return False
+    params = getattr(spec, "params", None) or {}
+
+    def _walk(v: Any) -> bool:
+        if isinstance(v, str):
+            return v.strip() in wanted
+        if isinstance(v, Mapping):
+            return any(_walk(x) for x in v.values())
+        if isinstance(v, (list, tuple)):
+            return any(_walk(x) for x in v)
+        return False
+
+    return _walk(params)
+
+
+_LIVE_ASYNC_JUDGES: "weakref.WeakSet[TaskQueueJudge]" = weakref.WeakSet()
+_LIVE_LOCK = threading.Lock()
+
+
+
 class _BlockMonitor:
     """Lightweight in-memory telemetry sampler spanning a single block execution."""
 
@@ -649,6 +927,7 @@ class _BlockMonitor:
         self.body_x_max: float | None = None
         self.body_pitch_min_deg: float | None = None
         self.body_pitch_max_deg: float | None = None
+        self._t_end: float | None = None
 
     def _ingest(self, snap: Mapping[str, Any]) -> None:
         with self._lock:
@@ -718,7 +997,10 @@ class _BlockMonitor:
             )
             self._thread.start()
 
-    def stop(self, *, base_end: tuple[Vec3, QuatXyzw] | None) -> dict[str, Any]:
+    def request_stop(self) -> None:
+        """Stop sampling at block end (cheap, in-memory); summary may be built later."""
+        if self._t_end is not None:
+            return
         self._stop.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=0.5)
@@ -726,7 +1008,11 @@ class _BlockMonitor:
             self._ingest(self._probe.sample_fast(step_context=f"post:{self.block_label}"))
         except Exception:
             pass
-        duration_s = max(0.0, time.monotonic() - self._t0)
+        self._t_end = time.monotonic()
+
+    def stop(self, *, base_end: tuple[Vec3, QuatXyzw] | None) -> dict[str, Any]:
+        self.request_stop()
+        duration_s = max(0.0, (self._t_end or time.monotonic()) - self._t0)
         with self._lock:
             out: dict[str, Any] = {
                 "block": self.block_label,
@@ -823,6 +1109,18 @@ class TaskQueueJudge:
         self._checks: list[JudgeCheckResult] = []
         self._feedback: list[StepFeedbackRecord] = []
         self._step_counter = 0
+        # ---- async observer state ----
+        self._async = bool(spec.enabled) and str(spec.mode or "async") == "async"
+        self._tls = threading.local()
+        self._worker: JudgeWorker | None = None
+        self._abort_error: JudgeAbortError | None = None
+        self._abort_raised = False
+        self._block_seq = 0
+        self._pre_slots: dict[str, dict[str, Any]] = {}
+        self._mon_summaries: dict[str, dict[str, Any]] = {}
+        self._trace: list[dict[str, Any]] = []
+        self._hook_wall_s: list[float] = []
+        self._finalized = False
 
     def set_world_state_start(self, state: Mapping[str, Any] | None) -> None:
         with self._lock:
@@ -933,6 +1231,13 @@ class TaskQueueJudge:
         advice: str | None = None,
         evidence: Mapping[str, Any] | None = None,
     ) -> JudgeCheckResult:
+        settle = getattr(self._tls, "settle", None)
+        if settle is not None:
+            metrics = dict(metrics)
+            metrics["settle"] = dict(settle)
+            status, failure_code, advice, summary = apply_settle_policy(  # type: ignore[assignment]
+                status, failure_code, advice, summary, settle
+            )
         ev = dict(evidence or {})
         category = None
         route = None
@@ -980,16 +1285,24 @@ class TaskQueueJudge:
 
         tag = f" [{failure_code}]" if failure_code else ""
         print(f"[Judge] {status} {rule.name}{tag}: {summary}")
+        self._note_trace(status=status, failure_code=failure_code, metrics=metrics)
         if status == "FAIL" and self._spec.fail_fast:
             cat_tag = f" [{category}->{route}]" if category else ""
             adv = f" | advice: {advice}" if advice else ""
-            raise JudgeAbortError(
+            err = JudgeAbortError(
                 f"[Judge] ABORT rule={rule.name}{tag}{cat_tag} block={block_label}: {summary}{adv}",
                 failure_category=category,
                 failure_code=failure_code,
                 route_action=route,
                 feedback=fb,
             )
+            if getattr(self._tls, "defer_abort", False):
+                with self._lock:
+                    if self._abort_error is None:
+                        self._abort_error = err
+                print(f"[Judge] fail_fast: {rule.name} FAIL -> abort at next block boundary")
+                return res
+            raise err
         return res
 
     def _read_prim_poses_batch(
@@ -1039,6 +1352,12 @@ class TaskQueueJudge:
     def pre_block_hook(self, ctx: Any, spec: Any) -> None:
         if not self._spec.enabled:
             return
+        if self._async:
+            self._pre_block_hook_async(ctx, spec)
+            return
+        self._pre_block_hook_blocking(ctx, spec)
+
+    def _pre_block_hook_blocking(self, ctx: Any, spec: Any) -> None:
         block_label = str(getattr(spec, "id", "") or getattr(spec, "skill", "") or "block")
         skill_name = str(getattr(spec, "skill", "") or "")
         iface = getattr(ctx, "interface", None) or self._interface
@@ -1271,6 +1590,12 @@ class TaskQueueJudge:
     def post_block_hook(self, ctx: Any, spec: Any) -> None:
         if not self._spec.enabled:
             return
+        if self._async:
+            self._post_block_hook_async(ctx, spec)
+            return
+        self._post_block_hook_blocking(ctx, spec)
+
+    def _post_block_hook_blocking(self, ctx: Any, spec: Any) -> None:
         block_label = str(getattr(spec, "id", "") or getattr(spec, "skill", "") or "block")
         iface = getattr(ctx, "interface", None) or self._interface
         with self._lock:
@@ -1387,7 +1712,7 @@ class TaskQueueJudge:
         empty_code: str,
         open_code: str,
     ) -> tuple[dict[str, Any], str | None, str | None]:
-        l_grip, r_grip = _gripper_open_fractions(iface)
+        l_grip, r_grip = self._grips(iface)
         grip_by_side = {"left": l_grip, "right": r_grip}
         min_c = float(rule.params.get("grip_min_closed", 0.04))
         max_c = float(rule.params.get("grip_max_closed", 0.75))
@@ -1596,7 +1921,7 @@ class TaskQueueJudge:
                 open_code="ROTATION_GRIP_LOST",
             )
         else:
-            l_grip, r_grip = _gripper_open_fractions(iface)
+            l_grip, r_grip = self._grips(iface)
             metrics = {"l_grip": l_grip, "r_grip": r_grip, "arms": list(rule.arms)}
 
         if pre_entry is None:
@@ -1612,89 +1937,11 @@ class TaskQueueJudge:
             fail_code = "TARGET_DROPPED"
             fail_advice = f"翻转期间物体高度 {pos_after[2]:.3f}m 低于 {float(min_z):.3f}m"
 
-        q_rel = quat_normalize(quat_multiply(quat_conjugate(q_before), q_after))
-        if q_rel[3] < 0.0:
-            q_rel = (-q_rel[0], -q_rel[1], -q_rel[2], -q_rel[3])
-        vec_norm = math.sqrt(q_rel[0] * q_rel[0] + q_rel[1] * q_rel[1] + q_rel[2] * q_rel[2])
-        theta_deg = math.degrees(2.0 * math.atan2(vec_norm, max(0.0, min(1.0, q_rel[3]))))
-        metrics["total_angle_deg"] = round(theta_deg, 2)
-
-        expected_deg = float(rule.params.get("expected_delta_deg", 90.0))
-        angle_tol = float(rule.params.get("angle_tol_deg", 20.0))
-        axis_tol = float(rule.params.get("axis_tol_deg", 25.0))
-        signed = bool(rule.params.get("signed", True))
-
-        expected_up_raw = rule.params.get("expected_object_up_axis")
-        up_tol = float(rule.params.get("up_axis_tol_deg", 22.0))
-        min_delta_deg = float(rule.params.get("min_delta_deg", 35.0))
-        up_err_deg: float | None = None
-        target_up_ok = False
-        if expected_up_raw is not None:
-            up_local = _axis_unit(expected_up_raw, name=f"{rule.name}.expected_object_up_axis")
-            world_dir = rotate_vector_by_quat(up_local, q_after)
-            up_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, world_dir[2]))))
-            metrics["expected_up_axis"] = expected_up_raw
-            metrics["up_axis_err_deg"] = round(up_err_deg, 2)
-            target_up_ok = up_err_deg <= up_tol
-
-        if rule.params.get("axis_in_object") is not None:
-            u = _axis_unit(rule.params["axis_in_object"], name=f"{rule.name}.axis_in_object")
-            proj = q_rel[0] * u[0] + q_rel[1] * u[1] + q_rel[2] * u[2]
-            signed_angle = math.degrees(2.0 * math.atan2(proj, q_rel[3]))
-            actual_deg = _canonical_wrap_deg(signed_angle) if signed else abs(_canonical_wrap_deg(signed_angle))
-            if vec_norm > 1e-6:
-                rot_axis = (q_rel[0] / vec_norm, q_rel[1] / vec_norm, q_rel[2] / vec_norm)
-                cos_axis = rot_axis[0] * u[0] + rot_axis[1] * u[1] + rot_axis[2] * u[2]
-                if signed and expected_deg != 0.0:
-                    cos_axis *= 1.0 if expected_deg > 0.0 else -1.0
-                else:
-                    cos_axis = abs(cos_axis)
-                axis_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, cos_axis))))
-            else:
-                axis_err_deg = 180.0
-            metrics["actual_angle_deg"] = round(actual_deg, 2)
-            metrics["expected_angle_deg"] = round(expected_deg, 2)
-            metrics["axis_err_deg"] = round(axis_err_deg, 2)
-            if fail_code is None:
-                ang_diff = abs(_canonical_wrap_deg(actual_deg - expected_deg)) if signed else abs(actual_deg - abs(expected_deg))
-                if expected_up_raw is not None:
-                    if signed:
-                        delta_progress_ok = (
-                            actual_deg >= min_delta_deg
-                            if expected_deg >= 0.0
-                            else actual_deg <= -min_delta_deg
-                        )
-                    else:
-                        delta_progress_ok = abs(actual_deg) >= min_delta_deg
-                    rot_ok = (axis_err_deg <= axis_tol) and target_up_ok and (ang_diff <= angle_tol or delta_progress_ok)
-                else:
-                    rot_ok = (ang_diff <= angle_tol) and (axis_err_deg <= axis_tol)
-                if not rot_ok:
-                    fail_code = "ROTATION_FAILED"
-                    fail_advice = (
-                        f"翻面角度/轴向未达预期：actual={actual_deg:+.1f}deg "
-                        f"(expected={expected_deg:+.1f}±{angle_tol:.1f}deg), "
-                        f"axis_err={axis_err_deg:.1f}deg (tol={axis_tol:.1f}deg)"
-                    )
-                    if up_err_deg is not None:
-                        fail_advice += f", up_err={up_err_deg:.1f}deg (tol={up_tol:.1f}deg)"
-        else:
-            exp_abs = abs(expected_deg)
-            metrics["actual_angle_deg"] = round(theta_deg, 2)
-            metrics["expected_angle_deg"] = round(exp_abs, 2)
-            if fail_code is None:
-                if expected_up_raw is not None:
-                    delta_progress_ok = theta_deg >= min_delta_deg
-                    rot_ok = target_up_ok and (abs(theta_deg - exp_abs) <= angle_tol or delta_progress_ok)
-                else:
-                    rot_ok = abs(theta_deg - exp_abs) <= angle_tol
-                if not rot_ok:
-                    fail_code = "ROTATION_FAILED"
-                    fail_advice = (
-                        f"翻面角度未达预期：actual={theta_deg:.1f}deg (expected={exp_abs:.1f}±{angle_tol:.1f}deg)"
-                    )
-                    if up_err_deg is not None:
-                        fail_advice += f", up_err={up_err_deg:.1f}deg (tol={up_tol:.1f}deg)"
+        rot_metrics, rot_code, rot_advice = evaluate_rotation_angle(rule, q_before, q_after)
+        metrics.update(rot_metrics)
+        if fail_code is None and rot_code is not None:
+            fail_code = rot_code
+            fail_advice = rot_advice
 
         slip_status, slip_code, slip_advice = self._evaluate_slip_metrics(
             ctx, rule, iface, prim_path, (pos_after, q_after), metrics
@@ -1789,15 +2036,7 @@ class TaskQueueJudge:
         pos_after, q_after = (
             pose_cache[prim_path] if pose_cache and prim_path in pose_cache else _read_prim_pose_world(prim_path)
         )
-        l_grip, r_grip = _gripper_open_fractions(iface)
-        metrics: dict[str, Any] = {
-            "world_pos_m": [round(x, 4) for x in pos_after],
-            "l_grip": l_grip,
-            "r_grip": r_grip,
-        }
-        fail_code: str | None = None
-        fail_advice: str | None = None
-
+        l_grip, r_grip = self._grips(iface)
         ref_key = rule.params.get("reference_object_key")
         ref_prim = _resolve_rule_prim_path(
             ctx,
@@ -1805,97 +2044,20 @@ class TaskQueueJudge:
             params=rule.params,
             param_name="reference_object_prim_path",
         )
+        ref_pose: tuple[Vec3, QuatXyzw] | None = None
         if ref_prim:
-            ref_pos, ref_q = (
+            ref_pose = (
                 pose_cache[ref_prim] if pose_cache and ref_prim in pose_cache else _read_prim_pose_world(ref_prim)
             )
-            rel_xyz = rotate_vector_by_quat_inverse(
-                (
-                    pos_after[0] - ref_pos[0],
-                    pos_after[1] - ref_pos[1],
-                    pos_after[2] - ref_pos[2],
-                ),
-                ref_q,
-            )
-            metrics["rel_offset_m"] = [round(x, 4) for x in rel_xyz]
-            if rule.params.get("target_offset_xyz") is not None:
-                tx, ty, tz = _vec3(rule.params["target_offset_xyz"], name=f"{rule.name}.target_offset_xyz")
-                err_xy = math.hypot(rel_xyz[0] - tx, rel_xyz[1] - ty)
-                err_z = abs(rel_xyz[2] - tz)
-                metrics["err_xy_m"] = round(err_xy, 4)
-                metrics["err_z_m"] = round(err_z, 4)
-                tol_xy = rule.params.get("tol_xy_m")
-                tol_z = rule.params.get("tol_z_m")
-                if tol_xy is not None and err_xy > float(tol_xy):
-                    fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
-                    fail_advice = f"放置水平偏移过大：err_xy={err_xy:.3f}m > tol={float(tol_xy):.3f}m"
-                elif tol_z is not None and err_z > float(tol_z):
-                    fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
-                    fail_advice = f"放置高度偏移过大：err_z={err_z:.3f}m > tol={float(tol_z):.3f}m"
-
-            min_z_off = rule.params.get("min_z_offset_m")
-            max_z_off = rule.params.get("max_z_offset_m")
-            if fail_code is None and min_z_off is not None and rel_xyz[2] < float(min_z_off):
-                fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
-                fail_advice = f"放置相对高度 {rel_xyz[2]:.3f}m 低于台面下限 {float(min_z_off):.3f}m（可能跌落）"
-            if fail_code is None and max_z_off is not None and rel_xyz[2] > float(max_z_off):
-                fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
-                fail_advice = f"放置相对高度 {rel_xyz[2]:.3f}m 高于上限 {float(max_z_off):.3f}m"
-
-        if fail_code is None and rule.params.get("expected_object_up_axis") is not None:
-            up_local = _axis_unit(
-                rule.params["expected_object_up_axis"],
-                name=f"{rule.name}.expected_object_up_axis",
-            )
-            world_dir = rotate_vector_by_quat(up_local, q_after)
-            up_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, world_dir[2]))))
-            up_tol = float(rule.params.get("up_axis_tol_deg", 22.0))
-            metrics["expected_up_axis"] = rule.params["expected_object_up_axis"]
-            metrics["up_axis_err_deg"] = round(up_err_deg, 2)
-            if up_err_deg > up_tol:
-                fail_code = "PLACE_WRONG_ORIENTATION"
-                fail_advice = (
-                    f"放置后物体朝向错误：期望局部轴 {rule.params['expected_object_up_axis']} 朝上，"
-                    f"实际偏差 {up_err_deg:.1f}deg > {up_tol:.1f}deg"
-                )
-
-        box_min_raw = rule.params.get("world_box_min_xyz")
-        box_max_raw = rule.params.get("world_box_max_xyz")
-        if fail_code is None and (box_min_raw is not None or box_max_raw is not None):
-            if box_min_raw is None or box_max_raw is None:
-                raise ValueError(f"{rule.name}: world_box_min_xyz and world_box_max_xyz must be set together")
-            bmin = _vec3(box_min_raw, name=f"{rule.name}.world_box_min_xyz")
-            bmax = _vec3(box_max_raw, name=f"{rule.name}.world_box_max_xyz")
-            inside = all(bmin[i] <= pos_after[i] <= bmax[i] for i in range(3))
-            metrics["in_world_box"] = inside
-            if not inside:
-                fail_code = "OBJECT_OUTSIDE_TARGET_REGION"
-                fail_advice = (
-                    f"物体最终位置 ({pos_after[0]:.3f},{pos_after[1]:.3f},{pos_after[2]:.3f}) 不在目标区域 "
-                    f"[{bmin[0]:.3f},{bmax[0]:.3f}]x[{bmin[1]:.3f},{bmax[1]:.3f}]x[{bmin[2]:.3f},{bmax[2]:.3f}] 内"
-                )
-
-        if fail_code is None and bool(rule.params.get("require_grippers_open", True)):
-            open_min = float(rule.params.get("grip_open_min", 0.70))
-            grip_by_side = {"left": l_grip, "right": r_grip}
-            stuck = [a for a in rule.arms if grip_by_side.get(a) is not None and float(grip_by_side[a]) < open_min]
-            if stuck:
-                fail_code = "GRIPPER_NOT_OPEN_AFTER_PLACE"
-                fail_advice = (
-                    f"放置后夹爪 [{', '.join(stuck)}] 未完全张开 ({_format_grip_pair(l_grip, r_grip)}, "
-                    f"threshold>={open_min:.2f})"
-                )
-
+            self._note_trace(reference_prim=ref_prim, reference_pose=ref_pose)
+        metrics, fail_code, fail_advice = evaluate_place_predicate(
+            rule, pos_after, q_after, ref_pose, l_grip, r_grip
+        )
         status: JudgeStatus = "FAIL" if fail_code else "PASS"
         if prim_path:
             with self._lock:
                 self._grasp_refs.pop(prim_path, None)
-        parts: list[str] = [_format_grip_pair(l_grip, r_grip)]
-        if "err_xy_m" in metrics:
-            parts.append(f"err_xy={metrics['err_xy_m']:.3f}m")
-        if "up_axis_err_deg" in metrics:
-            parts.append(f"up_err={metrics['up_axis_err_deg']:.1f}deg")
-        summary = fail_advice if fail_code else " ".join(parts)
+        summary = fail_advice if fail_code else format_place_summary(metrics)
         return self._record(
             rule=rule,
             block_label=block_label,
@@ -1907,7 +2069,404 @@ class TaskQueueJudge:
             evidence=evidence,
         )
 
+    # ------------------------------------------------------------------ async observer
+    def _grips(self, iface: Any) -> tuple[float | None, float | None]:
+        override = getattr(self._tls, "grips", None)
+        if override is not None:
+            return override
+        return _gripper_open_fractions(iface)
+
+    def _note_trace(self, **fields: Any) -> None:
+        entry = getattr(self._tls, "trace", None)
+        if entry is None:
+            return
+        for key, val in fields.items():
+            if key == "reference_pose" and val is not None:
+                pos, quat = val
+                entry[key] = [[round(float(x), 6) for x in pos], [round(float(x), 6) for x in quat]]
+            elif key == "metrics" and isinstance(val, Mapping):
+                entry[key] = {k: v for k, v in val.items() if k != "settle"}
+            else:
+                entry[key] = val
+
+    @staticmethod
+    def _now(ctx: Any) -> float:
+        fn = getattr(getattr(ctx, "sim_time", None), "now_seconds", None)
+        if callable(fn):
+            try:
+                return float(fn())
+            except Exception:
+                pass
+        return time.monotonic()
+
+    def _ensure_worker(self, ctx: Any) -> JudgeWorker:
+        if self._worker is None:
+            fn = getattr(getattr(ctx, "sim_time", None), "now_seconds", None)
+            self._worker = JudgeWorker(
+                now_fn=fn if callable(fn) else time.monotonic,
+                read_poses=lambda prims: self._read_prim_poses_batch(prims)[0],
+                on_resolve=self._on_window_resolved,
+                name=f"rac-judge-{(self._task_key or 'task')[:20]}",
+            )
+            self._worker.start()
+            with _LIVE_LOCK:
+                _LIVE_ASYNC_JUDGES.add(self)
+        return self._worker
+
+    def pending_abort(self) -> JudgeAbortError | None:
+        with self._lock:
+            return self._abort_error if not self._abort_raised else None
+
+    def raise_if_aborted(self) -> None:
+        """Raise a deferred ``fail_fast`` abort (called at block boundaries only)."""
+        with self._lock:
+            err = self._abort_error if not self._abort_raised else None
+            if err is not None:
+                self._abort_raised = True
+        if err is not None:
+            raise err
+
+    def _on_block_start(self, spec: Any, ctx: Any) -> None:
+        """Truncate pending windows whose object the starting block is about to manipulate."""
+        worker = self._worker
+        if worker is None:
+            return
+        pending = worker.pending_windows()
+        if not pending:
+            return
+        bid = str(getattr(spec, "id", "") or "").strip().lower()
+        skill = str(getattr(spec, "skill", "") or "").strip().lower()
+        active_key = str(getattr(ctx, "active_object", "") or "").strip()
+        manip_skill = skill.startswith(("single_arm.", "dual_arm."))
+
+        def _match(win: ObservationWindow) -> bool:
+            _rule, snap = win.payload
+            if win.until_block and win.until_block.strip().lower() in (bid, skill):
+                return True
+            obj_key = str(snap.get("object_key") or "")
+            if _block_mentions(spec, (obj_key, win.prim_path)):
+                return True
+            return bool(manip_skill and obj_key and active_key == obj_key)
+
+        if any(_match(w) for w in pending):
+            worker.submit(lambda: worker.truncate_matching(_match))
+
+    def _pre_block_hook_async(self, ctx: Any, spec: Any) -> None:
+        t_wall = time.monotonic()
+        worker = self._ensure_worker(ctx)
+        with _LIVE_LOCK:
+            judges = list(_LIVE_ASYNC_JUDGES)
+        for j in judges:
+            try:
+                j._on_block_start(spec, ctx)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Judge] WARN window truncation check failed: {exc}")
+        for j in judges:
+            j.raise_if_aborted()
+
+        block_label = str(getattr(spec, "id", "") or getattr(spec, "skill", "") or "block")
+        skill_name = str(getattr(spec, "skill", "") or "")
+        iface = getattr(ctx, "interface", None) or self._interface
+        if iface is not None:
+            mon = _BlockMonitor(
+                block_label=block_label,
+                skill=skill_name,
+                probe=self._probe,
+                monitor_hz=self._spec.monitor_hz,
+                base_start=None,
+            )
+            mon.start()
+            with self._lock:
+                self._active_monitors[(threading.get_ident(), block_label)] = mon
+            worker.submit(lambda m=mon: setattr(m, "_base_start", self._try_read_base_pose(ctx)))
+
+        matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
+        todo: list[tuple[TaskJudgeRule, str, bool, dict[str, Any]]] = []
+        if matching:
+            t_block = self._now(ctx)
+            for rule in matching:
+                prim_path = _resolve_rule_prim_path(ctx, object_key=rule.object_key, params=rule.params)
+                if not prim_path:
+                    continue
+                with self._lock:
+                    has_ref = prim_path in self._grasp_refs
+                needs_pose = rule.check in ("grasp", "held", "rotation") or (rule.check == "slip" and not has_ref)
+                if not needs_pose:
+                    continue
+                slot: dict[str, Any] = {"value": None, "t_block": round(t_block, 4), "t_read": None}
+                with self._lock:
+                    self._pre_slots[rule.name] = slot
+                todo.append((rule, prim_path, has_ref, slot))
+        if todo:
+            worker.submit(lambda: self._capture_pre_async(ctx, iface, todo))
+        with self._lock:
+            self._hook_wall_s.append(("pre", time.monotonic() - t_wall))
+
+    def _capture_pre_async(
+        self,
+        ctx: Any,
+        iface: Any,
+        todo: Sequence[tuple[TaskJudgeRule, str, bool, dict[str, Any]]],
+    ) -> None:
+        poses, _ = self._read_prim_poses_batch([p for _, p, _, _ in todo])
+        t_read = self._now(ctx)
+        for rule, prim_path, has_ref, slot in todo:
+            slot["t_read"] = round(t_read, 4)
+            pq = poses.get(prim_path)
+            if pq is None:
+                continue
+            pos, quat = pq
+            slot["value"] = (prim_path, pos, quat)
+            with self._lock:
+                self._pre_poses[rule.name] = (prim_path, pos, quat)
+            if rule.check in ("held", "rotation", "slip") and not has_ref:
+                self._capture_grasp_ref(ctx, iface, prim_path, rule.arms, obj_pose=(pos, quat))
+
+    def _summarize_monitor_async(self, ctx: Any, iface: Any, mon: _BlockMonitor, token: str) -> None:
+        summary = mon.stop(base_end=self._try_read_base_pose(ctx))
+        with self._lock:
+            active_refs = list(self._grasp_refs.items())
+        if active_refs and iface is not None:
+            prim_held, refs_held = active_refs[-1]
+            try:
+                obj_pq = _read_prim_pose_world(prim_held)
+                ee_w = _read_ee_world_poses(ctx, iface, tuple(refs_held.keys()))
+                sp, so, _ = _compute_in_hand_slip(refs_held, ee_w, obj_pq, tuple(refs_held.keys()))
+                if sp is not None:
+                    summary["in_hand_slip_pos_m"] = round(sp, 5)
+                if so is not None:
+                    summary["in_hand_slip_ori_deg"] = round(so, 2)
+            except Exception:
+                pass
+        with self._lock:
+            self._block_telemetry.append(summary)
+            self._mon_summaries[token] = summary
+
+    def _post_block_hook_async(self, ctx: Any, spec: Any) -> None:
+        t_wall = time.monotonic()
+        worker = self._ensure_worker(ctx)
+        t0 = self._now(ctx)
+        block_label = str(getattr(spec, "id", "") or getattr(spec, "skill", "") or "block")
+        iface = getattr(ctx, "interface", None) or self._interface
+        with self._lock:
+            self._block_seq += 1
+            token = f"{block_label}#{self._block_seq}"
+            mon = self._active_monitors.pop((threading.get_ident(), block_label), None)
+        if mon is not None:
+            mon.request_stop()
+            worker.submit(lambda: self._summarize_monitor_async(ctx, iface, mon, token))
+
+        matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
+        if matching:
+            grips = _gripper_open_fractions(iface)
+            try:
+                shared_fast = self._probe.sample_fast(step_context=f"block:{block_label}")
+            except Exception:  # noqa: BLE001
+                shared_fast = {}
+            default_poll = 1.0 / max(0.5, float(self._spec.observer_hz))
+            for rule in matching:
+                prim_path = _resolve_rule_prim_path(ctx, object_key=rule.object_key, params=rule.params)
+                with self._lock:
+                    slot = self._pre_slots.get(rule.name)
+                if not prim_path and slot and slot.get("value"):
+                    prim_path = slot["value"][0]
+                object_key = (rule.object_key or str(getattr(ctx, "active_object", "") or "")).strip()
+                windowed = bool(prim_path) and rule_uses_window(rule)
+                trace: dict[str, Any] = {
+                    "rule": rule.name,
+                    "check": rule.check,
+                    "after_block": rule.after_block,
+                    "block": block_label,
+                    "task_key": self._task_key,
+                    "scene": self._scene,
+                    "t0_sim": round(t0, 4),
+                    "t_block_start_sim": slot.get("t_block") if slot else None,
+                    "object_key": object_key,
+                    "object_prim": prim_path,
+                    "grips": [grips[0], grips[1]],
+                    "arms": list(rule.arms),
+                    "windowed": windowed,
+                    "params": dict(rule.params),
+                }
+                with self._lock:
+                    self._trace.append(trace)
+                    if rule.check == "place" and prim_path:
+                        self._grasp_refs.pop(prim_path, None)
+                snap: dict[str, Any] = {
+                    "ctx": ctx,
+                    "iface": iface,
+                    "block_label": block_label,
+                    "token": token,
+                    "t0": t0,
+                    "grips": grips,
+                    "fast": shared_fast,
+                    "prim": prim_path,
+                    "pre_slot": slot,
+                    "object_key": object_key,
+                    "trace": trace,
+                }
+                if windowed:
+                    params = SettleParams.from_rule_params(rule.params, default_poll_s=default_poll)
+                    until = str(rule.params.get("observe_until_block") or "").strip() or None
+                    worker.add_window(
+                        ObservationWindow(
+                            key=f"{token}:{rule.name}",
+                            prim_path=prim_path,
+                            t0=t0,
+                            params=params,
+                            until_block=until,
+                            payload=(rule, snap),
+                        )
+                    )
+                else:
+                    worker.submit(lambda r=rule, sn=snap: self._eval_async(r, sn, settle=None, pose_cache=None))
+        with self._lock:
+            self._hook_wall_s.append(("post", time.monotonic() - t_wall))
+
+    def _on_window_resolved(self, win: ObservationWindow) -> None:
+        rule, snap = win.payload
+        settle = win.settle_info()
+        snap["trace"]["settle"] = settle
+        cache = {win.prim_path: win.last_pose} if win.last_pose is not None else None
+        self._eval_async(rule, snap, settle=settle, pose_cache=cache)
+
+    def _eval_async(
+        self,
+        rule: TaskJudgeRule,
+        snap: Mapping[str, Any],
+        *,
+        settle: Mapping[str, Any] | None,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None,
+    ) -> None:
+        ctx = snap["ctx"]
+        iface = snap["iface"]
+        prim_path = str(snap.get("prim") or "")
+        block_label = str(snap["block_label"])
+        self._tls.defer_abort = True
+        self._tls.grips = snap["grips"]
+        self._tls.settle = dict(settle) if settle is not None else None
+        self._tls.trace = snap["trace"]
+        try:
+            cache: dict[str, tuple[Vec3, QuatXyzw]] = dict(pose_cache or {})
+            need: list[str] = [prim_path] if prim_path and prim_path not in cache else []
+            if rule.check == "place":
+                ref_key = rule.params.get("reference_object_key")
+                ref_prim = _resolve_rule_prim_path(
+                    ctx,
+                    object_key=str(ref_key).strip() if ref_key else None,
+                    params=rule.params,
+                    param_name="reference_object_prim_path",
+                )
+                if ref_prim and ref_prim not in cache:
+                    need.append(ref_prim)
+            speeds: dict[str, float] = {}
+            if need:
+                extra, speeds = self._read_prim_poses_batch(need)
+                cache.update(extra)
+            sim = getattr(self._probe, "_sim", None)
+            sim_override: dict[str, Any] | None = None
+            if getattr(sim, "name", None) == "isaac":
+                spd = speeds.get(prim_path)
+                sim_override = {
+                    "contact_available": False,
+                    "gripper_contact_active": None,
+                    "contacting_gripper_links": [],
+                    "all_contacting_links": [],
+                    "target_net_contact_force_n": None,
+                    "target_net_contact_force_norm_n": None,
+                    "target_linear_vel_mps": None,
+                    "target_linear_speed_mps": round(float(spd), 5) if spd is not None else None,
+                    "velocity_coupled_drag": False,
+                }
+            evidence = self._probe.sample(
+                target_prim=prim_path or None,
+                step_context=f"rule:{rule.name}",
+                base_fast=snap.get("fast") or None,
+                sim_physics_override=sim_override,
+            )
+            with self._lock:
+                mon_summary = self._mon_summaries.get(str(snap["token"]))
+            evidence = self._merge_monitor_into_evidence(evidence, mon_summary)
+            slot = snap.get("pre_slot")
+            pre_entry = slot.get("value") if isinstance(slot, Mapping) else None
+            if pre_entry is None:
+                with self._lock:
+                    pre_entry = self._pre_poses.get(rule.name)
+            if rule.check == "grasp":
+                self._eval_grasp(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=cache)
+            elif rule.check == "held":
+                self._eval_held(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=cache)
+            elif rule.check == "rotation":
+                self._eval_rotation(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=cache)
+            elif rule.check == "place":
+                self._eval_place(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=cache)
+            elif rule.check == "slip":
+                self._eval_slip(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=cache)
+        except Exception as exc:  # noqa: BLE001
+            self._tls.settle = None
+            self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=f"judge evaluation error: {exc}",
+                metrics={},
+                failure_code="JUDGE_EVAL_ERROR",
+                advice=str(exc),
+            )
+        finally:
+            for attr in ("defer_abort", "grips", "settle", "trace"):
+                if hasattr(self._tls, attr):
+                    delattr(self._tls, attr)
+
+    def _drain_cap_wall_s(self) -> float:
+        timeouts = [
+            float(r.params.get("settle_timeout_s", 3.0)) for r in self._spec.rules if rule_uses_window(r)
+        ]
+        return max(5.0, 3.0 * max(timeouts, default=0.0) + 3.0)
+
+    def drain(self) -> bool:
+        """Wait for pending async evaluations (called after the queue finished; never mid-queue)."""
+        worker = self._worker
+        if worker is None:
+            return True
+        ok = worker.drain(self._drain_cap_wall_s())
+        if not ok:
+            print("[Judge] WARN observation windows force-resolved at drain cap (sim clock stalled?)")
+        worker.stop()
+        with _LIVE_LOCK:
+            _LIVE_ASYNC_JUDGES.discard(self)
+        return ok
+
+    def _async_stats(self) -> dict[str, Any] | None:
+        if not self._async:
+            return None
+        with self._lock:
+            hooks = list(self._hook_wall_s)
+        pre = [dt for k, dt in hooks if k == "pre"]
+        post = [dt for k, dt in hooks if k == "post"]
+        w = self._worker
+
+        def _ms(vals: list[float], fn: Any) -> float | None:
+            return round(fn(vals) * 1000.0, 3) if vals else None
+
+        return {
+            "pre_hook_wall_ms_max": _ms(pre, max),
+            "pre_hook_wall_ms_mean": _ms(pre, lambda v: sum(v) / len(v)),
+            "post_hook_wall_ms_max": _ms(post, max),
+            "post_hook_wall_ms_mean": _ms(post, lambda v: sum(v) / len(v)),
+            "hook_calls": len(hooks),
+            "worker_rpc_calls": w.rpc_calls if w else 0,
+            "worker_rpc_wall_ms_mean": round(w.rpc_wall_s / w.rpc_calls * 1000.0, 3) if w and w.rpc_calls else None,
+            "worker_rpc_wall_ms_max": round(w.max_rpc_wall_s * 1000.0, 3) if w else None,
+        }
+
     def finalize(self) -> TaskJudgeReport:
+        if not self._finalized:
+            self.drain()
+            self._finalized = True
+            late = self.pending_abort()
+            if late is not None:
+                print(f"[Judge] fail_fast verdict resolved after the last block: {late}")
         with self._lock:
             stray = list(self._active_monitors.values())
             self._active_monitors.clear()
@@ -1925,6 +2484,7 @@ class TaskQueueJudge:
             ws_start = self._world_state_start
             ws_end = self._world_state_end
             exec_err = self._execution_error
+            trace = [dict(t) for t in self._trace]
         overall: JudgeStatus = "PASS"
         primary_cat: str | None = None
         primary_code: str | None = None
@@ -1952,6 +2512,9 @@ class TaskQueueJudge:
             world_state_end=ws_end,
             execution_error=exec_err,
             created=_dt.datetime.now().isoformat(timespec="seconds"),
+            judge_mode="async" if self._async else "blocking",
+            judge_trace=tuple(trace),
+            async_stats=self._async_stats(),
         )
 
 
@@ -1963,6 +2526,9 @@ __all__ = [
     "TaskJudgeSpec",
     "TaskQueueJudge",
     "default_diag_report_path",
+    "evaluate_place_predicate",
+    "evaluate_rotation_angle",
+    "rule_uses_window",
     "parse_task_judge_config",
     "resolve_task_judge_spec",
 ]

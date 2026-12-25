@@ -23,8 +23,13 @@ from robot_action_composer.task_runtime.types import ExecutionMeta
 
 @pytest.fixture(autouse=True)
 def _isolate_sim_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent unit tests from blocking on live ROS2 sim_control services."""
+    """Prevent unit tests from blocking on live ROS2 sim_control services.
+
+    This module pins the legacy synchronous judge (``mode: blocking``); the async
+    observer semantics are covered by ``test_judge_async.py``.
+    """
     monkeypatch.setattr(sim_backend_base, "get_sim_backend", lambda: None)
+    monkeypatch.setenv("RAC_JUDGE_MODE", "blocking")
 
 
 def _q_axis(axis: tuple[float, float, float], deg: float) -> tuple[float, float, float, float]:
