@@ -56,8 +56,30 @@ from robot_action_composer.task_runtime.stream.probes import (
 )
 
 TASK_JUDGE_SCHEMA_VERSION = "rac.task_judge.v2"
-CheckKind = Literal["grasp", "held", "rotation", "place", "slip"]
-_VALID_CHECKS = frozenset({"grasp", "held", "rotation", "place", "slip"})
+CheckKind = Literal[
+    "grasp",
+    "held",
+    "rotation",
+    "place",
+    "slip",
+    "undisturbed",
+    "base_motion",
+    "clearance",
+    "suction_contact",
+]
+_VALID_CHECKS = frozenset(
+    {
+        "grasp",
+        "held",
+        "rotation",
+        "place",
+        "slip",
+        "undisturbed",
+        "base_motion",
+        "clearance",
+        "suction_contact",
+    }
+)
 _WORLD_FRAMES = frozenset({"world", "map", "odom"})
 _AXIS_VECTORS: dict[str, tuple[float, float, float]] = {
     "+x": (1.0, 0.0, 0.0),
@@ -97,6 +119,7 @@ class TaskJudgeSpec:
     auto_diag_report: bool = True
     mode: str = "async"
     observer_hz: float = 10.0
+    scene_usd: str | None = None
 
 
 JUDGE_MODES = frozenset({"async", "blocking"})
@@ -255,6 +278,8 @@ def parse_task_judge_config(raw: Mapping[str, Any] | None) -> TaskJudgeSpec:
         mode = env_mode
     observer_hz = max(0.5, float(raw.get("observer_hz", 10.0)))
     j67_warn_deg = float(raw.get("j67_warn_deg", 3.0))
+    scene_usd_raw = raw.get("scene_usd")
+    scene_usd = str(scene_usd_raw).strip() if scene_usd_raw not in (None, "") else None
     raw_rules = raw.get("rules") or ()
     if not isinstance(raw_rules, Sequence) or isinstance(raw_rules, (str, bytes)):
         raise ValueError("judge.rules must be a list of rule mappings")
@@ -270,6 +295,7 @@ def parse_task_judge_config(raw: Mapping[str, Any] | None) -> TaskJudgeSpec:
         auto_diag_report=auto_diag_report,
         mode=mode,
         observer_hz=observer_hz,
+        scene_usd=scene_usd,
     )
 
 
@@ -351,6 +377,7 @@ def resolve_task_judge_spec(task_entry: Mapping[str, Any], *, scene: str) -> Tas
             auto_diag_report=spec.auto_diag_report,
             mode=spec.mode,
             observer_hz=spec.observer_hz,
+            scene_usd=spec.scene_usd,
         )
     return spec
 
@@ -387,11 +414,22 @@ def _canonical_wrap_deg(deg: float) -> float:
     return wrapped
 
 
-def _block_matches_rule(spec: Any, rule: TaskJudgeRule) -> bool:
-    target = rule.after_block.strip().lower()
+def _block_matches_name(spec: Any, name: str | None) -> bool:
+    target = str(name or "").strip().lower()
+    if not target:
+        return False
     bid = str(getattr(spec, "id", "") or "").strip().lower()
     skill = str(getattr(spec, "skill", "") or "").strip().lower()
     return target == bid or target == skill
+
+
+def _block_matches_rule(spec: Any, rule: TaskJudgeRule) -> bool:
+    return _block_matches_name(spec, rule.after_block)
+
+
+def _block_starts_span(spec: Any, rule: TaskJudgeRule) -> bool:
+    start_name = str(rule.params.get("from_block") or rule.after_block).strip()
+    return _block_matches_name(spec, start_name)
 
 
 def _resolve_rule_prim_path(
@@ -657,6 +695,8 @@ def format_place_summary(metrics: Mapping[str, Any]) -> str:
     parts: list[str] = [_format_grip_pair(metrics.get("l_grip"), metrics.get("r_grip"))]
     if "err_xy_m" in metrics:
         parts.append(f"err_xy={metrics['err_xy_m']:.3f}m")
+    if "rel_yaw_deg" in metrics:
+        parts.append(f"rel_yaw={metrics['rel_yaw_deg']:+.2f}deg")
     if "up_axis_err_deg" in metrics:
         parts.append(f"up_err={metrics['up_axis_err_deg']:.1f}deg")
     return " ".join(parts)
@@ -713,6 +753,22 @@ def evaluate_place_predicate(
         if fail_code is None and max_z_off is not None and rel_xyz[2] > float(max_z_off):
             fail_code = "PLACEMENT_OUT_OF_TOLERANCE"
             fail_advice = f"放置相对高度 {rel_xyz[2]:.3f}m 高于上限 {float(max_z_off):.3f}m"
+
+        if rule.params.get("expected_rel_yaw_deg") is not None:
+            q_rel_ref = quat_normalize(quat_multiply(quat_conjugate(ref_q), q_after))
+            rel_yaw_deg = _canonical_wrap_deg(math.degrees(_yaw_from_quat_xyzw(q_rel_ref)))
+            exp_rel_yaw = float(rule.params["expected_rel_yaw_deg"])
+            rel_yaw_tol = float(rule.params.get("rel_yaw_tol_deg", 5.0))
+            rel_yaw_err = abs(_canonical_wrap_deg(rel_yaw_deg - exp_rel_yaw))
+            metrics["rel_yaw_deg"] = round(rel_yaw_deg, 2)
+            metrics["expected_rel_yaw_deg"] = round(exp_rel_yaw, 2)
+            metrics["rel_yaw_err_deg"] = round(rel_yaw_err, 2)
+            if fail_code is None and rel_yaw_err > rel_yaw_tol:
+                fail_code = "PLACE_WRONG_ORIENTATION"
+                fail_advice = (
+                    f"相对偏航角未到位：rel_yaw={rel_yaw_deg:+.2f}deg "
+                    f"(expected={exp_rel_yaw:+.2f}±{rel_yaw_tol:.2f}deg)"
+                )
 
     if fail_code is None and rule.params.get("expected_object_up_axis") is not None:
         up_local = _axis_unit(
@@ -1069,11 +1125,17 @@ class TaskQueueJudge:
         sim_backend: Any = None,
         policy_spec: JudgePolicySpec | None = None,
         probe_collector: DeterministicProbeCollector | None = None,
+        scene_usd: str | Path | None = None,
     ) -> None:
         self._spec = spec
         self._task_key = str(task_key)
         self._scene = str(scene)
         self._interface = interface
+        self._scene_usd: str | None = (
+            str(Path(scene_usd).expanduser().resolve())
+            if scene_usd
+            else (str(Path(spec.scene_usd).expanduser().resolve()) if spec.scene_usd else None)
+        )
         self._policy = policy_spec or JudgePolicySpec(
             enabled=spec.enabled,
             fail_fast_on_phase_fail=spec.fail_fast,
@@ -1121,6 +1183,12 @@ class TaskQueueJudge:
         self._trace: list[dict[str, Any]] = []
         self._hook_wall_s: list[float] = []
         self._finalized = False
+        self._undisturbed_spans: dict[str, dict[str, Any]] = {}
+        self._base_motion_spans: dict[str, dict[str, Any]] = {}
+        self._clearance_spans: dict[str, dict[str, Any]] = {}
+        self._clearance_stop = threading.Event()
+        self._clearance_thread: threading.Thread | None = None
+        self._clearance_block_label: str = ""
 
     def set_world_state_start(self, state: Mapping[str, Any] | None) -> None:
         with self._lock:
@@ -1374,6 +1442,26 @@ class TaskQueueJudge:
                 self._active_monitors[(threading.get_ident(), block_label)] = mon
 
         matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
+        span_starts = [
+            r for r in self._spec.rules
+            if r.check in ("undisturbed", "base_motion", "clearance") and _block_starts_span(spec, r)
+        ]
+        self._clearance_block_label = block_label
+        for rule in span_starts:
+            if rule.check == "base_motion":
+                self._start_base_motion_span(rule, base_start=self._try_read_base_pose(ctx), t_sim=self._now(ctx))
+            elif rule.check == "undisturbed":
+                p_path = _resolve_rule_prim_path(ctx, object_key=rule.object_key, params=rule.params)
+                if p_path:
+                    try:
+                        pq = _read_prim_pose_world(p_path)
+                        self._start_undisturbed_span(rule, prim_path=p_path, pose=pq, t_sim=self._now(ctx))
+                    except Exception:
+                        pass
+            elif rule.check == "clearance":
+                self._start_clearance_span(ctx, rule, block_label=block_label, t_sim=self._now(ctx))
+        self._sample_active_undisturbed_spans(block_label)
+        self._sample_active_clearance_spans(block_label, ctx=ctx)
         if not matching:
             return
         # Only rules that compare against pre-block pose (grasp/held/rotation) or need
@@ -1381,6 +1469,8 @@ class TaskQueueJudge:
         # `place` rules ignore pre_entry completely, so skip them to avoid wasted RPCs.
         rules_needing_pre: list[tuple[TaskJudgeRule, str, bool]] = []
         for rule in matching:
+            if rule.check in ("undisturbed", "base_motion", "clearance", "suction_contact"):
+                continue
             prim_path = _resolve_rule_prim_path(
                 ctx,
                 object_key=rule.object_key,
@@ -1601,8 +1691,9 @@ class TaskQueueJudge:
         with self._lock:
             mon = self._active_monitors.pop((threading.get_ident(), block_label), None)
         mon_summary: dict[str, Any] | None = None
+        base_end_pose = self._try_read_base_pose(ctx)
         if mon is not None:
-            mon_summary = mon.stop(base_end=self._try_read_base_pose(ctx))
+            mon_summary = mon.stop(base_end=base_end_pose)
             # If an object is currently held, attach live end-of-block slip to block telemetry.
             with self._lock:
                 active_refs = list(self._grasp_refs.items())
@@ -1620,6 +1711,9 @@ class TaskQueueJudge:
                     pass
             with self._lock:
                 self._block_telemetry.append(mon_summary)
+        self._update_active_base_motion_spans(block_label, base_end=base_end_pose, mon_summary=mon_summary)
+        self._sample_active_undisturbed_spans(block_label)
+        self._sample_active_clearance_spans(block_label, ctx=ctx)
 
         matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
         if not matching:
@@ -1703,6 +1797,14 @@ class TaskQueueJudge:
                 self._eval_place(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=pose_cache)
             elif rule.check == "slip":
                 self._eval_slip(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=pose_cache)
+            elif rule.check == "undisturbed":
+                self._eval_undisturbed(ctx, rule, block_label, prim_path, evidence, pose_cache=pose_cache)
+            elif rule.check == "base_motion":
+                self._eval_base_motion(ctx, rule, block_label, evidence, mon_summary=mon_summary)
+            elif rule.check == "clearance":
+                self._eval_clearance(ctx, rule, block_label, evidence)
+            elif rule.check == "suction_contact":
+                self._eval_suction_contact(ctx, rule, block_label, prim_path, evidence, pose_cache=pose_cache)
 
     def _check_grippers_closed(
         self,
@@ -2069,6 +2171,862 @@ class TaskQueueJudge:
             evidence=evidence,
         )
 
+    # ------------------------------------------------------------------ span guards (undisturbed / base_motion)
+    def _start_undisturbed_span(
+        self,
+        rule: TaskJudgeRule,
+        *,
+        prim_path: str,
+        pose: tuple[Vec3, QuatXyzw],
+        t_sim: float,
+    ) -> None:
+        pos0, q0 = pose
+        with self._lock:
+            self._undisturbed_spans[rule.name] = {
+                "rule": rule,
+                "prim_path": prim_path,
+                "pos0": pos0,
+                "q0": q0,
+                "yaw0_deg": _canonical_wrap_deg(math.degrees(_yaw_from_quat_xyzw(q0))),
+                "t_start_sim": round(float(t_sim), 4),
+                "peak_yaw_delta_deg": 0.0,
+                "peak_orient_delta_deg": 0.0,
+                "peak_pos_delta_m": 0.0,
+                "worst_block": None,
+                "samples": 1,
+                "last_pose": pose,
+            }
+
+    def _update_undisturbed_span_pose(
+        self,
+        span: dict[str, Any],
+        pose: tuple[Vec3, QuatXyzw],
+        block_label: str,
+    ) -> None:
+        pos, q = pose
+        pos0 = span["pos0"]
+        q0 = span["q0"]
+        yaw_deg = _canonical_wrap_deg(math.degrees(_yaw_from_quat_xyzw(q)))
+        dyaw = abs(_canonical_wrap_deg(yaw_deg - float(span["yaw0_deg"])))
+        dori = _quat_geodesic_deg(q0, q)
+        dpos = math.dist(pos0, pos)
+        span["samples"] = int(span.get("samples", 0)) + 1
+        span["last_pose"] = pose
+        if dyaw > float(span["peak_yaw_delta_deg"]):
+            span["peak_yaw_delta_deg"] = dyaw
+            span["worst_block"] = block_label
+        if dori > float(span["peak_orient_delta_deg"]):
+            span["peak_orient_delta_deg"] = dori
+            if span["worst_block"] is None:
+                span["worst_block"] = block_label
+        if dpos > float(span["peak_pos_delta_m"]):
+            span["peak_pos_delta_m"] = dpos
+            if span["worst_block"] is None:
+                span["worst_block"] = block_label
+
+    def _sample_active_undisturbed_spans(self, block_label: str) -> None:
+        with self._lock:
+            items = [(k, s["prim_path"]) for k, s in self._undisturbed_spans.items() if s.get("prim_path")]
+        if not items:
+            return
+        poses, _ = self._read_prim_poses_batch([p for _, p in items])
+        with self._lock:
+            for name, prim_path in items:
+                span = self._undisturbed_spans.get(name)
+                pq = poses.get(prim_path)
+                if span is not None and pq is not None:
+                    self._update_undisturbed_span_pose(span, pq, block_label)
+
+    def _start_base_motion_span(
+        self,
+        rule: TaskJudgeRule,
+        *,
+        base_start: tuple[Vec3, QuatXyzw] | None,
+        t_sim: float,
+    ) -> None:
+        with self._lock:
+            self._base_motion_spans[rule.name] = {
+                "rule": rule,
+                "t_start_sim": round(float(t_sim), 4),
+                "base_start": base_start,
+                "last_base": base_start,
+                "cum_travel_xy_m": 0.0,
+                "cum_yaw_deg": 0.0,
+                "min_body_x_m": None,
+                "blocks": [],
+            }
+
+    def _update_active_base_motion_spans(
+        self,
+        block_label: str,
+        *,
+        base_end: tuple[Vec3, QuatXyzw] | None,
+        mon_summary: Mapping[str, Any] | None,
+    ) -> None:
+        with self._lock:
+            spans = list(self._base_motion_spans.values())
+            for span in spans:
+                span["blocks"].append(block_label)
+                if base_end is not None:
+                    if span["base_start"] is None:
+                        span["base_start"] = base_end
+                    last_b = span["last_base"]
+                    if last_b is not None:
+                        p0, q0 = last_b
+                        p1, q1 = base_end
+                        span["cum_travel_xy_m"] = float(span["cum_travel_xy_m"]) + math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                        dy = abs(_canonical_wrap_deg(math.degrees(_yaw_from_quat_xyzw(q1) - _yaw_from_quat_xyzw(q0))))
+                        span["cum_yaw_deg"] = float(span["cum_yaw_deg"]) + dy
+                    span["last_base"] = base_end
+                if mon_summary is not None:
+                    bx = mon_summary.get("body_x_min_m")
+                    if isinstance(bx, (int, float)) and math.isfinite(bx):
+                        bx_f = float(bx)
+                        cur = span["min_body_x_m"]
+                        if cur is None or bx_f < cur:
+                            span["min_body_x_m"] = bx_f
+
+    def _eval_undisturbed(
+        self,
+        ctx: Any,
+        rule: TaskJudgeRule,
+        block_label: str,
+        prim_path: str,
+        evidence: Mapping[str, Any],
+        *,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None = None,
+    ) -> JudgeCheckResult:
+        del ctx
+        with self._lock:
+            span = self._undisturbed_spans.pop(rule.name, None)
+        if span is None:
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=f"未捕获 {rule.object_key or prim_path} 起始位姿（请确认 from_block）",
+                metrics={},
+                failure_code="JUDGE_SPAN_NOT_STARTED",
+                advice=f"undisturbed rule {rule.name!r} never observed its start block",
+                evidence=evidence,
+            )
+        pq_end = (
+            pose_cache[prim_path]
+            if pose_cache and prim_path in pose_cache
+            else (span.get("last_pose") or (_read_prim_pose_world(prim_path) if prim_path else None))
+        )
+        if pq_end is not None:
+            self._update_undisturbed_span_pose(span, pq_end, block_label)
+        peak_yaw = float(span["peak_yaw_delta_deg"])
+        peak_ori = float(span["peak_orient_delta_deg"])
+        peak_pos = float(span["peak_pos_delta_m"])
+        end_yaw = (
+            abs(
+                _canonical_wrap_deg(
+                    math.degrees(_yaw_from_quat_xyzw(pq_end[1])) - float(span["yaw0_deg"])
+                )
+            )
+            if pq_end is not None
+            else peak_yaw
+        )
+        metrics: dict[str, Any] = {
+            "from_block": str(rule.params.get("from_block") or rule.after_block),
+            "after_block": rule.after_block,
+            "start_yaw_deg": round(float(span["yaw0_deg"]), 2),
+            "end_yaw_delta_deg": round(end_yaw, 2),
+            "peak_yaw_delta_deg": round(peak_yaw, 2),
+            "peak_orient_delta_deg": round(peak_ori, 2),
+            "peak_pos_delta_m": round(peak_pos, 4),
+            "worst_block": span.get("worst_block"),
+            "samples": int(span.get("samples", 0)),
+        }
+        self._note_trace(t_span_start_sim=span.get("t_start_sim"))
+        fail_code: str | None = None
+        fail_advice: str | None = None
+        max_yaw = rule.params.get("max_yaw_delta_deg")
+        max_ori = rule.params.get("max_orient_delta_deg")
+        max_pos = rule.params.get("max_pos_delta_m")
+        wb = span.get("worst_block") or block_label
+        if max_yaw is not None and peak_yaw > float(max_yaw):
+            fail_code = "UNINTENDED_OBJECT_COLLISION"
+            fail_advice = (
+                f"{rule.object_key or prim_path} 在 {wb} 期间发生意外碰动："
+                f"peak_dyaw={peak_yaw:.2f}deg > tol={float(max_yaw):.2f}deg"
+            )
+        elif max_ori is not None and peak_ori > float(max_ori):
+            fail_code = "UNINTENDED_OBJECT_COLLISION"
+            fail_advice = (
+                f"{rule.object_key or prim_path} 在 {wb} 期间发生姿态扰动："
+                f"peak_dori={peak_ori:.2f}deg > tol={float(max_ori):.2f}deg"
+            )
+        elif max_pos is not None and peak_pos > float(max_pos):
+            fail_code = "UNINTENDED_OBJECT_COLLISION"
+            fail_advice = (
+                f"{rule.object_key or prim_path} 在 {wb} 期间发生位移碰动："
+                f"peak_dpos={peak_pos:.4f}m > tol={float(max_pos):.4f}m"
+            )
+        status: JudgeStatus = "FAIL" if fail_code else "PASS"
+        summary = (
+            fail_advice
+            if fail_code
+            else f"undisturbed peak_dyaw={peak_yaw:.2f}deg peak_dpos={peak_pos * 1000.0:.1f}mm"
+        )
+        return self._record(
+            rule=rule,
+            block_label=block_label,
+            status=status,
+            summary=summary,
+            metrics=metrics,
+            failure_code=fail_code,
+            advice=fail_advice,
+            evidence=evidence,
+        )
+
+    def _eval_base_motion(
+        self,
+        ctx: Any,
+        rule: TaskJudgeRule,
+        block_label: str,
+        evidence: Mapping[str, Any],
+        *,
+        mon_summary: Mapping[str, Any] | None = None,
+    ) -> JudgeCheckResult:
+        del ctx
+        with self._lock:
+            span = self._base_motion_spans.pop(rule.name, None)
+        if span is None:
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary="未捕获底盘起始位姿（请确认 from_block）",
+                metrics={},
+                failure_code="JUDGE_SPAN_NOT_STARTED",
+                advice=f"base_motion rule {rule.name!r} never observed its start block",
+                evidence=evidence,
+            )
+        cum_travel = float(span["cum_travel_xy_m"])
+        cum_yaw = float(span["cum_yaw_deg"])
+        min_bx = span["min_body_x_m"]
+        if mon_summary is not None:
+            bx = mon_summary.get("body_x_min_m")
+            if isinstance(bx, (int, float)) and math.isfinite(bx):
+                min_bx = float(bx) if min_bx is None else min(float(min_bx), float(bx))
+        net_travel = 0.0
+        net_yaw = 0.0
+        if span["base_start"] is not None and span["last_base"] is not None:
+            p0, q0 = span["base_start"]
+            p1, q1 = span["last_base"]
+            net_travel = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            net_yaw = abs(_canonical_wrap_deg(math.degrees(_yaw_from_quat_xyzw(q1) - _yaw_from_quat_xyzw(q0))))
+        metrics: dict[str, Any] = {
+            "from_block": str(rule.params.get("from_block") or rule.after_block),
+            "after_block": rule.after_block,
+            "cum_base_travel_m": round(cum_travel, 4),
+            "net_base_travel_m": round(net_travel, 4),
+            "cum_base_yaw_deg": round(cum_yaw, 2),
+            "net_base_yaw_deg": round(net_yaw, 2),
+            "min_body_x_m": round(float(min_bx), 4) if min_bx is not None else None,
+            "blocks_count": len(span.get("blocks") or ()),
+        }
+        self._note_trace(t_span_start_sim=span.get("t_start_sim"))
+        fail_code: str | None = None
+        fail_advice: str | None = None
+        max_travel = rule.params.get("max_base_travel_m")
+        max_yaw = rule.params.get("max_base_yaw_deg")
+        max_back_lean = rule.params.get("max_body_back_lean_m")
+        if max_travel is not None and cum_travel > float(max_travel):
+            fail_code = "EXCESSIVE_BASE_MOTION"
+            fail_advice = (
+                f"底盘移动幅度过大：cum_travel={cum_travel:.3f}m > max={float(max_travel):.3f}m"
+            )
+        elif max_yaw is not None and cum_yaw > float(max_yaw):
+            fail_code = "EXCESSIVE_BASE_MOTION"
+            fail_advice = (
+                f"底盘偏航摆动过大：cum_yaw={cum_yaw:.1f}deg > max={float(max_yaw):.1f}deg"
+            )
+        elif max_back_lean is not None and min_bx is not None and float(min_bx) < -float(max_back_lean):
+            fail_code = "EXCESSIVE_BASE_MOTION"
+            fail_advice = (
+                f"腰部后仰超限：min_body_x={float(min_bx):.3f}m < -{float(max_back_lean):.3f}m"
+            )
+        status: JudgeStatus = "FAIL" if fail_code else "PASS"
+        summary = (
+            fail_advice
+            if fail_code
+            else f"base_travel={cum_travel:.2f}m base_yaw={cum_yaw:.1f}deg"
+            + (f" min_bx={float(min_bx):+.3f}m" if min_bx is not None else "")
+        )
+        return self._record(
+            rule=rule,
+            block_label=block_label,
+            status=status,
+            summary=summary,
+            metrics=metrics,
+            failure_code=fail_code,
+            advice=fail_advice,
+            evidence=evidence,
+        )
+
+    # ------------------------------------------------------------------ geometry guards (clearance / suction_contact)
+    def _resolve_rule_scene_usd(self, rule: TaskJudgeRule) -> str | None:
+        raw = rule.params.get("scene_usd")
+        if raw not in (None, ""):
+            return str(Path(str(raw)).expanduser().resolve())
+        return self._scene_usd
+
+    @staticmethod
+    def _infer_robot_root(ctx: Any, rule: TaskJudgeRule, cache: Any) -> str | None:
+        explicit = str(rule.params.get("robot_root") or "").strip().rstrip("/")
+        if explicit:
+            return explicit
+        base_path = str(getattr(ctx, "base_link_entity_path", "") or "").strip().rstrip("/")
+        if base_path:
+            parts = [p for p in base_path.split("/") if p]
+            for depth in range(len(parts), 0, -1):
+                cand = "/" + "/".join(parts[:depth])
+                if (
+                    cache.discover_arm_prims(cand, "left").get("arm_root")
+                    or cache.discover_arm_prims(cand, "right").get("arm_root")
+                ):
+                    return cand
+        return None
+
+    def _resolve_clearance_geometry(
+        self,
+        ctx: Any,
+        rule: TaskJudgeRule,
+    ) -> dict[str, Any]:
+        from robot_action_composer.task_runtime.judge_geometry import (  # noqa: PLC0415
+            get_stage_geometry_cache,
+        )
+
+        scene_usd = self._resolve_rule_scene_usd(rule)
+        if not scene_usd:
+            raise ValueError(f"clearance rule {rule.name!r} requires scene_usd")
+        cache = get_stage_geometry_cache(scene_usd)
+        robot_root = self._infer_robot_root(ctx, rule, cache)
+
+        raw_robot_prims = rule.params.get("robot_prims")
+        if raw_robot_prims:
+            robot_prims = [normalize_prim_path(str(p)) for p in raw_robot_prims if str(p).strip()]
+        else:
+            if not robot_root:
+                raise ValueError(
+                    f"clearance rule {rule.name!r}: cannot infer robot_root (set robot_root or robot_prims)"
+                )
+            link_names = tuple(
+                str(n) for n in (rule.params.get("robot_link_names") or ("link5", "link6", "link7"))
+            )
+            include_gripper = bool(rule.params.get("include_gripper", True))
+            robot_prims = []
+            for arm in rule.arms:
+                info = cache.discover_arm_prims(robot_root, arm)
+                links = info.get("links") or {}
+                for ln in link_names:
+                    if ln in links:
+                        robot_prims.append(links[ln])
+                if include_gripper and info.get("gripper_base"):
+                    robot_prims.append(str(info["gripper_base"]))
+        robot_prims = list(dict.fromkeys(robot_prims))
+
+        excl_tokens = tuple(str(t) for t in (rule.params.get("exclude_mesh_tokens") or ()))
+        voxel_m = float(rule.params.get("voxel_m", 0.008))
+        robot_clouds: dict[str, Any] = {}
+        for rp in robot_prims:
+            nested = [other for other in robot_prims if other != rp and other.startswith(rp.rstrip("/") + "/")]
+            robot_clouds[rp] = cache.get_link_point_cloud_local(
+                rp,
+                exclude_subpaths=nested,
+                exclude_mesh_tokens=excl_tokens,
+                voxel_m=voxel_m,
+            )
+
+        raw_obs = rule.params.get("obstacle_prims") or ()
+        if isinstance(raw_obs, str):
+            raw_obs = [raw_obs]
+        obstacle_prims = [normalize_prim_path(str(p)) for p in raw_obs if str(p).strip()]
+        static_obstacles = [cache.get_static_obstacle(p) for p in obstacle_prims]
+
+        # Only track a dynamic object target when explicitly requested (so static obstacle
+        # clearance rules do not accidentally measure distance to ctx.active_object).
+        obj_prim = ""
+        if rule.object_key or rule.params.get("object_prim_path"):
+            obj_prim = _resolve_rule_prim_path(ctx, object_key=rule.object_key, params=rule.params)
+        obj_surface = cache.get_object_surface(obj_prim) if obj_prim else None
+
+        if not static_obstacles and obj_surface is None:
+            raise ValueError(
+                f"clearance rule {rule.name!r} needs obstacle_prims and/or object_key/object_prim_path"
+            )
+        return {
+            "scene_usd": scene_usd,
+            "robot_prims": robot_prims,
+            "robot_clouds": robot_clouds,
+            "obstacle_prims": obstacle_prims,
+            "static_obstacles": static_obstacles,
+            "object_prim": obj_prim or None,
+            "obj_surface": obj_surface,
+        }
+
+    def _start_clearance_span(
+        self,
+        ctx: Any,
+        rule: TaskJudgeRule,
+        *,
+        block_label: str,
+        t_sim: float,
+    ) -> None:
+        try:
+            geom = self._resolve_clearance_geometry(ctx, rule)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._clearance_spans[rule.name] = {
+                    "rule": rule,
+                    "error": str(exc),
+                    "t_start_sim": round(float(t_sim), 4),
+                    "samples": 0,
+                }
+            return
+        sample_hz = max(1.0, float(rule.params.get("sample_hz", 5.0)))
+        span = {
+            "rule": rule,
+            "ctx": ctx,
+            "error": None,
+            "t_start_sim": round(float(t_sim), 4),
+            "sample_hz": sample_hz,
+            "min_clearance_mm": float("inf"),
+            "worst_robot_prim": None,
+            "worst_target": None,
+            "worst_block": None,
+            "worst_t_sim": None,
+            "samples": 0,
+            **geom,
+        }
+        with self._lock:
+            self._clearance_spans[rule.name] = span
+            self._clearance_block_label = block_label
+        self._ensure_clearance_sampler()
+
+    def _sample_active_clearance_spans(self, block_label: str, *, ctx: Any | None = None) -> None:
+        from robot_action_composer.task_runtime.judge_geometry import (  # noqa: PLC0415
+            evaluate_clearance_sample,
+        )
+
+        with self._lock:
+            active = [
+                (name, span)
+                for name, span in self._clearance_spans.items()
+                if not span.get("error")
+            ]
+        if not active:
+            return
+        needed: list[str] = []
+        for _, span in active:
+            needed.extend(span["robot_prims"])
+            if span.get("object_prim"):
+                needed.append(span["object_prim"])
+        poses, _ = self._read_prim_poses_batch(needed)
+        if not poses:
+            return
+        t_now = self._now(ctx) if ctx is not None else None
+        with self._lock:
+            for name, _ in active:
+                span = self._clearance_spans.get(name)
+                if span is None or span.get("error"):
+                    continue
+                dyn = None
+                obj_p = span.get("object_prim")
+                if obj_p and span.get("obj_surface") is not None:
+                    obj_pose = poses.get(obj_p)
+                    if obj_pose is None:
+                        continue
+                    dyn = (obj_p, span["obj_surface"], obj_pose)
+                robot_poses = {rp: poses[rp] for rp in span["robot_prims"] if rp in poses}
+                if not robot_poses:
+                    continue
+                c_mm, wr, wt = evaluate_clearance_sample(
+                    robot_clouds=span["robot_clouds"],
+                    robot_poses=robot_poses,
+                    static_obstacles=span["static_obstacles"],
+                    dynamic_object=dyn,
+                )
+                if not math.isfinite(c_mm):
+                    continue
+                span["samples"] = int(span.get("samples", 0)) + 1
+                if c_mm < float(span["min_clearance_mm"]):
+                    span["min_clearance_mm"] = c_mm
+                    span["worst_robot_prim"] = wr
+                    span["worst_target"] = wt
+                    span["worst_block"] = block_label
+                    ts = t_now if t_now is not None else self._now(span.get("ctx"))
+                    span["worst_t_sim"] = round(float(ts), 4)
+
+    def _clearance_worker_tick(self) -> float | None:
+        with self._lock:
+            hzs = [
+                float(s.get("sample_hz", 5.0))
+                for s in self._clearance_spans.values()
+                if not s.get("error")
+            ]
+            bl = self._clearance_block_label or "clearance"
+        if not hzs:
+            return None
+        try:
+            self._sample_active_clearance_spans(bl)
+        except Exception:
+            pass
+        return 1.0 / max(1.0, max(hzs))
+
+    def _ensure_clearance_sampler(self) -> None:
+        with self._lock:
+            hzs = [
+                float(s.get("sample_hz", 5.0))
+                for s in self._clearance_spans.values()
+                if not s.get("error")
+            ]
+        period = 1.0 / max(1.0, max(hzs)) if hzs else 0.20
+        if self._async and self._worker is not None:
+            # Serialize clearance sampling on the single JudgeWorker thread (no concurrent RPC thread).
+            self._worker.set_tick_active(True, period_s=period)
+            return
+        with self._lock:
+            if self._clearance_thread is not None and self._clearance_thread.is_alive():
+                return
+            self._clearance_stop.clear()
+            th = threading.Thread(
+                target=self._clearance_sampler_loop,
+                name=f"rac-judge-clr-{(self._task_key or 'task')[:16]}",
+                daemon=True,
+            )
+            self._clearance_thread = th
+        th.start()
+
+    def _clearance_sampler_loop(self) -> None:
+        while not self._clearance_stop.is_set():
+            with self._lock:
+                hzs = [
+                    float(s.get("sample_hz", 5.0))
+                    for s in self._clearance_spans.values()
+                    if not s.get("error")
+                ]
+                bl = self._clearance_block_label or "clearance"
+            if not hzs:
+                self._clearance_stop.wait(0.05)
+                continue
+            period = 1.0 / max(1.0, max(hzs))
+            try:
+                self._sample_active_clearance_spans(bl)
+            except Exception:
+                pass
+            self._clearance_stop.wait(period)
+
+    def _stop_clearance_sampler(self) -> None:
+        if self._worker is not None:
+            self._worker.set_tick_active(False)
+        self._clearance_stop.set()
+        th = self._clearance_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=1.0)
+        self._clearance_thread = None
+
+    def _eval_clearance(
+        self,
+        ctx: Any,
+        rule: TaskJudgeRule,
+        block_label: str,
+        evidence: Mapping[str, Any],
+    ) -> JudgeCheckResult:
+        self._sample_active_clearance_spans(block_label, ctx=ctx)
+        with self._lock:
+            span = self._clearance_spans.pop(rule.name, None)
+        if span is None:
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=f"未捕获 {rule.name} 净空监测区间（请确认 from_block）",
+                metrics={},
+                failure_code="JUDGE_SPAN_NOT_STARTED",
+                advice=f"clearance rule {rule.name!r} never observed its start block",
+                evidence=evidence,
+            )
+        if span.get("error"):
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=f"净空监测几何加载失败：{span['error']}",
+                metrics={},
+                failure_code="JUDGE_CLEARANCE_SETUP_ERROR",
+                advice=str(span["error"]),
+                evidence=evidence,
+            )
+        self._note_trace(
+            t_span_start_sim=span.get("t_start_sim"),
+            scene_usd=span.get("scene_usd"),
+            robot_prims=list(span.get("robot_prims") or ()),
+            obstacle_prims=list(span.get("obstacle_prims") or ()),
+            object_prim=span.get("object_prim") or "",
+        )
+        samples = int(span.get("samples", 0))
+        min_mm = float(span.get("min_clearance_mm", float("inf")))
+        min_thresh = float(rule.params.get("min_clearance_mm", 5.0))
+        warn_thresh = rule.params.get("warn_clearance_mm")
+        if samples == 0 or not math.isfinite(min_mm):
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=f"净空监测未采集到有效位姿样本 (from={rule.params.get('from_block', rule.after_block)})",
+                metrics={"samples": samples},
+                failure_code="JUDGE_CLEARANCE_NO_SAMPLES",
+                advice="检查 robot_prims / obstacle_prims / object_key 是否可从仿真服务读取",
+                evidence=evidence,
+            )
+        wr = str(span.get("worst_robot_prim") or "")
+        wt = str(span.get("worst_target") or "")
+        wb = str(span.get("worst_block") or block_label)
+        wr_short = wr.rsplit("/", 1)[-1] if wr else "?"
+        wt_short = wt.rsplit("/", 1)[-1] if wt else "?"
+        metrics: dict[str, Any] = {
+            "from_block": str(rule.params.get("from_block") or rule.after_block),
+            "after_block": rule.after_block,
+            "min_clearance_mm": round(min_mm, 2),
+            "threshold_mm": round(min_thresh, 2),
+            "worst_robot_prim": wr,
+            "worst_target": wt,
+            "worst_block": wb,
+            "worst_t_sim": span.get("worst_t_sim"),
+            "samples": samples,
+        }
+        if min_mm < min_thresh:
+            advice = (
+                f"检测到碰撞/穿模风险：在 {wb} 期间 {wr_short} 距 {wt_short} "
+                f"最小净空 {min_mm:+.2f}mm < {min_thresh:.2f}mm"
+            )
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="FAIL",
+                summary=advice,
+                metrics=metrics,
+                failure_code="CLEARANCE_VIOLATION",
+                advice=advice,
+                evidence=evidence,
+            )
+        if warn_thresh is not None and min_mm < float(warn_thresh):
+            advice = (
+                f"净空偏紧：{wr_short} 距 {wt_short} 最小净空 {min_mm:+.2f}mm < warn={float(warn_thresh):.2f}mm"
+            )
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=advice,
+                metrics=metrics,
+                failure_code="CLEARANCE_TIGHT_WARN",
+                advice=advice,
+                evidence=evidence,
+            )
+        summary = (
+            f"clearance min={min_mm:+.2f}mm >= {min_thresh:.1f}mm "
+            f"(samples={samples}, worst={wr_short} vs {wt_short})"
+        )
+        return self._record(
+            rule=rule,
+            block_label=block_label,
+            status="PASS",
+            summary=summary,
+            metrics=metrics,
+            evidence=evidence,
+        )
+
+    def _eval_suction_contact(
+        self,
+        ctx: Any,
+        rule: TaskJudgeRule,
+        block_label: str,
+        prim_path: str,
+        evidence: Mapping[str, Any],
+        *,
+        pose_cache: Mapping[str, tuple[Vec3, QuatXyzw]] | None = None,
+    ) -> JudgeCheckResult:
+        from robot_action_composer.task_runtime.judge_geometry import (  # noqa: PLC0415
+            DEFAULT_YSW_E70_CUP_OFFSETS_XY,
+            compose_pose_with_mat,
+            evaluate_suction_contact,
+            get_stage_geometry_cache,
+        )
+
+        scene_usd = self._resolve_rule_scene_usd(rule)
+        if not scene_usd or not prim_path:
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary="suction_contact 缺少 scene_usd 或 object_prim_path",
+                metrics={},
+                failure_code="JUDGE_SUCTION_SETUP_ERROR",
+                advice="配置 scene_usd 与 object_key/object_prim_path",
+                evidence=evidence,
+            )
+        cache = get_stage_geometry_cache(scene_usd)
+        surface = cache.get_object_surface(prim_path)
+        robot_root = self._infer_robot_root(ctx, rule, cache)
+
+        tcp_prims_cfg = rule.params.get("tcp_prims")
+        anchor_prims_cfg = rule.params.get("anchor_prims")
+        arm_specs: dict[str, tuple[str, str, Any]] = {}
+        for arm in rule.arms:
+            tcp_p = (
+                normalize_prim_path(str(tcp_prims_cfg.get(arm) or ""))
+                if isinstance(tcp_prims_cfg, Mapping)
+                else ""
+            )
+            anc_p = (
+                normalize_prim_path(str(anchor_prims_cfg.get(arm) or ""))
+                if isinstance(anchor_prims_cfg, Mapping)
+                else ""
+            )
+            if (not tcp_p or not anc_p) and robot_root:
+                disc = cache.discover_arm_prims(robot_root, arm)
+                if not anc_p and disc.get("gripper_base"):
+                    anc_p = str(disc["gripper_base"])
+                if not tcp_p and disc.get("suction_tcp"):
+                    tcp_p = str(disc["suction_tcp"])
+            if not anc_p and tcp_p:
+                anc_p = tcp_p
+            if not anc_p:
+                continue
+            T_rel = (
+                cache.get_relative_transform(anc_p, tcp_p)
+                if (tcp_p and tcp_p != anc_p)
+                else None
+            )
+            arm_specs[arm] = (anc_p, tcp_p or anc_p, T_rel)
+
+        if not arm_specs:
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=f"未解析到吸盘 TCP 路径 (arms={list(rule.arms)})",
+                metrics={},
+                failure_code="JUDGE_SUCTION_SETUP_ERROR",
+                advice="在规则中设置 robot_root 或 tcp_prims/anchor_prims",
+                evidence=evidence,
+            )
+
+        # Read object + all arm anchor poses in ONE atomic batch RPC so relative pose has zero time skew.
+        batch_prims = [prim_path] + [anc for anc, _, _ in arm_specs.values()]
+        live_poses, _ = self._read_prim_poses_batch(batch_prims)
+        obj_pose = live_poses.get(prim_path) or (pose_cache.get(prim_path) if pose_cache else None)
+        if obj_pose is None:
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="WARN",
+                summary=f"无法读取工件 {prim_path} 位姿",
+                metrics={},
+                failure_code="JUDGE_SUCTION_NO_POSE",
+                advice="检查仿真位姿服务",
+                evidence=evidence,
+            )
+
+        raw_offsets = rule.params.get("cup_offsets_xy")
+        cup_offsets = (
+            tuple((float(p[0]), float(p[1])) for p in raw_offsets)
+            if isinstance(raw_offsets, Sequence) and not isinstance(raw_offsets, (str, bytes))
+            else DEFAULT_YSW_E70_CUP_OFFSETS_XY
+        )
+        cup_radius_m = float(rule.params.get("cup_radius_m", 0.010))
+        z_win_raw = rule.params.get("z_window_m")
+        z_window_m = (
+            (float(z_win_raw[0]), float(z_win_raw[1]))
+            if isinstance(z_win_raw, Sequence) and len(z_win_raw) == 2
+            else (-0.025, 0.060)
+        )
+        max_tilt_deg = float(rule.params.get("max_tilt_deg", 8.0))
+        max_normal_tilt = rule.params.get("max_normal_tilt_deg")
+        max_cup_gap_mm = float(rule.params.get("max_cup_gap_mm", 6.5))
+        min_cup_gap_mm = float(rule.params.get("min_cup_gap_mm", -5.0))
+        max_mean_gap = rule.params.get("max_mean_gap_mm", 4.5)
+        min_cups = rule.params.get("min_cups_on_surface")
+
+        per_arm: dict[str, Any] = {}
+        failures: list[str] = []
+        trace_anchors: dict[str, dict[str, str]] = {}
+        for arm, (anc_p, tcp_p, T_rel) in arm_specs.items():
+            trace_anchors[arm] = {"anchor_prim": anc_p, "tcp_prim": tcp_p}
+            anc_pose = live_poses.get(anc_p)
+            if anc_pose is None:
+                failures.append(f"[{arm}] 无法读取吸盘位姿 {anc_p}")
+                continue
+            tcp_pose = compose_pose_with_mat(anc_pose, T_rel) if T_rel is not None else anc_pose
+            arm_metrics, arm_code, arm_adv = evaluate_suction_contact(
+                surface,
+                obj_pose=obj_pose,
+                tcp_pose=tcp_pose,
+                cup_offsets_xy=cup_offsets,
+                cup_radius_m=cup_radius_m,
+                z_window_m=z_window_m,
+                max_tilt_deg=max_tilt_deg,
+                max_normal_tilt_deg=float(max_normal_tilt) if max_normal_tilt is not None else None,
+                max_cup_gap_mm=max_cup_gap_mm,
+                min_cup_gap_mm=min_cup_gap_mm,
+                max_mean_gap_mm=float(max_mean_gap) if max_mean_gap is not None else None,
+                min_cups_on_surface=int(min_cups) if min_cups is not None else None,
+            )
+            per_arm[arm] = arm_metrics
+            if arm_code is not None:
+                failures.append(f"[{arm}] {arm_adv}")
+
+        self._note_trace(
+            scene_usd=scene_usd,
+            object_prim=prim_path,
+            tcp_anchors=trace_anchors,
+        )
+        worst_tilt = max(
+            (float(m["tilt_deg"]) for m in per_arm.values() if m.get("tilt_deg") is not None),
+            default=None,
+        )
+        worst_max_gap = max(
+            (float(m["max_cup_gap_mm"]) for m in per_arm.values() if m.get("max_cup_gap_mm") is not None),
+            default=None,
+        )
+        metrics = {
+            "arms": list(arm_specs.keys()),
+            "per_arm": per_arm,
+            "worst_tilt_deg": round(worst_tilt, 2) if worst_tilt is not None else None,
+            "worst_max_cup_gap_mm": round(worst_max_gap, 2) if worst_max_gap is not None else None,
+        }
+        if failures:
+            advice = " | ".join(failures)
+            return self._record(
+                rule=rule,
+                block_label=block_label,
+                status="FAIL",
+                summary=advice,
+                metrics=metrics,
+                failure_code="SUCTION_CONTACT_INVALID",
+                advice=advice,
+                evidence=evidence,
+            )
+        arm_parts = [
+            f"{a}:tilt={m.get('tilt_deg')}deg,gaps={m.get('cup_gaps_mm')}mm"
+            for a, m in per_arm.items()
+        ]
+        summary = "suction_contact OK (" + "; ".join(arm_parts) + ")"
+        return self._record(
+            rule=rule,
+            block_label=block_label,
+            status="PASS",
+            summary=summary,
+            metrics=metrics,
+            evidence=evidence,
+        )
+
     # ------------------------------------------------------------------ async observer
     def _grips(self, iface: Any) -> tuple[float | None, float | None]:
         override = getattr(self._tls, "grips", None)
@@ -2106,6 +3064,7 @@ class TaskQueueJudge:
                 now_fn=fn if callable(fn) else time.monotonic,
                 read_poses=lambda prims: self._read_prim_poses_batch(prims)[0],
                 on_resolve=self._on_window_resolved,
+                on_tick=self._clearance_worker_tick,
                 name=f"rac-judge-{(self._task_key or 'task')[:20]}",
             )
             self._worker.start()
@@ -2181,10 +3140,38 @@ class TaskQueueJudge:
             worker.submit(lambda m=mon: setattr(m, "_base_start", self._try_read_base_pose(ctx)))
 
         matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
+        span_starts = [
+            r for r in self._spec.rules
+            if r.check in ("undisturbed", "base_motion", "clearance") and _block_starts_span(spec, r)
+        ]
+        self._clearance_block_label = block_label
+        if span_starts:
+            t_span = self._now(ctx)
+            def _init_spans(starts=span_starts, t_s=t_span, bl=block_label) -> None:
+                need_prims: list[tuple[TaskJudgeRule, str]] = []
+                for r in starts:
+                    if r.check == "base_motion":
+                        self._start_base_motion_span(r, base_start=self._try_read_base_pose(ctx), t_sim=t_s)
+                    elif r.check == "undisturbed":
+                        pp = _resolve_rule_prim_path(ctx, object_key=r.object_key, params=r.params)
+                        if pp:
+                            need_prims.append((r, pp))
+                    elif r.check == "clearance":
+                        self._start_clearance_span(ctx, r, block_label=bl, t_sim=t_s)
+                if need_prims:
+                    poses, _ = self._read_prim_poses_batch([p for _, p in need_prims])
+                    for r, pp in need_prims:
+                        if pp in poses:
+                            self._start_undisturbed_span(r, prim_path=pp, pose=poses[pp], t_sim=t_s)
+            worker.submit(_init_spans)
+        worker.submit(lambda bl=block_label: self._sample_active_undisturbed_spans(bl))
+        worker.submit(lambda bl=block_label, c=ctx: self._sample_active_clearance_spans(bl, ctx=c))
         todo: list[tuple[TaskJudgeRule, str, bool, dict[str, Any]]] = []
         if matching:
             t_block = self._now(ctx)
             for rule in matching:
+                if rule.check in ("undisturbed", "base_motion", "clearance", "suction_contact"):
+                    continue
                 prim_path = _resolve_rule_prim_path(ctx, object_key=rule.object_key, params=rule.params)
                 if not prim_path:
                     continue
@@ -2223,7 +3210,8 @@ class TaskQueueJudge:
                 self._capture_grasp_ref(ctx, iface, prim_path, rule.arms, obj_pose=(pos, quat))
 
     def _summarize_monitor_async(self, ctx: Any, iface: Any, mon: _BlockMonitor, token: str) -> None:
-        summary = mon.stop(base_end=self._try_read_base_pose(ctx))
+        base_end_pose = self._try_read_base_pose(ctx)
+        summary = mon.stop(base_end=base_end_pose)
         with self._lock:
             active_refs = list(self._grasp_refs.items())
         if active_refs and iface is not None:
@@ -2241,6 +3229,9 @@ class TaskQueueJudge:
         with self._lock:
             self._block_telemetry.append(summary)
             self._mon_summaries[token] = summary
+        self._update_active_base_motion_spans(mon.block_label, base_end=base_end_pose, mon_summary=summary)
+        self._sample_active_undisturbed_spans(mon.block_label)
+        self._sample_active_clearance_spans(mon.block_label, ctx=ctx)
 
     def _post_block_hook_async(self, ctx: Any, spec: Any) -> None:
         t_wall = time.monotonic()
@@ -2255,6 +3246,14 @@ class TaskQueueJudge:
         if mon is not None:
             mon.request_stop()
             worker.submit(lambda: self._summarize_monitor_async(ctx, iface, mon, token))
+        else:
+            worker.submit(lambda bl=block_label: self._sample_active_undisturbed_spans(bl))
+            worker.submit(lambda bl=block_label, c=ctx: self._sample_active_clearance_spans(bl, ctx=c))
+            worker.submit(
+                lambda bl=block_label: self._update_active_base_motion_spans(
+                    bl, base_end=self._try_read_base_pose(ctx), mon_summary=None
+                )
+            )
 
         matching = [r for r in self._spec.rules if _block_matches_rule(spec, r)]
         if matching:
@@ -2348,7 +3347,11 @@ class TaskQueueJudge:
         self._tls.trace = snap["trace"]
         try:
             cache: dict[str, tuple[Vec3, QuatXyzw]] = dict(pose_cache or {})
-            need: list[str] = [prim_path] if prim_path and prim_path not in cache else []
+            need: list[str] = (
+                [prim_path]
+                if prim_path and prim_path not in cache and rule.check not in ("base_motion", "clearance", "suction_contact")
+                else []
+            )
             if rule.check == "place":
                 ref_key = rule.params.get("reference_object_key")
                 ref_prim = _resolve_rule_prim_path(
@@ -2402,6 +3405,14 @@ class TaskQueueJudge:
                 self._eval_place(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=cache)
             elif rule.check == "slip":
                 self._eval_slip(ctx, rule, block_label, iface, prim_path, pre_entry, evidence, pose_cache=cache)
+            elif rule.check == "undisturbed":
+                self._eval_undisturbed(ctx, rule, block_label, prim_path, evidence, pose_cache=cache)
+            elif rule.check == "base_motion":
+                self._eval_base_motion(ctx, rule, block_label, evidence, mon_summary=mon_summary)
+            elif rule.check == "clearance":
+                self._eval_clearance(ctx, rule, block_label, evidence)
+            elif rule.check == "suction_contact":
+                self._eval_suction_contact(ctx, rule, block_label, prim_path, evidence, pose_cache=cache)
         except Exception as exc:  # noqa: BLE001
             self._tls.settle = None
             self._record(
@@ -2426,6 +3437,7 @@ class TaskQueueJudge:
 
     def drain(self) -> bool:
         """Wait for pending async evaluations (called after the queue finished; never mid-queue)."""
+        self._stop_clearance_sampler()
         worker = self._worker
         if worker is None:
             return True

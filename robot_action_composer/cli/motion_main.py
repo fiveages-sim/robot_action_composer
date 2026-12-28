@@ -2227,6 +2227,8 @@ def run_motion_generation(
                                 seg_kw["judge_spec"] = seg_judge
                                 if effective_diag_dir is not None:
                                     seg_kw["diag_dir"] = effective_diag_dir
+                                if env_scene_path is not None:
+                                    seg_kw["scene_usd"] = env_scene_path
                             if loaded_restore_state is not None and seg_idx == 0:
                                 seg_kw["restore_state"] = loaded_restore_state
                                 seg_kw["perturb_xy_m"] = float(perturb_xy_m)
@@ -2359,6 +2361,8 @@ def run_motion_generation(
                                         seg_kw["judge_spec"] = seg_judge
                                         if effective_diag_dir is not None:
                                             seg_kw["diag_dir"] = effective_diag_dir
+                                        if env_scene_path is not None:
+                                            seg_kw["scene_usd"] = env_scene_path
                                     if loaded_restore_state is not None and scene_idx == 0:
                                         seg_kw["restore_state"] = loaded_restore_state
                                         seg_kw["perturb_xy_m"] = float(perturb_xy_m)
@@ -2422,6 +2426,8 @@ def run_motion_generation(
                                 single_kw["judge_spec"] = single_judge
                                 if effective_diag_dir is not None:
                                     single_kw["diag_dir"] = effective_diag_dir
+                                if env_scene_path is not None:
+                                    single_kw["scene_usd"] = env_scene_path
                             if loaded_restore_state is not None:
                                 single_kw["restore_state"] = loaded_restore_state
                                 single_kw["perturb_xy_m"] = float(perturb_xy_m)

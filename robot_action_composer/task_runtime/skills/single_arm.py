@@ -13,10 +13,12 @@ from typing import Any
 
 from geometry_msgs.msg import Pose
 from ros2_robot_interface.utils.quat_pose import (  # pyright: ignore[reportMissingImports]
+    check_pose_arrival,
     euler_rpy_to_quat_xyzw,
     pose_from_tuple,
     quat_multiply,
     quat_normalize,
+    quat_xyzw_to_yaw,
     rotate_vector_by_quat,
 )
 
@@ -24,13 +26,16 @@ from robot_action_composer.motion_generation.sequence.cartesian_stages import ( 
     ArmSide,
     ArmStage,
     ArmTarget,
+    GripperMode,
     SendMode,
     StageTarget,
+    _send_one_gripper_command,
     assign_to_arm,
     build_single_arm_pick_sequence,
     build_single_arm_place_sequence,
     build_single_arm_return_home_sequence,
     build_single_arm_slide_in_sequence,
+    pose_tol_ori_to_orient_deg,
 )
 
 from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingImports]
@@ -1971,6 +1976,416 @@ def skill_move_held_to(
     )
 
 
+def _wrap_angle_pi(angle_rad: float) -> float:
+    return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
+
+
+def _axis_angle_to_quat_xyzw(axis_unit: tuple[float, float, float], angle_rad: float) -> tuple[float, float, float, float]:
+    half = 0.5 * angle_rad
+    s = math.sin(half)
+    return quat_normalize((axis_unit[0] * s, axis_unit[1] * s, axis_unit[2] * s, math.cos(half)))
+
+
+def _rodrigues_rotate(
+    vec: tuple[float, float, float],
+    axis_unit: tuple[float, float, float],
+    angle_rad: float,
+) -> tuple[float, float, float]:
+    ux, uy, uz = axis_unit
+    vx, vy, vz = vec
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    dot = ux * vx + uy * vy + uz * vz
+    cx = uy * vz - uz * vy
+    cy = uz * vx - ux * vz
+    cz = ux * vy - uy * vx
+    return (
+        vx * c + cx * s + ux * dot * (1.0 - c),
+        vy * c + cy * s + uy * dot * (1.0 - c),
+        vz * c + cz * s + uz * dot * (1.0 - c),
+    )
+
+
+def _parse_pose_param(raw: Any, *, field_name: str, label: str) -> Pose:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label}: {field_name} must be a mapping with position and orientation")
+    pos_raw = raw.get("position")
+    ori_raw = raw.get("orientation")
+    pose = Pose()
+    if isinstance(pos_raw, Mapping):
+        pose.position.x = float(pos_raw["x"])
+        pose.position.y = float(pos_raw["y"])
+        pose.position.z = float(pos_raw["z"])
+    elif isinstance(pos_raw, (list, tuple)) and len(pos_raw) == 3:
+        pose.position.x = float(pos_raw[0])
+        pose.position.y = float(pos_raw[1])
+        pose.position.z = float(pos_raw[2])
+    else:
+        raise ValueError(f"{label}: {field_name}.position must be {{x,y,z}} or [x,y,z]")
+
+    if isinstance(ori_raw, Mapping):
+        pose.orientation.x = float(ori_raw["x"])
+        pose.orientation.y = float(ori_raw["y"])
+        pose.orientation.z = float(ori_raw["z"])
+        pose.orientation.w = float(ori_raw["w"])
+    elif isinstance(ori_raw, (list, tuple)) and len(ori_raw) == 4:
+        pose.orientation.x = float(ori_raw[0])
+        pose.orientation.y = float(ori_raw[1])
+        pose.orientation.z = float(ori_raw[2])
+        pose.orientation.w = float(ori_raw[3])
+    else:
+        raise ValueError(f"{label}: {field_name}.orientation must be {{x,y,z,w}} or [x,y,z,w]")
+    return pose
+
+
+def skill_move_circle(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any]
+) -> tuple[list[StageTarget], ExecutionMeta]:
+    """Execute a smooth OCS2/WBC circular-arc trajectory via ``execute_{left,right}_circle``.
+
+    Supports two modes:
+      - ``parametric`` (default): circle defined by ``center`` (explicit ``[x,y,z]`` or
+        ``center_object_key`` / ``center_object_prim_path`` + optional ``center_offset``),
+        rotation ``axis`` (default ``[0, 0, 1]``), and angle (``rotate_angle_deg`` /
+        ``rotate_angle``, or dynamic ``angle_object_key`` + ``target_object_yaw_deg``
+        with optional ``reference_object_key``).
+      - ``three_point``: circle defined by ``midpoint`` and ``endpoint`` poses.
+
+    In parametric mode, ``project_center_to_start_plane`` (default ``True``) projects
+    ``center`` onto the plane orthogonal to ``axis`` through the current OCS2 TCP target
+    pose so ``CircularCurver`` produces a strictly planar rigid-body arc with zero chord error.
+    """
+    label = "single_arm.move_circle"
+    arm = str(params.get("arm", "")).strip().lower()
+    if arm not in ("left", "right"):
+        raise ValueError(f"{label}: 'arm' must be 'left' or 'right', got {params.get('arm')!r}")
+
+    iface = ctx.interface
+    handler = iface.right_arm_handler if arm == "right" else iface.left_arm_handler
+    if handler is None:
+        raise TypeError(f"{label}: {arm} arm handler is not available")
+    if not hasattr(iface, "execute_circle"):
+        raise TypeError(f"{label}: interface does not implement execute_circle()")
+
+    base_f = str(ctx.frame_id).strip() or "base_link"
+    tft = _pick_tf_timeout(params.get("tf_lookup_timeout"))
+    _refresh_live_base_pose_if_available(ctx)
+
+    cur_pose, motion_frame = read_current_ee_pose_in_motion_frame(
+        iface, handler, base_f, params, label=label, default_motion_frame=base_f,
+    )
+    start_pose = cur_pose
+    get_tgt = getattr(handler, "get_target_pose", None)
+    if callable(get_tgt):
+        raw_tgt = get_tgt()
+        if raw_tgt is not None:
+            src_f = (
+                handler.get_frame_id()
+                if callable(getattr(handler, "get_frame_id", None)) and handler.get_frame_id()
+                else base_f
+            )
+            if src_f == motion_frame:
+                start_pose = _clone_pose(raw_tgt)
+            elif hasattr(iface, "transform_pose"):
+                tf_tgt = iface.transform_pose(raw_tgt, src_f, motion_frame, timeout=tft)
+                if tf_tgt is not None:
+                    start_pose = tf_tgt
+
+    mode = str(params.get("mode", "parametric") or "parametric").strip().lower()
+    use_three_point = mode in ("three_point", "three-point", "3point", "3pt")
+    if not use_three_point and mode not in ("parametric", "center_axis", "axis_angle"):
+        raise ValueError(f"{label}: mode must be 'parametric' or 'three_point', got {mode!r}")
+
+    use_slerp = bool(params.get("use_slerp_for_orientation", False))
+    time_mode = bool(params.get("time_mode", True))
+    pose_tol_pos = float(params.get("pose_tol_pos", 0.025))
+    pose_tol_ori = float(params.get("pose_tol_ori", 0.12))
+    min_wait_ratio = float(params.get("min_wait_ratio", 0.85))
+    extra_wait_s = float(params.get("extra_wait_s", 2.5))
+    settle_s = float(params.get("settle_s", 0.15))
+    poll_period = float(params.get("poll_period", 0.05))
+    service_timeout = float(params.get("service_timeout", 5.0))
+
+    opt_limits: dict[str, float] = {}
+    for k in (
+        "max_linear_velocity",
+        "max_linear_acceleration",
+        "max_linear_jerk",
+        "max_angular_velocity",
+        "max_angular_acceleration",
+        "max_angular_jerk",
+    ):
+        if params.get(k) is not None:
+            opt_limits[k] = float(params[k])
+
+    def _resolve_entity_pose(
+        prim_param: str, key_param: str, role: str
+    ) -> Pose:
+        prim_path = resolve_object_prim_path(
+            params,
+            objects=ctx.objects,
+            prim_param=prim_param,
+            key_params=key_param,
+            required=True,
+            label=f"{label}.{key_param}",
+        )
+        assert prim_path is not None
+        pose_out, _orient_out, _ef = _resolve_object_target_pose_from_pick_like_params(
+            ctx=ctx,
+            object_prim_path=prim_path,
+            object_position_offset=(0.0, 0.0, 0.0),
+            motion_frame_id=motion_frame,
+            tf_lookup_timeout=tft,
+            label=label,
+            object_role=role,
+            arm_side=arm,
+        )
+        return pose_out
+
+    midpoint_pose: Pose | None = None
+    endpoint_pose: Pose | None = None
+    center_val: tuple[float, float, float] | None = None
+    axis_val: tuple[float, float, float] | None = None
+    rotate_angle = 0.0
+    analytical_end_pose: Pose
+
+    if use_three_point:
+        midpoint_pose = _parse_pose_param(params.get("midpoint"), field_name="midpoint", label=label)
+        endpoint_pose = _parse_pose_param(params.get("endpoint"), field_name="endpoint", label=label)
+        if params.get("rotate_angle_deg") is not None:
+            rotate_angle = math.radians(float(params["rotate_angle_deg"]))
+        elif params.get("rotate_angle") is not None:
+            rotate_angle = float(params["rotate_angle"])
+        analytical_end_pose = _clone_pose(endpoint_pose)
+        duration = float(params.get("duration", 2.5))
+    else:
+        if params.get("center") is not None:
+            cx, cy, cz = param_vec3(params, "center", (0.0, 0.0, 0.0))
+        elif params.get("center_object_key") or params.get("center_object_prim_path"):
+            c_pose = _resolve_entity_pose("center_object_prim_path", "center_object_key", "circle_center")
+            cx, cy, cz = xyz(c_pose)
+        else:
+            raise ValueError(
+                f"{label}: parametric mode requires 'center' or 'center_object_key'/'center_object_prim_path'"
+            )
+        ox, oy, oz = param_vec3(params, "center_offset", (0.0, 0.0, 0.0))
+        center_raw = (cx + ox, cy + oy, cz + oz)
+
+        # Resolve rotation axis and signed angle (supports fixed or live object-yaw target).
+        if params.get("target_object_yaw_deg") is not None:
+            if not (params.get("angle_object_key") or params.get("angle_object_prim_path")):
+                raise ValueError(
+                    f"{label}: target_object_yaw_deg requires angle_object_key or angle_object_prim_path"
+                )
+            ang_pose = _resolve_entity_pose("angle_object_prim_path", "angle_object_key", "circle_angle_object")
+            cur_yaw = quat_xyzw_to_yaw(pose_quat_xyzw(ang_pose))
+            if params.get("reference_object_key") or params.get("reference_object_prim_path"):
+                ref_pose = _resolve_entity_pose(
+                    "reference_object_prim_path", "reference_object_key", "circle_angle_ref"
+                )
+                ref_yaw = quat_xyzw_to_yaw(pose_quat_xyzw(ref_pose))
+                cur_yaw = _wrap_angle_pi(cur_yaw - ref_yaw)
+            tgt_yaw = math.radians(float(params["target_object_yaw_deg"]))
+            signed_angle = _wrap_angle_pi(tgt_yaw - cur_yaw)
+            ax, ay, az = param_vec3(params, "axis", (0.0, 0.0, 1.0))
+            log_detail(
+                f"[{label}] live yaw={math.degrees(cur_yaw):+.2f}deg -> "
+                f"target={float(params['target_object_yaw_deg']):+.2f}deg "
+                f"(delta={math.degrees(signed_angle):+.2f}deg)"
+            )
+        else:
+            ax, ay, az = param_vec3(params, "axis", (0.0, 0.0, 1.0))
+            if params.get("rotate_angle_deg") is not None:
+                signed_angle = math.radians(float(params["rotate_angle_deg"]))
+            elif params.get("rotate_angle") is not None:
+                signed_angle = float(params["rotate_angle"])
+            else:
+                raise ValueError(
+                    f"{label}: parametric mode requires 'rotate_angle_deg', 'rotate_angle', "
+                    "or 'target_object_yaw_deg'"
+                )
+
+        min_angle_rad = math.radians(float(params.get("min_angle_deg", 1.0)))
+        if abs(signed_angle) < min_angle_rad:
+            log_sub(
+                f"move_circle {arm}: skipped (|delta|={math.degrees(abs(signed_angle)):.2f}deg "
+                f"< min_angle_deg={math.degrees(min_angle_rad):.2f}deg)"
+            )
+            return [], ExecutionMeta(
+                send_mode=_stamped_mode(ctx),
+                frame_id=motion_frame,
+                warn_prefix=f"TaskQ {label} timeout",
+            )
+
+        max_angle_deg = params.get("max_angle_deg")
+        if max_angle_deg is not None:
+            max_rad = math.radians(abs(float(max_angle_deg)))
+            if abs(signed_angle) > max_rad:
+                signed_angle = math.copysign(max_rad, signed_angle)
+
+        a_norm = math.sqrt(ax * ax + ay * ay + az * az)
+        if a_norm < 1e-9:
+            raise ValueError(f"{label}: axis vector cannot be zero")
+        ux, uy, uz = ax / a_norm, ay / a_norm, az / a_norm
+        if signed_angle < 0.0:
+            ux, uy, uz = -ux, -uy, -uz
+            rotate_angle = -signed_angle
+        else:
+            rotate_angle = signed_angle
+        axis_val = (ux, uy, uz)
+
+        p0 = xyz(start_pose)
+        if bool(params.get("project_center_to_start_plane", True)):
+            diff = vec_sub(p0, center_raw)
+            proj = diff[0] * ux + diff[1] * uy + diff[2] * uz
+            center_val = vec_add(center_raw, (ux * proj, uy * proj, uz * proj))
+        else:
+            center_val = center_raw
+
+        r0 = vec_sub(p0, center_val)
+        radius = vec_norm(r0)
+        if radius < 1e-4:
+            raise ValueError(f"{label}: start pose {fmt_xyz(p0)} coincides with center {fmt_xyz(center_val)}")
+
+        if params.get("endpoint") is not None:
+            endpoint_pose = _parse_pose_param(params.get("endpoint"), field_name="endpoint", label=label)
+
+        p_end = vec_add(center_val, _rodrigues_rotate(r0, axis_val, rotate_angle))
+        q0 = quat_normalize(pose_quat_xyzw(start_pose))
+        if use_slerp and endpoint_pose is not None:
+            q_end = quat_normalize(pose_quat_xyzw(endpoint_pose))
+        else:
+            q_end = quat_normalize(quat_multiply(_axis_angle_to_quat_xyzw(axis_val, rotate_angle), q0))
+        analytical_end_pose = pose_from_tuple(p_end, q_end)
+
+        dur_raw = params.get("duration")
+        if dur_raw is None or (isinstance(dur_raw, str) and dur_raw.strip().lower() == "auto"):
+            ang_spd = float(params.get("angular_speed_deg_s", 35.0))
+            min_dur = float(params.get("min_duration", 1.0))
+            max_dur = float(params.get("max_duration", 5.0))
+            duration = max(min_dur, min(max_dur, math.degrees(rotate_angle) / max(ang_spd, 1.0)))
+        else:
+            duration = float(dur_raw)
+
+        log_sub(
+            f"move_circle {arm}: center={fmt_xyz(center_val)} axis=({ux:+.2f},{uy:+.2f},{uz:+.2f}) "
+            f"angle={math.degrees(rotate_angle):.1f}deg R={radius:.3f}m dur={duration:.2f}s ({motion_frame})"
+        )
+
+    ok, est_dur, msg = iface.execute_circle(
+        arm,
+        center=center_val,
+        axis=axis_val,
+        rotate_angle=rotate_angle,
+        midpoint_pose=midpoint_pose,
+        endpoint_pose=endpoint_pose,
+        use_three_point=use_three_point,
+        use_slerp_for_orientation=use_slerp,
+        duration=duration,
+        time_mode=time_mode,
+        frame_id=motion_frame,
+        service_timeout=service_timeout,
+        **opt_limits,
+    )
+    if not ok:
+        raise RuntimeError(f"{label}: {arm} execute_circle failed: {msg}")
+
+    sim_time = getattr(ctx, "sim_time", None)
+    if sim_time is not None and callable(getattr(sim_time, "now_seconds", None)):
+        now_fn = sim_time.now_seconds
+        sleep_fn = sim_time.sleep
+    else:
+        import time as _time  # noqa: PLC0415
+
+        now_fn = _time.monotonic
+        sleep_fn = _time.sleep
+
+    est_eff = est_dur if est_dur > 0.0 else duration
+    t_start = float(now_fn())
+    min_wait = max(0.0, est_eff * min_wait_ratio)
+    max_wait = max(min_wait + 0.2, est_eff + extra_wait_s)
+    last_check: dict[str, Any] | None = None
+    arrived = False
+
+    while True:
+        elapsed = max(0.0, float(now_fn()) - t_start)
+        if elapsed >= min_wait:
+            live_pose, _ = read_current_ee_pose_in_motion_frame(
+                iface, handler, base_f, params, label=label, default_motion_frame=base_f,
+            )
+            tgt_pose = analytical_end_pose
+            if callable(get_tgt):
+                raw_t = get_tgt()
+                if raw_t is not None:
+                    src_f = (
+                        handler.get_frame_id()
+                        if callable(getattr(handler, "get_frame_id", None)) and handler.get_frame_id()
+                        else base_f
+                    )
+                    if src_f == motion_frame:
+                        tgt_pose = raw_t
+                    elif hasattr(iface, "transform_pose"):
+                        tf_t = iface.transform_pose(raw_t, src_f, motion_frame, timeout=tft)
+                        if tf_t is not None:
+                            tgt_pose = tf_t
+            orient_tol_deg = pose_tol_ori_to_orient_deg(pose_tol_ori)
+            last_check = check_pose_arrival(
+                f"{arm.upper()}_CIRCLE",
+                live_pose,
+                tgt_pose,
+                pose_tol_pos,
+                orient_tol_deg if orient_tol_deg is not None else 10.0,
+            )
+            if last_check.get("arrived"):
+                arrived = True
+                break
+        if elapsed >= max_wait:
+            break
+        sleep_fn(max(0.01, poll_period))
+
+    elapsed_total = max(0.0, float(now_fn()) - t_start)
+    if arrived:
+        log_detail(
+            f"[{label}] {arm} arrived in {elapsed_total:.2f}s (est={est_eff:.2f}s, "
+            f"pos_err={last_check['position_distance']:.4f}m, "
+            f"ori_err={last_check['orientation_angle_deg']:.2f}deg)"
+        )
+    else:
+        pos_s = f"{last_check['position_distance']:.4f}m" if last_check else "n/a"
+        ori_s = f"{last_check['orientation_angle_deg']:.2f}deg" if last_check else "n/a"
+        log_warn(
+            f"[{label}] {arm} timed out after {elapsed_total:.2f}s (est={est_eff:.2f}s, "
+            f"pos_err={pos_s}, ori_err={ori_s})"
+        )
+
+    if settle_s > 0.0:
+        sleep_fn(settle_s)
+
+    release_grip = params.get("release_gripper")
+    if release_grip is not None:
+        grip_h = (
+            getattr(iface, "right_gripper_handler", None)
+            if arm == "right"
+            else getattr(iface, "left_gripper_handler", None)
+        )
+        if grip_h is not None and (
+            hasattr(grip_h, "send_position_percent")
+            or hasattr(grip_h, "send_target_command")
+            or hasattr(grip_h, "send_joint_positions")
+        ):
+            _send_one_gripper_command(grip_h, float(release_grip), GripperMode.TARGET_COMMAND)
+            release_wait = float(params.get("release_wait_s", 0.8))
+            if release_wait > 0.0:
+                sleep_fn(release_wait)
+            log_detail(f"[{label}] {arm} released gripper={float(release_grip):.2f} (wait={release_wait:.2f}s)")
+
+    return [], ExecutionMeta(
+        send_mode=_stamped_mode(ctx),
+        frame_id=motion_frame,
+        warn_prefix=f"TaskQ {label} timeout",
+    )
+
+
 def register_single_arm_skills() -> None:
     register_skill("single_arm.pick", skill_pick)
     register_skill("single_arm.move_to_object", skill_move_to_object)
@@ -1980,6 +2395,7 @@ def register_single_arm_skills() -> None:
     register_skill("single_arm.goto_cache_pose", skill_goto_cache_pose)
     register_skill("single_arm.move_to_pose", skill_move_to_pose)
     register_skill("single_arm.move_relative", skill_move_relative)
+    register_skill("single_arm.move_circle", skill_move_circle)
     register_skill("single_arm.slide_in_on_pallet", skill_slide_in_on_pallet)
 
 

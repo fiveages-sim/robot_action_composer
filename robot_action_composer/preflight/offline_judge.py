@@ -52,6 +52,8 @@ def make_judge_evaluator(objects: Mapping[str, Any] | None, active_object: str |
         for rule in rules:
             if not _block_matches_rule(spec, rule):
                 continue
+            if rule.check in ("undisturbed", "base_motion", "clearance", "suction_contact"):
+                continue
             prim = _prim(rule)
             body = dr.world.body_of(prim) if prim else None
             if body is None:
@@ -132,6 +134,19 @@ def make_judge_evaluator(objects: Mapping[str, Any] | None, active_object: str |
                         code, msg = "PLACEMENT_OUT_OF_TOLERANCE", f"rel_z={rel[2]:.3f} < min"
                     if code is None and p.get("max_z_offset_m") is not None and rel[2] > float(p["max_z_offset_m"]):
                         code, msg = "PLACEMENT_OUT_OF_TOLERANCE", f"rel_z={rel[2]:.3f} > max"
+                    if code is None and p.get("expected_rel_yaw_deg") is not None:
+                        q_rel_r = quat_normalize(quat_multiply(quat_conjugate(_quat(Tr)), _quat(T_post)))
+                        siny = 2.0 * (q_rel_r[3] * q_rel_r[2] + q_rel_r[0] * q_rel_r[1])
+                        cosy = 1.0 - 2.0 * (q_rel_r[1] * q_rel_r[1] + q_rel_r[2] * q_rel_r[2])
+                        rel_yaw = _canonical_wrap_deg(math.degrees(math.atan2(siny, cosy)))
+                        exp_yaw = float(p["expected_rel_yaw_deg"])
+                        tol_yaw = float(p.get("rel_yaw_tol_deg", 5.0))
+                        err_yaw = abs(_canonical_wrap_deg(rel_yaw - exp_yaw))
+                        metrics["rel_yaw_deg"] = round(rel_yaw, 2)
+                        metrics["rel_yaw_err_deg"] = round(err_yaw, 2)
+                        if err_yaw > tol_yaw:
+                            code = "PLACE_WRONG_ORIENTATION"
+                            msg = f"rel_yaw={rel_yaw:+.2f}deg (exp {exp_yaw:+.2f}±{tol_yaw:.2f}deg)"
                 if code is None and p.get("expected_object_up_axis") is not None:
                     up = _axis_unit(p["expected_object_up_axis"], name="expected_object_up_axis")
                     wd = rotate_vector_by_quat(up, _quat(T_post))

@@ -197,6 +197,16 @@ class FakeInterface:
     def get_fsm_state(self) -> None:
         return None
 
+    def execute_circle(
+        self,
+        arm: str,
+        *,
+        duration: float = 3.0,
+        **kwargs: Any,
+    ) -> tuple[bool, float, str]:
+        del arm, kwargs
+        return True, float(duration), "preflight ok"
+
     def __getattr__(self, name: str) -> Any:
         raise AttributeError(f"preflight FakeInterface does not implement {name!r}")
 

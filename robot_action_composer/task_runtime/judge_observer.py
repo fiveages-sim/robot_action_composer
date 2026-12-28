@@ -193,17 +193,22 @@ class JudgeWorker:
         now_fn: Callable[[], float],
         read_poses: ReadPosesFn,
         on_resolve: ResolveFn,
+        on_tick: Callable[[], float | None] | None = None,
         name: str = "rac-judge-worker",
         wall_poll_s: float = 0.01,
     ) -> None:
         self._now = now_fn
         self._read_poses = read_poses
         self._on_resolve = on_resolve
+        self._on_tick = on_tick
         self._name = name
         self._wall_poll_s = max(0.002, float(wall_poll_s))
         self._cv = threading.Condition()
         self._tasks: deque[Callable[[], None]] = deque()
         self._windows: list[ObservationWindow] = []
+        self._tick_active = False
+        self._last_tick_wall = 0.0
+        self._tick_period_s = 0.20
         self._busy = False
         self._stop = False
         self._force_reason: str | None = None
@@ -234,6 +239,12 @@ class JudgeWorker:
     def pending_windows(self) -> list[ObservationWindow]:
         with self._cv:
             return list(self._windows)
+
+    def set_tick_active(self, active: bool, *, period_s: float = 0.20) -> None:
+        with self._cv:
+            self._tick_active = bool(active)
+            self._tick_period_s = max(0.02, float(period_s))
+            self._cv.notify_all()
 
     def is_idle(self) -> bool:
         with self._cv:
@@ -361,7 +372,13 @@ class JudgeWorker:
     def _loop(self) -> None:
         while True:
             with self._cv:
-                while not self._tasks and not self._windows and not self._stop and self._force_reason is None:
+                while (
+                    not self._tasks
+                    and not self._windows
+                    and not self._tick_active
+                    and not self._stop
+                    and self._force_reason is None
+                ):
                     self._cv.wait()
                 if self._stop and not self._tasks and not self._windows:
                     self._cv.notify_all()
@@ -370,19 +387,32 @@ class JudgeWorker:
                 force_reason = self._force_reason if task is None else None
                 if force_reason is not None:
                     self._force_reason = None
+                tick_active = self._tick_active and (self._on_tick is not None)
+                tick_period = self._tick_period_s
                 self._busy = True
             try:
                 if task is not None:
                     self._safe(task)
                     continue
                 self._sample_windows(force_reason)
+                if tick_active and self._on_tick is not None:
+                    now_wall = time.monotonic()
+                    if (now_wall - self._last_tick_wall) >= tick_period - 1e-4:
+                        self._last_tick_wall = now_wall
+                        next_p = self._on_tick()
+                        with self._cv:
+                            if next_p is None:
+                                self._tick_active = False
+                            else:
+                                self._tick_period_s = max(0.02, float(next_p))
             finally:
                 with self._cv:
                     self._busy = False
                     self._cv.notify_all()
             with self._cv:
-                if not self._tasks and self._windows and not self._stop and self._force_reason is None:
-                    self._cv.wait(timeout=self._wall_poll_s)
+                if not self._tasks and (self._windows or self._tick_active) and not self._stop and self._force_reason is None:
+                    wait_s = self._wall_poll_s if self._windows else min(0.05, self._tick_period_s)
+                    self._cv.wait(timeout=wait_s)
                 elif self._stop and self._windows and not self._tasks:
                     # Stop requested with windows still open: resolve them immediately.
                     self._force_reason = self._force_reason or "drain_cap"

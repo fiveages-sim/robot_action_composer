@@ -637,6 +637,7 @@ def _prepare_task_judge_hooks(
     interface: Any,
     pre_block_hook: Callable[[Any, BlockSpec], None] | None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None,
+    scene_usd: Path | str | None = None,
 ) -> tuple[
     Any | None,
     Callable[[Any, BlockSpec], None] | None,
@@ -651,6 +652,7 @@ def _prepare_task_judge_hooks(
         task_key=task_key,
         scene=scene,
         interface=interface,
+        scene_usd=scene_usd,
     )
 
     def _composed_pre(ctx: Any, spec: BlockSpec) -> None:
@@ -848,6 +850,7 @@ def run_task_queue(
     ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
     judge_spec: Any | None = None,
     diag_dir: Path | str | None = None,
+    scene_usd: Path | str | None = None,
     restore_state: Mapping[str, Any] | None = None,
     save_state_path: Path | str | None = None,
     perturb_xy_m: float = 0.0,
@@ -923,6 +926,7 @@ def run_task_queue(
             interface=interface,
             pre_block_hook=pre_block_hook,
             post_block_hook=post_block_hook,
+            scene_usd=scene_usd,
         )
         if task_judge is not None:
             task_judge.set_world_state_start(
@@ -1011,6 +1015,7 @@ def run_task_queue_on_connected_interface(
     hold_on_finish: bool = True,
     judge_spec: Any | None = None,
     diag_dir: Path | str | None = None,
+    scene_usd: Path | str | None = None,
     restore_state: Mapping[str, Any] | None = None,
     save_state_path: Path | str | None = None,
     perturb_xy_m: float = 0.0,
@@ -1065,6 +1070,7 @@ def run_task_queue_on_connected_interface(
         interface=interface,
         pre_block_hook=pre_block_hook,
         post_block_hook=post_block_hook,
+        scene_usd=scene_usd,
     )
     if task_judge is not None:
         task_judge.set_world_state_start(
