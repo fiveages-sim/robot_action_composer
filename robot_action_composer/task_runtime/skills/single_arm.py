@@ -53,6 +53,7 @@ from robot_action_composer.task_runtime.log_utils import (
     short_prim,
 )
 from robot_action_composer.task_runtime.object_binding import (
+    object_dimension,
     resolve_grasp_prim_path,
     resolve_object_local_orient_from_grasp_prim,
     resolve_object_prim_path,
@@ -386,6 +387,58 @@ def _resolve_ee_tip_handle_target(
     return tip_pose, tip_q, exec_f, src_label
 
 
+def _prepend_crate_clearance_stage(
+    ctx: QueueRuntimeContext,
+    arm_seq: list[ArmStage],
+    *,
+    params: Mapping[str, Any],
+    clearance: float,
+    motion_frame_id: Any,
+    tf_lookup_timeout: Any,
+    arm_label: str,
+) -> list[ArmStage]:
+    """Prepend an Approach copy at crate top + ``clearance`` so the hand clears neighbors before descending.
+
+    The height comes from the live crate root (origin on its bottom face) plus ``objects[key].height``,
+    not from wherever the pre-pick posture left the hand, so every layer gets the same margin.
+    Runs on grasp-center targets, before the tip→command conversion.
+    """
+    if not arm_seq or not str(arm_seq[0].name).endswith("Approach"):
+        raise ValueError("single_arm.pick prepare_above_crate_clearance requires a non-zero prepare_offset")
+    if not (math.isfinite(clearance) and clearance > 0.0):
+        raise ValueError(f"single_arm.pick prepare_above_crate_clearance must be > 0, got {clearance}")
+    object_key = str(params.get("object_key") or ctx.active_object or "").strip()
+    crate_path = resolve_object_prim_path(
+        params, objects=ctx.objects, active_object=ctx.active_object, use_active_object=True,
+        required=True, label="single_arm.pick crate",
+    )
+    height = object_dimension(ctx.objects, object_key, "height")
+    if height is None:
+        raise ValueError(f"single_arm.pick prepare_above_crate_clearance needs objects[{object_key!r}].height")
+    crate_pose = get_object_pose_from_service(
+        ctx.base_world_pos, ctx.base_world_quat, crate_path, include_orientation=True,
+    )
+    top_pose, _top_frame = _transform_pose_to_exec_frame(
+        ctx,
+        apply_object_local_offset_to_pose(crate_pose, (0.0, 0.0, height)),
+        motion_frame_id=motion_frame_id,
+        tf_lookup_timeout=tf_lookup_timeout,
+        label="single_arm.pick",
+        prim_label=crate_path,
+    )
+    approach = arm_seq[0]
+    approach_z = float(approach.target.pose.position.z)
+    top_z = float(top_pose.position.z)
+    above_pose = _clone_pose(approach.target.pose)
+    above_pose.position.z = max(top_z + clearance, approach_z)
+    log_sub(
+        f"pick {arm_label}: above crate z={above_pose.position.z:.3f} "
+        f"(top={top_z:.3f} + {clearance:.3f}, approach={approach_z:.3f}, {_top_frame})"
+    )
+    above = replace(approach, name=f"{approach.name}-Above", target=replace(approach.target, pose=above_pose))
+    return [above, *arm_seq]
+
+
 def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[list[StageTarget], ExecutionMeta]:
     if not isinstance(ctx.task_cfg, QueueSingleArmSlice):
         raise TypeError(f"single_arm.pick expects QueueSingleArmSlice on ctx.task_cfg, got {type(ctx.task_cfg)}")
@@ -488,6 +541,16 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
         hold_current_pose_on_grasp=pk.hold_current_pose_on_grasp,
         close_gripper=pk.close_gripper,
     )
+    if params.get("prepare_above_crate_clearance") is not None:
+        arm_seq = _prepend_crate_clearance_stage(
+            ctx,
+            arm_seq,
+            params=params,
+            clearance=float(params["prepare_above_crate_clearance"]),
+            motion_frame_id=motion_frame_id,
+            tf_lookup_timeout=tf_lookup_timeout,
+            arm_label=arm_side.value,
+        )
     stages = _stages_in_command_ee_frame(
         ctx,
         assign_to_arm(arm_seq, arm_side),

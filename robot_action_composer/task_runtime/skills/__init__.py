@@ -10,14 +10,20 @@ from . import joint as joint  # noqa: F401
 from . import navigation as navigation  # noqa: F401
 from . import session as session  # noqa: F401
 from . import single_arm as single_arm  # noqa: F401
+from . import wait as wait  # noqa: F401
+from . import dual_slide_in as dual_slide_in  # noqa: F401
 
 __all__ = [
     "dex_hand",
     "drawer",
     "dual_arm",
+    "dual_slide_in",
     "env",
     "joint",
     "navigation",
     "session",
     "single_arm",
+    "wait",
 ]
+
+from . import groove as groove  # noqa: F401

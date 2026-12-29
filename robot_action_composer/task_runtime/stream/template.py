@@ -119,6 +119,7 @@ def build_job_runtime(
     task_objects = dict(task_entry.get("objects") or {})
     scene_objects = dict(scene_sd.get("objects") or {})
     task_objects[job.item.key] = {
+        **copy.deepcopy(item_pool.object_defaults),
         "object_prim_path": job.item.prim_path,
         "grasps": dict(item_pool.grasps),
     }

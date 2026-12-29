@@ -142,12 +142,15 @@ class ManagedIsaacProcess:
         no_atm: bool = False,
         startup_timeout_sec: float | None = None,
         keep_alive: bool = False,
+        live_socket: Path | str | None = None,
     ) -> None:
         self.usd_path = Path(usd_path).expanduser().resolve()
         if not self.usd_path.is_file():
             raise FileNotFoundError(f"USD scene not found: {self.usd_path}")
 
-        self.headless = bool(headless)
+        self.live_socket = Path(live_socket).expanduser() if live_socket else None
+        # An external renderer replaces Isaac's own window.
+        self.headless = bool(headless) or self.live_socket is not None
         self.physics = str(physics).strip().lower() if physics else None
         raw_region = (
             str(asset_region).strip().lower()
@@ -177,6 +180,8 @@ class ManagedIsaacProcess:
             self.sdg_socket_path = Path(proc_env["FASIM_SDG_RUNTIME"]).expanduser().resolve() / "capture.sock"
 
         runner = find_fasim_isaac_runner()
+        if self.live_socket is not None and "--live-socket" not in runner.read_text(errors="replace"):
+            raise RuntimeError(f"{runner} does not support --live-socket; update FaSim-Isaac.")
         cmd: list[str] = [
             str(runner),
             "--usd",
@@ -192,6 +197,8 @@ class ManagedIsaacProcess:
             cmd.extend(["--asset-region", self.asset_region])
         if self.no_atm:
             cmd.append("--no-atm")
+        if self.live_socket is not None:
+            cmd.extend(["--live-socket", str(self.live_socket)])
 
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_file = open(self.log_path, "w", encoding="utf-8", buffering=1)
@@ -199,6 +206,17 @@ class ManagedIsaacProcess:
             f"[Isaac] launching: {' '.join(cmd)} (log={self.log_path})",
             flush=True,
         )
+        env = dict(os.environ)
+        dom = env.get("ROS_DOMAIN_ID", "0").strip() or "0"
+        if dom != "0" and not env.get("FASIM_SDG_RUNTIME", "").strip():
+            # The SDG capture socket is shared by default; a domain-0 GUI Isaac would own it.
+            env["FASIM_SDG_RUNTIME"] = f"/tmp/fasim_sdg_d{dom}"
+        # Kit is a grandchild behind python.sh, so it watches this pid itself.
+        env.pop("FASIM_LIVE_SOCKET", None)
+        if self.keep_alive:
+            env.pop("FASIM_OWNER_PID", None)
+        else:
+            env["FASIM_OWNER_PID"] = str(os.getpid())
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(self.usd_path.parent),
@@ -215,7 +233,8 @@ class ManagedIsaacProcess:
                 else float(os.environ.get("FASIM_ISAAC_STARTUP_TIMEOUT", "240.0") or "240.0")
             )
             self._wait_ready(timeout_sec=resolved_timeout)
-        except Exception:
+        except BaseException:
+            # Includes Ctrl+C during startup: the caller never gets the handle.
             self.close(force=True)
             raise
 
@@ -298,6 +317,12 @@ class ManagedIsaacProcess:
         )
 
     def close(self, *, force: bool = False) -> None:
+        from robot_action_composer.sim_backend.motrix_launcher import _ignore_sigint
+
+        with _ignore_sigint():
+            self._close(force=force)
+
+    def _close(self, *, force: bool) -> None:
         proc = self._proc
         log_file = self._log_file
         runner_pid = self._runner_pid
@@ -320,6 +345,12 @@ class ManagedIsaacProcess:
         self._proc = None
         self._log_file = None
         if proc is not None and proc.poll() is None:
+            from robot_action_composer.sim_backend.motrix_launcher import (
+                _descendant_pids,
+                _kill_leftovers,
+            )
+
+            descendants = _descendant_pids(proc.pid)
             sent_graceful = False
             if runner_pid is not None and runner_pid > 0:
                 try:
@@ -353,6 +384,8 @@ class ManagedIsaacProcess:
                             proc.kill()
                         except Exception:
                             pass
+            # Nav2 / companion processes may live in their own sessions.
+            _kill_leftovers(descendants, label="Isaac Sim child")
 
         try:
             self.ready_file.unlink(missing_ok=True)

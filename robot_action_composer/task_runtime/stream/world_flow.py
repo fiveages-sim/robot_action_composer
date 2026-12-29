@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import math
 import random
 from typing import Any
 
@@ -13,6 +12,7 @@ from robot_action_composer.task_runtime.stream.models import (
     ItemState,
     StreamConfig,
     WorldSnapshot,
+    parking_slot_index,
 )
 
 
@@ -54,21 +54,13 @@ class WorldFlowController:
         return idx, (ox + col * sx, oy + row * sy, oz)
 
     def _occupied_parking_indices(self, snapshot: WorldSnapshot) -> set[int]:
-        wf = self._config.world_flow
-        ox, oy, _oz = wf.parking_origin
-        sx, sy = wf.parking_spacing
-        cols = wf.parking_cols
         occupied: set[int] = set()
         for item in snapshot.items.values():
             if not item.in_parking:
                 continue
-            col = int(round((float(item.position[0]) - ox) / max(sx, 1e-4)))
-            row = int(round((float(item.position[1]) - oy) / max(sy, 1e-4)))
-            if 0 <= col < cols and row >= 0:
-                px = ox + col * sx
-                py = oy + row * sy
-                if math.hypot(float(item.position[0]) - px, float(item.position[1]) - py) <= 0.35:
-                    occupied.add(row * cols + col)
+            idx = parking_slot_index(self._config.world_flow, item.position)
+            if idx is not None:
+                occupied.add(idx)
         return occupied
 
     def tick(self, snapshot: WorldSnapshot) -> WorldFlowResult:
@@ -107,12 +99,19 @@ class WorldFlowController:
             result.cleared_sinks.append(zone.zone_id)
 
         # 2) Replenish empty or low sources from parking / freshly cleared items.
+        # A full sink that is only blocked by the robot being too close will be cleared (and pooled) as
+        # soon as the robot backs off. Replenishing now would only use the partial pool and leave the
+        # source half-refilled, so wait for the next tick.
+        sink_clear_pending = bool(result.blocked_by_robot_zones)
         pool_iter = iter(recycled_items)
         item_h = float(self._config.items.item_height)
         jitter = wf.replenish_jitter_xy
         for zone in self._config.sources:
+            if sink_clear_pending:
+                break
             occ = snapshot.pallets.get(zone.zone_id)
-            if occ is None or occ.count > zone.replenish_below_count:
+            # 只数机器人取得到的格（zone.pick_slots），够不到的那排不算“余量”。
+            if occ is None or occ.active_count > zone.replenish_below_count:
                 continue
             if occ.robot_distance_m < zone.safety_radius_m:
                 result.blocked_by_robot_zones.append(zone.zone_id)

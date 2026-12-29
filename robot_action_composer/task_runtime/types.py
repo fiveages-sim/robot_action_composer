@@ -21,6 +21,10 @@ class ExecutionMeta:
     frame_id: str
     warn_prefix: str = "TaskQueue"
     left_arrival_guard_stage: str | None = None
+    # Optional motion-only arrival barrier for a single phase (seconds, metres).
+    required_arrival: tuple[float, float] | None = None
+    # Optional EE settle check after entering arrival tolerance: (window_s, drift_tol_m).
+    settle_check: tuple[float, float] | None = None
 
 
 @dataclass

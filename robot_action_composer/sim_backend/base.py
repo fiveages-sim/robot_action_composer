@@ -32,6 +32,7 @@ class SimBackend(Protocol):
         tip_prim_path: str,
         *,
         timeout: float = 8.0,
+        live: bool = False,
     ) -> tuple[Vec3, QuatXyzw] | None: ...
 
     def ensure_get_prim_attribute_service(self, *, timeout: float = 2.0) -> None: ...

@@ -23,6 +23,7 @@ from robot_action_composer.task_runtime.stream.models import (
     PalletZoneSpec,
     StreamConfig,
     WorldSnapshot,
+    parking_slot_index,
 )
 
 
@@ -201,17 +202,14 @@ class WorldStateObserver:
             upright = _quat_z_cos(quat) >= self._config.items.upright_cos_min
             zone_id, slot, layer = self._classify_pallet_placement(geoms, pos)
 
-            # Treat off-pallet items located near parking_origin as pool inventory.
-            dist_to_park = math.hypot(
-                float(pos[0]) - wf.parking_origin[0],
-                float(pos[1]) - wf.parking_origin[1],
-            )
+            # Off-pallet items sitting on a parking grid cell are pool inventory; a crate knocked onto
+            # the floor elsewhere is not.
             in_parking = (
                 zone_id is None
                 and wf.enabled
                 and upright
                 and speed <= self._config.items.settled_speed_max
-                and dist_to_park <= 10.0
+                and parking_slot_index(wf, pos) is not None
             )
             state = ItemState(
                 key=key,

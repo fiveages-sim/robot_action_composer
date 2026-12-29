@@ -178,6 +178,18 @@ apple_2:
 
 `.meta/objects` → 任务 `objects` → `scene_presets.<scene>.objects`（后写覆盖）。
 
+物体还可以带数值元数据（米），供技能读取，不必在每个块里重复写：`height`（箱高，`groove_pick` 的 `overhead_margin` 用）、
+`stack_pitch`（层间距，缺省退到 `height`，`dual_arm.place_on_pallet` 的 `layer` 堆叠用）。例如：
+
+```yaml
+# .meta/objects/crate_yellow_04.yaml
+object_key: crate_yellow_04
+object_prim_path: /World/default/crates/crate_yellow_04
+height: 0.230
+stack_pitch: 0.219
+```
+
+
 **链式：** 整链锁定同一叶子；每段按上式**重新合并**该段 task+scene。跨 task 共享 grasps 请用 `.meta`，不要指望 task A 内联自动出现在 task B。
 
 **兼容：** 仅写 `object_prim_path` + `object_position_offset` 的旧 YAML 行为不变。若同时写了 `grasp_id` / `grasp_prim_path` 与 `object_position_offset`，两者在**同一物体系**下相加（grasp 自动偏移 + 额外微调）。
@@ -210,6 +222,7 @@ Newton kit 下勿对子 frame 调 `/get_entity_state` 当世界位姿；自动 o
 - `max_stage_duration`
 - `pose_tol_pos`
 - `pose_tol_ori`
+- `on_arrival_timeout`（`abort` 默认 / `warn`）
 - （以及实现中已支持的 `gripper_open` / `gripper_closed`）
 
 `frame_id` 覆盖 stamped 目标 / 物体位姿使用的 TF 帧（默认取 base prim 叶子名）。写 `world` 时物体位姿保持世界坐标、不再扣减冻结基座（全身控制挪底盘时不会漂）；此时 `base_link` 与 `base_footprint` 的 +0.1114 m 差异不再参与计算。

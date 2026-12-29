@@ -7,14 +7,15 @@ import argparse
 from dataclasses import fields
 from datetime import datetime
 import json
+import os
 import re
+import signal
 import sys
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence, TypedDict
 
 from robot_action_composer.cli.i18n import Lang, get_language, normalize_lang, resolve_language, set_language, t
 from robot_action_composer.cli.interactive import (
-    prompt_positive_int,
     select_from_list,
     select_option,
     select_robot_from_registry,
@@ -27,7 +28,6 @@ from robot_action_composer.task_chain import (
     resolve_chain_segments,
     save_chain_task_yaml,
 )
-from robot_action_composer.task_runtime.judge import resolve_task_judge_spec
 
 
 def _section_header(title: str) -> str:
@@ -81,7 +81,13 @@ _LAUNCHABLE_SIM_MODES: tuple[str, ...] = (
     "isaac-headless",
     "isaac-newton",
     "isaac-newton-headless",
+    # Shorthands for `--sim <backend> --render ovrtx` (and the interactive menu entries).
+    "motrix-ovrtx",
+    "isaac-ovrtx",
+    "isaac-newton-ovrtx",
 )
+
+_RENDER_MODES: tuple[str, ...] = ("native", "ovrtx")
 
 _SIM_LABEL_KEYS: dict[str, str] = {
     "motrix": "motion.sim.motrix",
@@ -90,100 +96,36 @@ _SIM_LABEL_KEYS: dict[str, str] = {
     "isaac-headless": "motion.sim.isaac_headless",
     "isaac-newton": "motion.sim.isaac_newton",
     "isaac-newton-headless": "motion.sim.isaac_newton_headless",
+    "motrix-ovrtx": "motion.sim.motrix_ovrtx",
+    "isaac-ovrtx": "motion.sim.isaac_ovrtx",
+    "isaac-newton-ovrtx": "motion.sim.isaac_newton_ovrtx",
 }
+
+
+def _resolve_sim_render(
+    sim: str | None, render: str | None, *, default_render: str = "native"
+) -> tuple[str, str]:
+    """Split ``sim`` into ``(physics backend mode, renderer)``.
+
+    ``default_render`` (environment config) applies only to windowed launches;
+    ``*-headless`` and ``auto`` keep their meaning unless ``render`` is explicit.
+    """
+    backend = str(sim or "auto").strip().lower()
+    chosen = str(render).strip().lower() if render else None
+    if backend.endswith("-ovrtx"):
+        if chosen not in (None, "ovrtx"):
+            raise SystemExit(f"[Render] --sim {backend} conflicts with --render {chosen}")
+        return backend.removesuffix("-ovrtx"), "ovrtx"
+    if chosen is None:
+        chosen = default_render if f"{backend}-ovrtx" in _LAUNCHABLE_SIM_MODES else "native"
+    if chosen not in _RENDER_MODES:
+        raise SystemExit(f"[Render] unknown renderer {chosen!r}; expected one of {', '.join(_RENDER_MODES)}")
+    return backend, chosen
 
 
 def _is_stream_task(task_entry: Mapping[str, Any] | None) -> bool:
     """Return True if ``task_entry`` defines a streaming orchestration config."""
     return isinstance(task_entry, Mapping) and isinstance(task_entry.get("stream"), Mapping)
-
-
-def _is_orchestrated_task(task_entry: Mapping[str, Any] | None) -> bool:
-    """Return True if ``task_entry`` is a high-level orchestrated task (``stream`` or ``chain``)."""
-    return _is_stream_task(task_entry) or is_chain_task(task_entry)
-
-
-def _orchestrated_task_label(key: str, meta: Mapping[str, Any]) -> str:
-    if _is_stream_task(meta):
-        return f"{meta.get('label', key)} {t('motion.stream.badge')}"
-    if is_chain_task(meta):
-        return f"{meta.get('label', key)} {t('motion.chain_task.badge')}"
-    return str(meta.get("label", key))
-
-
-def _prompt_preset_for_task(
-    task_entry: Mapping[str, Any],
-    *,
-    tasks_map: Mapping[str, Mapping[str, Any]],
-) -> str:
-    """Prompt preset/scene selection for a stream, chain, or atomic task."""
-    scene_presets = task_entry["scene_presets"]
-    scene_names = list(scene_presets.keys())
-    default_scene = task_entry["default_scene"]
-    if default_scene not in scene_names and scene_names:
-        default_scene = scene_names[0]
-    if _is_stream_task(task_entry):
-        preset_options = {
-            sc: {"label": _stream_preset_info(task_entry, sc)[1] or sc}
-            for sc in scene_names
-        }
-        return select_option(
-            title=t("motion.stream.select_preset"),
-            options=preset_options,
-            default_key=default_scene,
-            allow_back=True,
-        )
-    if is_chain_task(task_entry):
-        preset_options = {
-            sc: {"label": _chain_preset_info(task_entry, sc, tasks=tasks_map)}
-            for sc in scene_names
-        }
-        return select_option(
-            title=t("motion.chain_task.select_preset"),
-            options=preset_options,
-            default_key=default_scene,
-            allow_back=True,
-        )
-    return _select_option(
-        title=t("motion.select_scene_config"),
-        options=(scene_names + ["__all__"]),
-        default_value=default_scene,
-        allow_back=True,
-    )
-
-
-def _prompt_run_params_for_task_entry(
-    task_entry: Mapping[str, Any],
-    *,
-    scene: str,
-    cli_max_jobs: int | None,
-) -> tuple[int, int | None, bool]:
-    """Prompt ``(num_runs, effective_max_jobs, reset_env)`` for a selected task entry."""
-    if _is_stream_task(task_entry):
-        effective_max_jobs = (
-            cli_max_jobs
-            if cli_max_jobs is not None
-            else _prompt_stream_max_jobs(task_entry, scene)
-        )
-        reset_env = _select_yes_no(
-            title=t("motion.stream.reset_env"),
-            default_yes=True,
-        )
-        return 1, effective_max_jobs, reset_env
-
-    num_runs = prompt_positive_int(
-        t("motion.motion_runs"),
-        default=1,
-        min_value=1,
-    )
-    if num_runs > 1:
-        print(t("motion.multi_run_reset"))
-        return num_runs, None, True
-    reset_env = _select_yes_no(
-        title=t("motion.reset_randomize"),
-        default_yes=True,
-    )
-    return num_runs, None, reset_env
 
 
 def _chain_preset_info(
@@ -275,7 +217,18 @@ def _probe_robot_description_present(*, timeout_sec: float = 0.25) -> bool:
 
 
 def _has_running_simulator(socket_path: Path) -> bool:
-    """Return True if a running simulator or ROS 2 robot stack is already active."""
+    """Return True if a running simulator or ROS 2 robot stack is already active.
+
+    A latched ``/robot_description`` with ``MotrixSystem`` after a crashed
+    ``fasim-motrix`` must NOT count: that would skip the sim-backend menu and
+    then fail on a dead SceneBridge socket. Only a live Motrix socket (or Isaac /
+    non-Motrix robot_description) means "already running".
+    """
+    from robot_action_composer.hardware_detection import (
+        MOTRIX_ROS2_CONTROL_PLUGIN,
+        extract_ros2_control_plugins,
+        read_robot_description_from_ros,
+    )
     from robot_action_composer.sim_backend import probe_isaac_sim, probe_motrix_socket
 
     if probe_motrix_socket(socket_path) is not None:
@@ -285,7 +238,24 @@ def _has_running_simulator(socket_path: Path) -> bool:
             return True
     except Exception:
         pass
-    return _probe_robot_description_present(timeout_sec=0.25)
+    if not _probe_robot_description_present(timeout_sec=0.25):
+        return False
+    try:
+        desc = read_robot_description_from_ros(timeout_sec=0.8)
+        plugins = extract_ros2_control_plugins(desc)
+    except Exception:
+        return True
+    # Stale Motrix CM / latched description without SceneBridge → treat as not running
+    # so the interactive "选择仿真后端" prompt still appears and can relaunch Motrix.
+    if MOTRIX_ROS2_CONTROL_PLUGIN in plugins and probe_motrix_socket(socket_path) is None:
+        print(
+            "[WARN] Found latched MotrixSystem on /robot_description but SceneBridge "
+            f"socket is dead ({socket_path}). Treating simulator as not running — "
+            "kill leftover ROS nodes if relaunch fails.",
+            flush=True,
+        )
+        return False
+    return True
 
 
 def _prompt_sim_backend(*, default_sim: str = "motrix") -> str:
@@ -521,22 +491,6 @@ def _is_multi_robot_scene_project(registry: Mapping[str, Mapping[str, Any]]) -> 
     return len(registry) > 1 and any(bool(entry.get("scene_project")) for entry in registry.values())
 
 
-def _has_stream_tasks(
-    registry: Mapping[str, Mapping[str, Any]],
-    *,
-    robot_key: str | None = None,
-) -> bool:
-    """True when ``robot_key`` (or any robot in ``registry``) defines at least one streaming task."""
-    if robot_key is not None:
-        tasks = (registry.get(robot_key) or {}).get("tasks") or {}
-        return any(_is_stream_task(m) for m in tasks.values())
-    return any(
-        _is_stream_task(m)
-        for entry in registry.values()
-        for m in ((entry.get("tasks") or {}).values())
-    )
-
-
 def _recent_robot_history(
     *,
     workspace_dir: Path,
@@ -693,9 +647,8 @@ def _print_how_to_run_menu(
     registry: dict[str, dict[str, Any]],
     robot_key: str | None = None,
     allow_back: bool = False,
-    has_stream: bool = False,
-) -> tuple[int, int, int | None, int]:
-    """Print history + new/settings options. Returns (single_idx, chain_idx, stream_idx, settings_idx)."""
+) -> tuple[int, int, int]:
+    """Print history + new/settings options. Returns (single_idx, chain_idx, settings_idx)."""
     k = len(history)
     if robot_key is not None:
         print(t("motion.how_to_run_for_robot", robot=robot_key))
@@ -706,28 +659,20 @@ def _print_how_to_run_menu(
     _print_recent_history_menu_options(history, registry=registry)
     single_idx = k + 1
     chain_idx = k + 2
+    settings_idx = k + 3
     print(t("motion.interactive_single_n", index=single_idx))
     print(t("motion.interactive_chain_n", index=chain_idx))
-    if has_stream:
-        stream_idx: int | None = k + 3
-        settings_idx = k + 4
-        print(t("motion.interactive_stream_n", index=stream_idx))
-    else:
-        stream_idx = None
-        settings_idx = k + 3
     print()
     _print_menu_divider()
     print(t("motion.preferences_n", index=settings_idx))
-    return single_idx, chain_idx, stream_idx, settings_idx
+    return single_idx, chain_idx, settings_idx
 
 
 def _print_configure_menu(
     *,
     robot_key: str | None = None,
     allow_back: bool = False,
-    has_stream: bool = False,
-) -> tuple[int, int, int | None, int]:
-    """Print initial configuration menu. Returns (single_idx, chain_idx, stream_idx, settings_idx)."""
+) -> None:
     if robot_key is not None:
         print(t("motion.configure_for_robot", robot=robot_key))
     else:
@@ -736,17 +681,9 @@ def _print_configure_menu(
         print(t("option.back"))
     print(t("motion.single_task"))
     print(t("motion.multi_chain"))
-    if has_stream:
-        stream_idx: int | None = 3
-        settings_idx = 4
-        print(t("motion.stream_task"))
-    else:
-        stream_idx = None
-        settings_idx = 3
     print()
     _print_menu_divider()
-    print(t("motion.preferences_n", index=settings_idx))
-    return 1, 2, stream_idx, settings_idx
+    print(t("motion.language_settings"))
 
 
 def _prompt_settings(*, workspace_dir: Path) -> None:
@@ -783,17 +720,9 @@ def _prompt_interactive_entry_kind(
     robot_key: str | None = None,
     allow_back: bool = False,
 ) -> tuple[
-    Literal[
-        "last_single",
-        "last_chain",
-        "interactive_single",
-        "interactive_chain",
-        "interactive_stream",
-        "back",
-    ],
+    Literal["last_single", "last_chain", "interactive_single", "interactive_chain", "back"],
     _MotionLastDict | None,
 ]:
-    has_stream = _has_stream_tasks(registry, robot_key=robot_key)
     while True:
         history = _recent_robot_history(
             workspace_dir=workspace_dir,
@@ -801,12 +730,11 @@ def _prompt_interactive_entry_kind(
             robot_key=robot_key,
         )
         if history:
-            single_idx, chain_idx, stream_idx, settings_idx = _print_how_to_run_menu(
+            single_idx, chain_idx, settings_idx = _print_how_to_run_menu(
                 history=history,
                 registry=registry,
                 robot_key=robot_key,
                 allow_back=allow_back,
-                has_stream=has_stream,
             )
             max_n = settings_idx
             prompt = (
@@ -832,36 +760,21 @@ def _prompt_interactive_entry_kind(
                     return "interactive_single", None
                 if choice == chain_idx:
                     return "interactive_chain", None
-                if stream_idx is not None and choice == stream_idx:
-                    return "interactive_stream", None
                 if choice == settings_idx:
                     _prompt_settings(workspace_dir=workspace_dir)
                     continue
             return "interactive_single", None
 
-        single_idx, chain_idx, stream_idx, settings_idx = _print_configure_menu(
-            robot_key=robot_key,
-            allow_back=allow_back,
-            has_stream=has_stream,
-        )
-        if has_stream:
-            prompt = (
-                t("motion.select_mode_n_with_back", max_n=settings_idx)
-                if allow_back
-                else t("motion.select_mode_n", max_n=settings_idx)
-            )
-        else:
-            prompt = t("motion.select_config_with_back") if allow_back else t("motion.select_config")
+        _print_configure_menu(robot_key=robot_key, allow_back=allow_back)
+        prompt = t("motion.select_config_with_back") if allow_back else t("motion.select_config")
         raw = input(prompt).strip().lower()
         if allow_back and raw in ("0", "b", "back"):
             return "back", None
-        if raw in ("", str(single_idx)):
+        if raw in ("", "1"):
             return "interactive_single", None
-        if raw == str(chain_idx):
+        if raw == "2":
             return "interactive_chain", None
-        if stream_idx is not None and raw == str(stream_idx):
-            return "interactive_stream", None
-        if raw == str(settings_idx):
+        if raw == "3":
             _prompt_settings(workspace_dir=workspace_dir)
             continue
         return "interactive_single", None
@@ -1474,15 +1387,10 @@ def run_motion_generation(
     max_jobs: int | None = None,
     keep_sim: bool = False,
     isaac_physics: str | None = None,
-    diag_dir: Path | str | None = None,
-    no_diag: bool = False,
-    restore_state_json: Path | str | None = None,
-    save_state_json: Path | str | None = None,
-    perturb_xy_m: float = 0.0,
-    perturb_yaw_deg: float = 0.0,
-    perturb_seed: int | None = None,
-    runs: int | None = None,
-    cinema_options: Any | None = None,
+    render: str | None = None,
+    render_args: str | None = None,
+    record_video: bool = False,
+    cinema_take_dir: str | None = None,
 ) -> None:
     set_language(resolve_language(cli_lang=lang, cached_lang=_load_cached_lang(workspace_dir)))
     from robot_action_composer.task_runtime.config.merged import (  # pyright: ignore[reportMissingImports]
@@ -1514,8 +1422,6 @@ def run_motion_generation(
         )
 
     cli_robot_key = robot_key
-    if cli_robot_key is None and len(registry) == 1:
-        cli_robot_key = next(iter(registry))
     cli_task_key = task_key
     cli_scene = scene
     cli_sim = str(sim).strip().lower() if sim is not None else None
@@ -1542,16 +1448,12 @@ def run_motion_generation(
             raise ValueError(f"Unknown scene {scene!r} for task {cli_task_key!r}")
         robot_key = cli_robot_key
         task_key = cli_task_key
-        num_runs = max(1, int(runs)) if runs is not None else 1
+        num_runs = 1
         reset_env = not no_reset
         sim = cli_sim or "auto"
-        entry_kind: Literal[
-            "last_single",
-            "last_chain",
-            "interactive_single",
-            "interactive_chain",
-            "interactive_stream",
-        ] = "interactive_single"
+        entry_kind: Literal["last_single", "last_chain", "interactive_single", "interactive_chain"] = (
+            "interactive_single"
+        )
         chain_segments: list[_ChainSegmentDict] = []
         print(t("motion.title"))
         print("=" * 70)
@@ -1652,7 +1554,7 @@ def run_motion_generation(
             task_entry = robot_entry["tasks"][task_key]
             robot_key = robot_key_sel
             if _is_stream_task(task_entry):
-                num_runs = max(1, int(runs)) if runs is not None else 1
+                num_runs = 1
                 effective_max_jobs = cli_max_jobs if cli_max_jobs is not None else last.get("max_jobs")
             else:
                 effective_max_jobs = None
@@ -1680,130 +1582,56 @@ def run_motion_generation(
             if preselected_robot_key is not None:
                 robot_key_sel = preselected_robot_key
             else:
-                pick_registry = registry
-                if entry_kind == "interactive_stream":
-                    stream_registry = {
-                        rk: rv
-                        for rk, rv in registry.items()
-                        if any(_is_stream_task(m) for m in (rv.get("tasks") or {}).values())
-                    }
-                    if stream_registry:
-                        pick_registry = stream_registry
-                robot_keys = list(pick_registry.keys())
-                default_robot = "dobot_cr5" if "dobot_cr5" in pick_registry else robot_keys[0]
+                robot_keys = list(registry.keys())
+                default_robot = "dobot_cr5" if "dobot_cr5" in registry else robot_keys[0]
                 robot_key_sel = select_robot_from_registry(
                     title=t("motion.select_robot"),
-                    registry=pick_registry,
+                    registry=registry,
                     default_key=default_robot,
                 )
             robot_entry = registry[robot_key_sel]
             robot_key = robot_key_sel
 
             if entry_kind == "interactive_chain":
-                tasks_map = robot_entry["tasks"]
-                chain_map = {k: m for k, m in tasks_map.items() if is_chain_task(m)}
-                build_custom_chain = True
-                if chain_map:
-                    while True:
-                        choice_options: dict[str, dict[str, Any]] = {
-                            k: {
-                                "label": str(m.get("label") or k).strip(),
-                                "section": t("motion.task_section.existing_chain"),
-                            }
-                            for k, m in chain_map.items()
-                        }
-                        choice_options["__custom_chain__"] = {
-                            "label": t("motion.custom_chain_option"),
-                            "section": t("motion.task_section.custom_chain"),
-                            "hide_key": True,
-                        }
-                        picked = select_option(
-                            title=t("motion.select_chain_or_custom"),
-                            options=choice_options,
-                            default_key=next(iter(choice_options)),
-                            allow_back=False,
-                        )
-                        if picked == "__custom_chain__":
-                            break
-                        chosen_entry = tasks_map[picked]
-                        scene = _prompt_preset_for_task(chosen_entry, tasks_map=tasks_map)
-                        if scene == "__back__":
-                            continue
-                        task_key = picked
-                        task_entry = chosen_entry
-                        entry_kind = "interactive_single"
-                        chain_segments = []
-                        num_runs, effective_max_jobs, reset_env = _prompt_run_params_for_task_entry(
-                            chosen_entry,
-                            scene=scene,
-                            cli_max_jobs=cli_max_jobs,
-                        )
-                        build_custom_chain = False
-                        break
-
-                if build_custom_chain:
-                    chain_segments = _prompt_chain_segments(robot_entry=robot_entry)
-                    saved_chain = _maybe_save_chain_task_interactive(
-                        robot_entry=robot_entry,
-                        chain_segments=chain_segments,
-                    )
-                    if saved_chain is not None:
-                        task_key, task_entry = saved_chain
-                        scene = "default"
-                        entry_kind = "interactive_single"
-                        chain_segments = []
-                    effective_max_jobs = None
-                    num_runs = prompt_positive_int(
-                        t("motion.chain_runs"),
-                        default=1,
-                        min_value=1,
-                    )
-                    if num_runs > 1:
-                        reset_env = True
-                        print(t("motion.chain_multi_reset"))
-                    else:
-                        reset_env = _select_yes_no(
-                            title=t("motion.reset_first_segment"),
-                            default_yes=True,
-                        )
-            elif entry_kind == "interactive_stream":
-                tasks_map = robot_entry["tasks"]
-                stream_map = {k: m for k, m in tasks_map.items() if _is_stream_task(m)}
-                stream_options = {
-                    key: {"label": str(meta.get("label") or key).strip()}
-                    for key, meta in stream_map.items()
-                }
-                default_stream_key = next(iter(stream_options))
-                while True:
-                    task_key = select_task_with_optional_group(
-                        title_group=t("motion.select_task_folder"),
-                        title_task=t("motion.select_stream_task"),
-                        tasks=stream_options,
-                        task_groups=robot_entry.get("task_groups", {}),
-                        default_task_key=default_stream_key,
-                    )
-                    task_entry = robot_entry["tasks"][task_key]
-                    scene = _prompt_preset_for_task(task_entry, tasks_map=tasks_map)
-                    if scene == "__back__":
-                        continue
-                    break
-
-                entry_kind = "interactive_single"
-                chain_segments = []
-                num_runs, effective_max_jobs, reset_env = _prompt_run_params_for_task_entry(
-                    task_entry,
-                    scene=scene,
-                    cli_max_jobs=cli_max_jobs,
+                chain_segments = _prompt_chain_segments(robot_entry=robot_entry)
+                saved_chain = _maybe_save_chain_task_interactive(
+                    robot_entry=robot_entry,
+                    chain_segments=chain_segments,
                 )
+                if saved_chain is not None:
+                    task_key, task_entry = saved_chain
+                    scene = "default"
+                    entry_kind = "interactive_single"
+                    chain_segments = []
+                effective_max_jobs = None
+                num_runs = prompt_positive_int(
+                    t("motion.chain_runs"),
+                    default=1,
+                    min_value=1,
+                )
+                if num_runs > 1:
+                    reset_env = True
+                    print(t("motion.chain_multi_reset"))
+                else:
+                    reset_env = _select_yes_no(
+                        title=t("motion.reset_first_segment"),
+                        default_yes=True,
+                    )
             else:
                 tasks_map = robot_entry["tasks"]
-                atomic_map = {
-                    k: m for k, m in tasks_map.items() if not _is_orchestrated_task(m)
-                }
-                display_map = atomic_map if atomic_map else tasks_map
                 task_options = {
-                    key: {"label": _orchestrated_task_label(key, meta)}
-                    for key, meta in display_map.items()
+                    key: {
+                        "label": (
+                            f"{meta.get('label', key)} {t('motion.stream.badge')}"
+                            if _is_stream_task(meta)
+                            else (
+                                f"{meta.get('label', key)} {t('motion.chain_task.badge')}"
+                                if is_chain_task(meta)
+                                else str(meta.get("label", key))
+                            )
+                        )
+                    }
+                    for key, meta in tasks_map.items()
                 }
                 default_task_key = "pick_place" if "pick_place" in task_options else next(iter(task_options))
                 while True:
@@ -1815,23 +1643,82 @@ def run_motion_generation(
                         default_task_key=default_task_key,
                     )
                     task_entry = robot_entry["tasks"][task_key]
-                    scene = _prompt_preset_for_task(task_entry, tasks_map=tasks_map)
+
+                    scene_presets = task_entry["scene_presets"]
+                    scene_names = list(scene_presets.keys())
+                    default_scene = task_entry["default_scene"]
+                    if default_scene not in scene_names and scene_names:
+                        default_scene = scene_names[0]
+                    if _is_stream_task(task_entry):
+                        preset_options = {
+                            sc: {"label": _stream_preset_info(task_entry, sc)[1] or sc}
+                            for sc in scene_names
+                        }
+                        scene = select_option(
+                            title=t("motion.stream.select_preset"),
+                            options=preset_options,
+                            default_key=default_scene,
+                            allow_back=True,
+                        )
+                    elif is_chain_task(task_entry):
+                        preset_options = {
+                            sc: {"label": _chain_preset_info(task_entry, sc, tasks=tasks_map)}
+                            for sc in scene_names
+                        }
+                        scene = select_option(
+                            title=t("motion.chain_task.select_preset"),
+                            options=preset_options,
+                            default_key=default_scene,
+                            allow_back=True,
+                        )
+                    else:
+                        scene = _select_option(
+                            title=t("motion.select_scene_config"),
+                            options=(scene_names + ["__all__"]),
+                            default_value=default_scene,
+                            allow_back=True,
+                        )
                     if scene == "__back__":
                         continue
                     break
 
-                num_runs, effective_max_jobs, reset_env = _prompt_run_params_for_task_entry(
-                    task_entry,
-                    scene=scene,
-                    cli_max_jobs=cli_max_jobs,
-                )
+                if _is_stream_task(task_entry):
+                    num_runs = 1
+                    effective_max_jobs = (
+                        cli_max_jobs
+                        if cli_max_jobs is not None
+                        else _prompt_stream_max_jobs(task_entry, scene)
+                    )
+                    reset_env = _select_yes_no(
+                        title=t("motion.stream.reset_env"),
+                        default_yes=True,
+                    )
+                else:
+                    effective_max_jobs = None
+                    num_runs = prompt_positive_int(
+                        t("motion.motion_runs"),
+                        default=1,
+                        min_value=1,
+                    )
+
+                    if num_runs > 1:
+                        reset_env = True
+                        print(t("motion.multi_run_reset"))
+                    else:
+                        reset_env = _select_yes_no(
+                            title=t("motion.reset_randomize"),
+                            default_yes=True,
+                        )
 
         if cli_sim is not None:
             sim = cli_sim
         elif _has_running_simulator(socket_path):
             sim = "auto"
         else:
-            sim = _prompt_sim_backend(default_sim="motrix")
+            from robot_action_composer.sim_backend.renderer import load_render_config
+
+            prefer_ovrtx = render is None and load_render_config().default == "ovrtx"
+            sim = _prompt_sim_backend(default_sim="motrix-ovrtx" if prefer_ovrtx else "motrix")
 
     if entry_kind in ("last_chain", "interactive_chain"):
         _save_motion_last(
@@ -1889,18 +1776,17 @@ def run_motion_generation(
         ManagedIsaacProcess,
         ManagedMotrixProcess,
         MotrixSocketBackend,
+        OvrtxViewerProcess,
         default_motrix_scene_socket,
         probe_isaac_sim,
         probe_motrix_socket,
         use_sim_backend,
     )
-    from robot_action_composer.task_runtime.context import SegmentContext  # pyright: ignore[reportMissingImports]
     from robot_action_composer.task_runtime.object_resolution_replay import build_object_resolution_session
     from robot_action_composer.task_runtime.runner import (  # pyright: ignore[reportMissingImports]
         run_task_queue,
         run_task_queue_on_connected_interface,
         run_task_queue_interactive_on_connected_interface,
-        wait_background_judge_finalizers,
     )
     from robot_action_composer.record.time_helpers import WallTimeHelper
     from robot_action_composer.ros2_stack.ensure import ensure_ros2_stack_for_motion
@@ -1945,42 +1831,57 @@ def run_motion_generation(
                     print(f"[ros2-stack] ensure failed: {exc}")
                     raise
 
-    sim_mode = str(sim or "auto").strip().lower()
+    from robot_action_composer.sim_backend import renderer
+
+    sim_mode, render_mode = _resolve_sim_render(
+        sim,
+        render,
+        default_render=renderer.load_render_config().default if cli_sim is not None else "native",
+    )
+    use_ovrtx = render_mode == "ovrtx"
+    if use_ovrtx:
+        try:
+            renderer.resolve_ovrtx_viewer()
+        except FileNotFoundError as exc:
+            raise SystemExit(f"[Render] {exc}") from None
+
     managed_motrix: ManagedMotrixProcess | None = None
     managed_isaac: ManagedIsaacProcess | None = None
+    viewer: OvrtxViewerProcess | None = None
     active_backend: Any = None
-    cinema_sessions: list[Any] = []
-    run_failed = False
 
-    def _start_cinema_if_enabled(
-        *,
-        runtime_for_cinema: Any,
-        task_key_for_cinema: str,
-        scene_for_cinema: str,
-        task_entry_for_cinema: Mapping[str, Any] | None,
-    ) -> Any | None:
-        if cinema_options is None or not getattr(cinema_options, "enabled", False):
-            return None
-        from robot_action_composer.task_runtime.cinematography import CinematographySession
+    motrix_extra: dict[str, Any] = {}
+    if use_ovrtx:
+        motrix_extra["external_render"] = True
+    if keep_sim:
+        motrix_extra["keep_alive"] = True
 
-        project_root = Path(str(robot_entry.get("scene_project") or workspace_dir))
-        sdg_sock = getattr(managed_isaac, "sdg_socket_path", None) if managed_isaac is not None else None
-        sess = CinematographySession(
-            options=cinema_options,
-            project_root=project_root,
-            robot_key=robot_key,
-            task_key=task_key_for_cinema,
-            scene_name=scene_for_cinema,
-            task_entry=task_entry_for_cinema,
-            scene_usd=env_scene_path,
-            sdg_socket_path=sdg_sock,
-        )
-        sess.prepare(runtime=runtime_for_cinema)
-        cinema_sessions.append(sess)
-        return sess
+    def _start_viewer(render_socket: Path | str, usd: Path | None = None) -> None:
+        nonlocal viewer
+        if use_ovrtx:
+            viewer = OvrtxViewerProcess(
+                socket_path=render_socket,
+                usd_path=usd,
+                follow_link=str(getattr(robot_entry["robot_cfg"], "base_link_entity_path", "") or ""),
+                extra_args=render_args or "",
+                keep_alive=keep_sim,
+            )
+
+    def _attach_isaac_viewer() -> None:
+        if not use_ovrtx:
+            return
+        live = renderer.default_isaac_live_socket()
+        if probe_motrix_socket(live) is None:
+            raise SystemExit(
+                f"[Render] the running Isaac Sim serves no pose stream at {live}. "
+                "Close it so motion-generation can launch one, or start it with "
+                f"'launch_scene.sh --usd <scene> --headless --live-socket {live}'."
+            )
+        _start_viewer(live)
 
     try:
         if sim_mode in ("motrix", "motrix-headless"):
+            _start_viewer(socket_path)
             if probe_motrix_socket(socket_path) is not None:
                 print(f"[Motrix] attached to running SceneBridge at {socket_path}")
             else:
@@ -1994,13 +1895,14 @@ def run_motion_generation(
                     socket_path=socket_path,
                     headless=(sim_mode == "motrix-headless"),
                     robot_key=robot_key,
-                    no_atm=True,
+                    **motrix_extra,
                 )
             active_backend = MotrixSocketBackend(socket_path)
             motion_environment: Literal["sim", "real"] = "sim"
         elif sim_mode in ("isaac", "isaac-headless", "isaac-newton", "isaac-newton-headless"):
             if probe_isaac_sim(timeout_sec=0.8):
                 print("[Isaac] attached to running Isaac Sim")
+                _attach_isaac_viewer()
                 _maybe_ensure_ros2_stack()
             else:
                 if env_scene_path is None:
@@ -2013,12 +1915,16 @@ def run_motion_generation(
                     if isaac_physics is not None
                     else ("newton" if sim_mode.startswith("isaac-newton") else "physx")
                 )
+                isaac_extra: dict[str, Any] = {}
+                if use_ovrtx:
+                    isaac_extra["live_socket"] = renderer.default_isaac_live_socket()
+                    _start_viewer(isaac_extra["live_socket"], env_scene_path)
                 managed_isaac = ManagedIsaacProcess(
                     usd_path=env_scene_path,
-                    headless=sim_mode.endswith("-headless"),
+                    headless=use_ovrtx or sim_mode.endswith("-headless"),
                     physics=resolved_isaac_physics,
-                    no_atm=True,
                     keep_alive=keep_sim,
+                    **isaac_extra,
                 )
             active_backend = IsaacSimBackend()
             motion_environment = "sim"
@@ -2032,22 +1938,50 @@ def run_motion_generation(
             if sim_mode == "auto":
                 backend_kind = detect_sim_backend_from_ros()
                 if backend_kind == "motrix":
-                    if probe_motrix_socket(socket_path) is None:
+                    if probe_motrix_socket(socket_path) is not None:
+                        _start_viewer(socket_path)
+                        active_backend = MotrixSocketBackend(socket_path)
+                        motion_environment = "sim"
+                    elif env_scene_path is not None:
+                        # Latched MotrixSystem without a live SceneBridge (crashed GUI /
+                        # orphan CM). Relaunch instead of hard-failing the interactive flow.
+                        print(
+                            "[WARN] MotrixSystem on ROS but SceneBridge socket unavailable; "
+                            f"relaunching fasim-motrix for {env_scene_path}",
+                            flush=True,
+                        )
+                        _start_viewer(socket_path)
+                        managed_motrix = ManagedMotrixProcess(
+                            usd_path=env_scene_path,
+                            socket_path=socket_path,
+                            headless=False,
+                            robot_key=robot_key,
+                            **motrix_extra,
+                        )
+                        active_backend = MotrixSocketBackend(socket_path)
+                        motion_environment = "sim"
+                    else:
                         raise RuntimeError(
                             "Detected motrix_ros2_control/MotrixSystem on ROS, but Motrix "
-                            f"SceneBridge socket is unavailable at {socket_path}. Start "
-                            "fasim-motrix with SceneBridge enabled or pass --motrix-socket."
+                            f"SceneBridge socket is unavailable at {socket_path}, and no "
+                            "env_scene is set to relaunch. Start fasim-motrix with SceneBridge "
+                            "enabled, pass --motrix-socket, or kill leftover ROS nodes and "
+                            "select Motrix in the sim-backend menu."
                         )
-                    active_backend = MotrixSocketBackend(socket_path)
-                    motion_environment = "sim"
                 elif backend_kind == "real":
                     motion_environment = "real"
                 else:
+                    _attach_isaac_viewer()
                     active_backend = IsaacSimBackend()
                     motion_environment = "sim"
             else:
                 motion_environment = detect_motion_environment_from_ros()
                 active_backend = IsaacSimBackend() if motion_environment == "sim" else None
+
+        if motion_environment == "real" and use_ovrtx:
+            raise SystemExit("[Render] --render ovrtx needs a simulator backend (--sim motrix|isaac|isaac-newton)")
+        if viewer is not None:
+            viewer.wait_ready()
 
         if motion_environment == "real":
             if execution_chain_segments:
@@ -2110,13 +2044,6 @@ def run_motion_generation(
                         use_stamped=use_stamped,
                         use_isaac_base_pose=False,
                         not_first_scene_in_batch=(scene_idx > 0),
-                        segment=SegmentContext(
-                            index=scene_idx,
-                            total=len(scenes_to_run),
-                            same_task_as_prev=(scene_idx > 0),
-                            same_task_as_next=(scene_idx + 1 < len(scenes_to_run)),
-                            mode="batch",
-                        ),
                         task_key=task_key,
                         scene=scene_name,
                         object_resolution=object_resolution,
@@ -2133,21 +2060,37 @@ def run_motion_generation(
             object_resolution_json=object_resolution_json,
         )
 
-        effective_diag_dir: Path | None = None
-        if not no_diag:
-            if diag_dir:
-                effective_diag_dir = Path(diag_dir).expanduser()
-            else:
-                project_root = Path(str(robot_entry.get("scene_project") or workspace_dir))
-                effective_diag_dir = project_root / ".diag" / "runs"
-
-        loaded_restore_state: dict[str, Any] | None = None
-        if restore_state_json:
-            from robot_action_composer.task_runtime.world_state import load_world_state
-
-            loaded_restore_state = load_world_state(restore_state_json)
-
         assert active_backend is not None
+        from robot_action_composer.record import cinema
+
+        if record_video or cinema_take_dir or os.environ.get("CINEMA_TAKE_DIR", "").strip():
+            camera_script = cinema.find_camera_script(task_entry)
+            if camera_script is None:
+                print(f"[Cinema] no {task_key}.camera.yaml beside the task YAML; recording without a script")
+            take_dir = (
+                Path(cinema_take_dir).expanduser().resolve()
+                if cinema_take_dir
+                else cinema.default_take_dir(task_key)
+            )
+            is_motrix = isinstance(active_backend, MotrixSocketBackend)
+            cinema.activate(
+                cinema.CinemaTake(
+                    backend="motrix" if is_motrix else "isaac",
+                    take_dir=take_dir,
+                    task_key=task_key,
+                    scene=str(scene or ""),
+                    robot_key=robot_key,
+                    camera_script=camera_script,
+                    base_link_prim=str(getattr(robot_entry["robot_cfg"], "base_link_entity_path", "") or ""),
+                    motrix_socket=active_backend.socket_path if is_motrix else None,
+                    sdg_socket=(
+                        cinema.sdg_socket_path(managed_isaac.ready_file)
+                        if managed_isaac is not None
+                        else None
+                    ),
+                )
+            )
+            print(f"[Cinema] Pass 1 armed -> {take_dir} (starts on the first block)")
         with use_sim_backend(active_backend):
             if execution_chain_segments:
                 for run_idx in range(num_runs):
@@ -2160,8 +2103,8 @@ def run_motion_generation(
                         print(t("motion.chain_connected"))
                         prev_chain_task_key: str | None = None
                         grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
-                        chain_cinema: Any | None = None
                         for seg_idx, seg in enumerate(execution_chain_segments):
+                            cinema.set_segment(seg_idx)
                             tk = seg["task_key"]
                             task_entry_seg = robot_entry["tasks"][tk]
                             use_stamped_seg = task_entry_seg.get("use_stamped", True)
@@ -2189,13 +2132,6 @@ def run_motion_generation(
                                 scene=scene_name,
                                 allowed=allowed,
                             )
-                            if seg_idx == 0:
-                                chain_cinema = _start_cinema_if_enabled(
-                                    runtime_for_cinema=runtime,
-                                    task_key_for_cinema=task_key or tk,
-                                    scene_for_cinema=scene_name,
-                                    task_entry_for_cinema=task_entry or task_entry_seg,
-                                )
                             print(format_merged_queue_summary(scene_name, runtime))
                             should_reset_env = reset_env and (seg_idx == 0)
                             print(
@@ -2221,29 +2157,6 @@ def run_motion_generation(
                                         scene=scene_name,
                                     )
                                 )
-                            seg_judge = resolve_task_judge_spec(task_entry_seg, scene=scene_name)
-                            seg_kw: dict[str, Any] = {}
-                            if seg_judge.enabled:
-                                seg_kw["judge_spec"] = seg_judge
-                                if effective_diag_dir is not None:
-                                    seg_kw["diag_dir"] = effective_diag_dir
-                                if env_scene_path is not None:
-                                    seg_kw["scene_usd"] = env_scene_path
-                            if loaded_restore_state is not None and seg_idx == 0:
-                                seg_kw["restore_state"] = loaded_restore_state
-                                seg_kw["perturb_xy_m"] = float(perturb_xy_m)
-                                seg_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
-                                if perturb_seed is not None:
-                                    seg_kw["perturb_seed"] = int(perturb_seed) + run_idx
-                            if save_state_json and seg_idx == len(execution_chain_segments) - 1:
-                                seg_kw["save_state_path"] = save_state_json
-                            if chain_cinema is not None:
-                                seg_kw["pre_block_hook"] = chain_cinema.pre_block_hook
-                                seg_kw["post_block_hook"] = chain_cinema.post_block_hook
-                            same_task_as_next_in_chain = (
-                                seg_idx + 1 < len(execution_chain_segments)
-                                and execution_chain_segments[seg_idx + 1]["task_key"] == tk
-                            )
                             run_task_queue_on_connected_interface(
                                 interface=interface,
                                 sim_time=sim_time,
@@ -2253,222 +2166,141 @@ def run_motion_generation(
                                 reset_env=should_reset_env,
                                 use_stamped=use_stamped_seg,
                                 consecutive_same_task_in_chain=consecutive_same_task_in_chain,
-                                segment=SegmentContext(
-                                    index=seg_idx,
-                                    total=len(execution_chain_segments),
-                                    same_task_as_prev=consecutive_same_task_in_chain,
-                                    same_task_as_next=same_task_as_next_in_chain,
-                                    mode="chain",
-                                ),
                                 task_key=tk,
                                 scene=scene_name,
                                 object_resolution=object_resolution,
                                 grasp_offset_cache=grasp_offset_cache,
-                                **seg_kw,
                             )
                             prev_chain_task_key = tk
                     finally:
-                        # Let async judges finish their observation windows while the take is still recording.
-                        wait_background_judge_finalizers()
-                        if chain_cinema is not None:
-                            chain_cinema.stop()
                         sim_time.shutdown()
                         if connected:
                             interface.disconnect()
                             print(t("motion.robot_disconnected"))
-            else:
-                assert task_entry is not None
-                scene_presets = task_entry["scene_presets"]
-                use_stamped = task_entry.get("use_stamped", True)
-                if _is_stream_task(task_entry):
-                    from robot_action_composer.task_runtime.stream import run_stream_task
+                return
 
-                    run_stream_task(
-                        robot_cfg=robot_entry["robot_cfg"],
-                        task_entry=task_entry,
-                        scene=scene,
-                        allowed=allowed,
-                        reset_env=reset_env,
-                        use_stamped=use_stamped,
-                        task_key=task_key,
+            assert task_entry is not None
+            scene_presets = task_entry["scene_presets"]
+            use_stamped = task_entry.get("use_stamped", True)
+            if _is_stream_task(task_entry):
+                from robot_action_composer.task_runtime.stream import run_stream_task
+
+                run_stream_task(
+                    robot_cfg=robot_entry["robot_cfg"],
+                    task_entry=task_entry,
+                    scene=scene,
+                    allowed=allowed,
+                    reset_env=reset_env,
+                    use_stamped=use_stamped,
+                    task_key=task_key,
+                    robot_key=robot_key,
+                    max_jobs_override=effective_max_jobs,
+                )
+                return
+
+            scenes_to_run = list(scene_presets.keys()) if scene == "__all__" else [scene]
+
+            run_all_scenes = len(scenes_to_run) > 1
+            for run_idx in range(num_runs):
+                object_resolution = None
+                if record_object_resolution_json:
+                    record_json_path = object_resolution_json or _default_object_resolution_json_output(
+                        workspace_dir=workspace_dir,
+                        robot_entry=robot_entry,
                         robot_key=robot_key,
-                        max_jobs_override=effective_max_jobs,
+                        task_key=task_key,
+                        scene=scenes_to_run[0] if not run_all_scenes else "__all__",
+                        run_idx=run_idx,
                     )
-                else:
-                    scenes_to_run = list(scene_presets.keys()) if scene == "__all__" else [scene]
+                    object_resolution = build_object_resolution_session(
+                        mode="live",
+                        record_json_path=str(record_json_path),
+                    )
+                    print(t("motion.sim_recording", path=record_json_path))
 
-                    run_all_scenes = len(scenes_to_run) > 1
-                    for run_idx in range(num_runs):
-                        object_resolution = None
-                        if record_object_resolution_json:
-                            record_json_path = object_resolution_json or _default_object_resolution_json_output(
-                                workspace_dir=workspace_dir,
-                                robot_entry=robot_entry,
-                                robot_key=robot_key,
-                                task_key=task_key,
-                                scene=scenes_to_run[0] if not run_all_scenes else "__all__",
-                                run_idx=run_idx,
-                            )
-                            object_resolution = build_object_resolution_session(
-                                mode="live",
-                                record_json_path=str(record_json_path),
-                            )
-                            print(t("motion.sim_recording", path=record_json_path))
-
-                        if run_all_scenes:
-                            interface = build_ros2_interface_from_robot_cfg(robot_entry["robot_cfg"])
-                            sim_time = SimTimeHelper()
-                            connected = False
-                            batch_cinema: Any | None = None
-                            try:
-                                interface.connect()
-                                connected = True
-                                print(t("motion.all_scenes_connected"))
-                                grasp_offset_cache = {}
-                                for scene_idx, scene_name in enumerate(scenes_to_run):
-                                    runtime, merged_queue = _build_runtime_for_scene(
-                                        task_entry=task_entry, scene=scene_name, allowed=allowed
-                                    )
-                                    if scene_idx == 0:
-                                        batch_cinema = _start_cinema_if_enabled(
-                                            runtime_for_cinema=runtime,
-                                            task_key_for_cinema=task_key,
-                                            scene_for_cinema="all",
-                                            task_entry_for_cinema=task_entry,
-                                        )
-                                    print(format_merged_queue_summary(scene_name, runtime))
-                                    should_reset_env = reset_env and (scene_idx == 0)
-                                    not_first_scene_in_batch = scene_idx > 0
-                                    print(
-                                        _section_header(
-                                            t(
-                                                "motion.all_scenes_header",
-                                                run=run_idx + 1,
-                                                total=num_runs,
-                                                index=scene_idx + 1,
-                                                total_scenes=len(scenes_to_run),
-                                                scene=scene_name,
-                                            )
-                                        )
-                                    )
-                                    if scene_idx > 0 and reset_env:
-                                        print(t("motion.all_scenes_skip_reset"))
-                                    if not_first_scene_in_batch:
-                                        print(t("motion.all_scenes_skip_blocks"))
-                                    seg_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
-                                    seg_kw: dict[str, Any] = {}
-                                    if seg_judge.enabled:
-                                        seg_kw["judge_spec"] = seg_judge
-                                        if effective_diag_dir is not None:
-                                            seg_kw["diag_dir"] = effective_diag_dir
-                                        if env_scene_path is not None:
-                                            seg_kw["scene_usd"] = env_scene_path
-                                    if loaded_restore_state is not None and scene_idx == 0:
-                                        seg_kw["restore_state"] = loaded_restore_state
-                                        seg_kw["perturb_xy_m"] = float(perturb_xy_m)
-                                        seg_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
-                                        if perturb_seed is not None:
-                                            seg_kw["perturb_seed"] = int(perturb_seed) + run_idx
-                                    if save_state_json and scene_idx == len(scenes_to_run) - 1:
-                                        seg_kw["save_state_path"] = save_state_json
-                                    if batch_cinema is not None:
-                                        seg_kw["pre_block_hook"] = batch_cinema.pre_block_hook
-                                        seg_kw["post_block_hook"] = batch_cinema.post_block_hook
-                                    run_task_queue_on_connected_interface(
-                                        interface=interface,
-                                        sim_time=sim_time,
-                                        robot_cfg=robot_entry["robot_cfg"],
-                                        runtime=runtime,
-                                        blocks=merged_queue,
-                                        reset_env=should_reset_env,
-                                        use_stamped=use_stamped,
-                                        not_first_scene_in_batch=not_first_scene_in_batch,
-                                        segment=SegmentContext(
-                                            index=scene_idx,
-                                            total=len(scenes_to_run),
-                                            same_task_as_prev=(scene_idx > 0),
-                                            same_task_as_next=(scene_idx + 1 < len(scenes_to_run)),
-                                            mode="batch",
-                                        ),
-                                        task_key=task_key,
-                                        scene=scene_name,
-                                        object_resolution=object_resolution,
-                                        grasp_offset_cache=grasp_offset_cache,
-                                        **seg_kw,
-                                    )
-                            finally:
-                                wait_background_judge_finalizers()
-                                if batch_cinema is not None:
-                                    batch_cinema.stop()
-                                sim_time.shutdown()
-                                if connected:
-                                    interface.disconnect()
-                                    print(t("motion.robot_disconnected"))
-                        else:
-                            scene_name = scenes_to_run[0]
+                if run_all_scenes:
+                    interface = build_ros2_interface_from_robot_cfg(robot_entry["robot_cfg"])
+                    sim_time = SimTimeHelper()
+                    connected = False
+                    try:
+                        interface.connect()
+                        connected = True
+                        print(t("motion.all_scenes_connected"))
+                        grasp_offset_cache = {}
+                        for scene_idx, scene_name in enumerate(scenes_to_run):
                             runtime, merged_queue = _build_runtime_for_scene(
                                 task_entry=task_entry, scene=scene_name, allowed=allowed
                             )
                             print(format_merged_queue_summary(scene_name, runtime))
+                            should_reset_env = reset_env and (scene_idx == 0)
+                            not_first_scene_in_batch = scene_idx > 0
                             print(
                                 _section_header(
                                     t(
-                                        "motion.single_scene_header",
+                                        "motion.all_scenes_header",
                                         run=run_idx + 1,
                                         total=num_runs,
+                                        index=scene_idx + 1,
+                                        total_scenes=len(scenes_to_run),
                                         scene=scene_name,
                                     )
                                 )
                             )
-                            single_judge = resolve_task_judge_spec(task_entry, scene=scene_name)
-                            single_kw: dict[str, Any] = {}
-                            if single_judge.enabled:
-                                single_kw["judge_spec"] = single_judge
-                                if effective_diag_dir is not None:
-                                    single_kw["diag_dir"] = effective_diag_dir
-                                if env_scene_path is not None:
-                                    single_kw["scene_usd"] = env_scene_path
-                            if loaded_restore_state is not None:
-                                single_kw["restore_state"] = loaded_restore_state
-                                single_kw["perturb_xy_m"] = float(perturb_xy_m)
-                                single_kw["perturb_yaw_deg"] = float(perturb_yaw_deg)
-                                if perturb_seed is not None:
-                                    single_kw["perturb_seed"] = int(perturb_seed) + run_idx
-                            if save_state_json:
-                                single_kw["save_state_path"] = save_state_json
-                            single_cinema = _start_cinema_if_enabled(
-                                runtime_for_cinema=runtime,
-                                task_key_for_cinema=task_key,
-                                scene_for_cinema=scene_name,
-                                task_entry_for_cinema=task_entry,
+                            if scene_idx > 0 and reset_env:
+                                print(t("motion.all_scenes_skip_reset"))
+                            if not_first_scene_in_batch:
+                                print(t("motion.all_scenes_skip_blocks"))
+                            run_task_queue_on_connected_interface(
+                                interface=interface,
+                                sim_time=sim_time,
+                                robot_cfg=robot_entry["robot_cfg"],
+                                runtime=runtime,
+                                blocks=merged_queue,
+                                reset_env=should_reset_env,
+                                use_stamped=use_stamped,
+                                not_first_scene_in_batch=not_first_scene_in_batch,
+                                task_key=task_key,
+                                scene=scene_name,
+                                object_resolution=object_resolution,
+                                grasp_offset_cache=grasp_offset_cache,
                             )
-                            if single_cinema is not None:
-                                single_kw["pre_block_hook"] = single_cinema.pre_block_hook
-                                single_kw["post_block_hook"] = single_cinema.post_block_hook
-                            try:
-                                run_task_queue(
-                                    robot_cfg=robot_entry["robot_cfg"],
-                                    runtime=runtime,
-                                    blocks=merged_queue,
-                                    reset_env=reset_env,
-                                    use_stamped=use_stamped,
-                                    task_key=task_key,
-                                    scene=scene_name,
-                                    object_resolution=object_resolution,
-                                    **single_kw,
-                                )
-                            finally:
-                                if single_cinema is not None:
-                                    single_cinema.stop()
-    except BaseException:
-        run_failed = True
-        raise
+                    finally:
+                        sim_time.shutdown()
+                        if connected:
+                            interface.disconnect()
+                            print(t("motion.robot_disconnected"))
+                else:
+                    scene_name = scenes_to_run[0]
+                    runtime, merged_queue = _build_runtime_for_scene(
+                        task_entry=task_entry, scene=scene_name, allowed=allowed
+                    )
+                    print(format_merged_queue_summary(scene_name, runtime))
+                    print(
+                        _section_header(
+                            t(
+                                "motion.single_scene_header",
+                                run=run_idx + 1,
+                                total=num_runs,
+                                scene=scene_name,
+                            )
+                        )
+                    )
+                    run_task_queue(
+                        robot_cfg=robot_entry["robot_cfg"],
+                        runtime=runtime,
+                        blocks=merged_queue,
+                        reset_env=reset_env,
+                        use_stamped=use_stamped,
+                        task_key=task_key,
+                        scene=scene_name,
+                        object_resolution=object_resolution,
+                    )
     finally:
-        for sess in cinema_sessions:
-            try:
-                sess.stop()
-            except Exception as exc:  # noqa: BLE001
-                print(f"[Cinema] WARN stop during cleanup failed: {exc}", flush=True)
+        from robot_action_composer.record import cinema
+
+        if viewer is not None:
+            viewer.close()
+        cinema.stop_active()
         if isinstance(active_backend, IsaacSimBackend):
             active_backend.close()
         if managed_motrix is not None:
@@ -2482,22 +2314,6 @@ def run_motion_generation(
                 managed_motrix.close()
         if managed_isaac is not None:
             managed_isaac.close()
-        if cinema_sessions and run_failed:
-            import shlex
-
-            for sess in cinema_sessions:
-                if getattr(sess, "pass1_result", None) and sess.pass1_result.get("ok"):
-                    try:
-                        pretty = " ".join(shlex.quote(c) for c in sess.build_render_command())
-                        print(f"[Cinema] Pass 1 take preserved despite task error; render with:\n  {pretty}", flush=True)
-                    except Exception:  # noqa: BLE001
-                        pass
-
-    if cinema_sessions and not run_failed:
-        for sess in cinema_sessions:
-            rc = sess.render_offline()
-            if rc != 0:
-                raise SystemExit(f"[Cinema] Pass 2 offline render failed (exit code {rc})")
 
 
 def resolve_workspace_dir(path: Path | None) -> Path:
@@ -2638,6 +2454,20 @@ def _parse_args() -> argparse.Namespace:
         help="Simulation backend: auto-detect from ROS/socket, or attach/launch motrix, isaac (PhysX), or isaac-newton (interactive prompt if omitted)",
     )
     parser.add_argument(
+        "--render",
+        type=str,
+        default=None,
+        choices=_RENDER_MODES,
+        help="Renderer combined with any --sim backend: native (the backend's own) or ovrtx "
+        "(backend runs headless physics, an external OVRTX window renders; --sim <backend>-ovrtx is shorthand)",
+    )
+    parser.add_argument(
+        "--render-args",
+        type=str,
+        default=None,
+        help='Extra OVRTX viewer options, e.g. --render-args="--width 1600 --height 900 --fps 30"',
+    )
+    parser.add_argument(
         "--motrix-socket",
         type=str,
         default=None,
@@ -2663,180 +2493,18 @@ def _parse_args() -> argparse.Namespace:
         help="Override stream.policy.max_jobs for streaming tasks (0 = unlimited)",
     )
     parser.add_argument(
-        "--runs",
-        type=int,
-        default=None,
-        help="Number of runs in non-interactive CLI mode (default: 1)",
-    )
-    parser.add_argument(
-        "--diag-dir",
-        type=str,
-        default=None,
-        help="Directory for automatic judge diagnostic report.json output (default: <project>/.diag/runs)",
-    )
-    parser.add_argument(
-        "--no-diag",
-        action="store_true",
-        default=False,
-        help="Disable automatic judge diagnostic report.json output",
-    )
-    parser.add_argument(
-        "--judge-mode",
-        dest="judge_mode",
-        choices=("async", "blocking", "off"),
-        default=None,
-        help="Override task judge mode: async (non-blocking observer, default), blocking (legacy settle wait), off",
-    )
-    parser.add_argument(
-        "--no-judge",
-        dest="no_judge",
-        action="store_true",
-        default=False,
-        help="Disable the task judge entirely (same as --judge-mode off)",
-    )
-    parser.add_argument(
-        "--restore-state",
-        dest="restore_state",
-        type=str,
-        default=None,
-        help="Teleport scene objects from a rac.world_state.v1 JSON (e.g. from motion-preflight --emit-states)",
-    )
-    parser.add_argument(
-        "--save-state",
-        dest="save_state",
-        type=str,
-        default=None,
-        help="Save live object poses + robot base to a rac.world_state.v1 JSON at the end of execution",
-    )
-    parser.add_argument(
-        "--perturb-xy",
-        dest="perturb_xy",
-        type=float,
-        default=0.0,
-        help="Random uniform XY perturbation (m) applied to restored bodies per run (default: 0.0)",
-    )
-    parser.add_argument(
-        "--perturb-yaw",
-        dest="perturb_yaw",
-        type=float,
-        default=0.0,
-        help="Random uniform yaw perturbation (deg) applied to restored bodies per run (default: 0.0)",
-    )
-    parser.add_argument(
-        "--perturb-seed",
-        dest="perturb_seed",
-        type=int,
-        default=None,
-        help="Optional RNG seed for reproducible --perturb-xy/--perturb-yaw stress tests",
-    )
-    parser.add_argument(
         "--record-video",
-        dest="record_video",
-        nargs="?",
-        const="__AUTO__",
-        default=None,
-        help="Record cinematography demo video (optional MP4 or directory path; default under <project>/.diag/cinema/)",
-    )
-    parser.add_argument(
-        "--cinema-mode",
-        dest="cinema_mode",
-        type=str,
-        default="two-stage",
-        choices=("two-stage", "record-only", "live"),
-        help="Cinematography mode: two-stage (Pass 1 pose capture + Pass 2 offline RTX/PT render), record-only, or live",
-    )
-    parser.add_argument(
-        "--camera-script",
-        dest="camera_script",
-        type=str,
-        default=None,
-        help="Optional declarative cinematography YAML (defaults to task inline cinematography or <task>.camera.yaml)",
-    )
-    parser.add_argument(
-        "--cinema-quality",
-        dest="cinema_quality",
-        type=str,
-        default=None,
-        choices=("fast", "hd", "balanced", "high", "ultra"),
-        help="Pass 2 render quality preset: fast (RTPT DLSS), hd (RTPT native DLAA), balanced (PT 8spp), high (PT 16spp), ultra (PT 32spp)",
-    )
-    parser.add_argument(
-        "--cinema-rendermode",
-        dest="cinema_rendermode",
-        type=str,
-        default=None,
-        choices=("RealTimePathTracing", "RaytracedLighting", "PathTracing"),
-        help="Override Pass 2 RTX render mode",
-    )
-    parser.add_argument(
-        "--cinema-subframes",
-        dest="cinema_subframes",
-        type=int,
-        default=None,
-        help="Override Pass 2 rt_subframes per rendered frame",
-    )
-    parser.add_argument(
-        "--cinema-fps",
-        dest="cinema_fps",
-        type=int,
-        default=None,
-        help="Constant simulation-time video FPS (default: camera script fps or 30)",
-    )
-    parser.add_argument(
-        "--cinema-res",
-        dest="cinema_res",
-        type=str,
-        default=None,
-        help="Output video resolution WxH (e.g. 1280x720 or 1920x1080)",
+        action="store_true",
+        default=False,
+        help="Record a Pass 1 cinema take (stage_track.npz + cues.json) for cinema_render.sh; "
+        "uses <task>.camera.yaml beside the task YAML",
     )
     parser.add_argument(
         "--cinema-take-dir",
-        dest="cinema_take_dir",
         type=str,
         default=None,
-        help="Explicit directory to store Pass 1 stage_track.npz & cues.json",
-    )
-    parser.add_argument(
-        "--cinema-no-pip",
-        dest="cinema_no_pip",
-        action="store_true",
-        default=False,
-        help="Disable Picture-in-Picture robot view overlay during Pass 2 render",
-    )
-    parser.add_argument(
-        "--cinema-no-subtitles",
-        dest="cinema_no_subtitles",
-        action="store_true",
-        default=False,
-        help="Disable stage title & simulation-time HUD during Pass 2 render",
-    )
-    parser.add_argument(
-        "--cinema-no-post",
-        dest="cinema_no_post",
-        action="store_true",
-        default=False,
-        help="Disable cinematic optical post-processing (DoF/Bloom/Vignette) during Pass 2 render",
-    )
-    parser.add_argument(
-        "--cinema-variant",
-        dest="cinema_variants",
-        action="append",
-        default=None,
-        help="Override USD variant in Pass 2: /Prim/Path:VariantSet=Selection (repeatable, e.g. /World/scene:background=warehouse)",
-    )
-    parser.add_argument(
-        "--cinema-preview-keyframes",
-        dest="cinema_preview_keyframes",
-        action="store_true",
-        default=False,
-        help="In Pass 2, render 1 keyframe PNG per shot + contact_sheet.png instead of full MP4",
-    )
-    parser.add_argument(
-        "--cinema-socket",
-        dest="cinema_socket",
-        type=str,
-        default=None,
-        help="Override fasim.replicator.sdg Unix socket path (capture.sock)",
+        help="Pass 1 take directory (implies --record-video; default $CINEMA_TAKE_DIR or "
+        "~/fasim_data/cinema_takes/<stamp>_<task>)",
     )
     parser.add_argument(
         "-v",
@@ -2848,43 +2516,26 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _interrupt_on_signal(signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
 def main() -> None:
     from robot_action_composer.discovery.workspace_layout import WorkspaceLayoutError
     from robot_action_composer.grasp_generation.preflight import warn_motion_environment
     from robot_action_composer.task_runtime.log_utils import set_verbose
 
+    # kill / closed terminal must unwind through run_motion_generation's finally
+    # so managed fasim-motrix / Isaac and their children are stopped.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _interrupt_on_signal)
     warn_motion_environment()
     args = _parse_args()
     if getattr(args, "verbose", False):
         set_verbose(True)
-    judge_mode = "off" if getattr(args, "no_judge", False) else getattr(args, "judge_mode", None)
-    if judge_mode:
-        import os
-
-        os.environ["RAC_JUDGE_MODE"] = str(judge_mode)
-        print(f"[Judge] mode override: {judge_mode}")
     workspace_dir = resolve_workspace_dir(Path(args.workspace) if args.workspace else None)
     json_path = (
         Path(args.object_resolution_json).expanduser() if args.object_resolution_json else None
-    )
-    from robot_action_composer.task_runtime.cinematography import CinemaOptions
-
-    cinema_options = CinemaOptions.from_cli(
-        record_video=args.record_video,
-        cinema_mode=args.cinema_mode,
-        camera_script=args.camera_script,
-        cinema_quality=args.cinema_quality,
-        cinema_rendermode=args.cinema_rendermode,
-        cinema_subframes=args.cinema_subframes,
-        cinema_fps=args.cinema_fps,
-        cinema_res=args.cinema_res,
-        cinema_take_dir=args.cinema_take_dir,
-        cinema_no_pip=args.cinema_no_pip,
-        cinema_no_subtitles=args.cinema_no_subtitles,
-        cinema_no_post=args.cinema_no_post,
-        cinema_variants=args.cinema_variants,
-        cinema_preview_keyframes=args.cinema_preview_keyframes,
-        cinema_socket=args.cinema_socket,
     )
     try:
         run_motion_generation(
@@ -2905,15 +2556,10 @@ def main() -> None:
             max_jobs=args.max_jobs,
             keep_sim=args.keep_sim,
             isaac_physics=args.isaac_physics,
-            diag_dir=args.diag_dir,
-            no_diag=args.no_diag,
-            restore_state_json=args.restore_state,
-            save_state_json=args.save_state,
-            perturb_xy_m=args.perturb_xy,
-            perturb_yaw_deg=args.perturb_yaw,
-            perturb_seed=args.perturb_seed,
-            runs=args.runs,
-            cinema_options=cinema_options,
+            render=args.render,
+            render_args=args.render_args,
+            record_video=args.record_video,
+            cinema_take_dir=args.cinema_take_dir,
         )
     except WorkspaceLayoutError as exc:
         raise SystemExit(f"[workspace] {exc}") from None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import math
 from typing import Any, Literal
 
 from robot_action_composer.sim_backend.base import QuatXyzw, Vec3
@@ -27,6 +28,9 @@ class ItemPoolSpec:
     item_height: float = 0.23
     upright_cos_min: float = 0.85
     settled_speed_max: float = 0.05
+    # 合并进每个发现物体 objects 注册表条目的额外字段（如 ``height`` / ``stack_pitch``），
+    # 让没有 ``.meta/objects/<item>.yaml`` 的箱子也能被 ``place_on_pallet`` / ``groove_pick`` 读到箱高与层间距。
+    object_defaults: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,9 @@ class PalletZoneSpec:
     replenish_layers: int = 1
     slot_order: tuple[tuple[int, int], ...] | None = None
     grid_margin_m: float = 0.12
+    # source 专用：只允许从这些 ``[col, row]`` 格取箱（默认 ``None`` = 全部格）。
+    # 用于机器人够不到的格（如只能从 +Y 面取货时，远侧一排）。设置后 WorldFlow 的补货余量也只统计这些格。
+    pick_slots: tuple[tuple[int, int], ...] | None = None
 
     @property
     def layout_str(self) -> str:
@@ -78,6 +85,12 @@ class RoutingPolicySpec:
     max_idle_s: float | None = None
     park_pose_world: Vec3 | None = None
     failed_item_cooldown_jobs: int = 3
+    # ``"asc"``: within a layer/row take columns low -> high. ``"right_first"``: take columns in the order
+    # that keeps the robot's right arm on the free side (+y approach: col asc, -y approach: col desc),
+    # so a lateral pull is always right-arm-first.
+    pick_col_order: str = "asc"
+    # If set (``"left"`` / ``"right"``), jobs that need a lateral pull with a different first arm are skipped.
+    lateral_first_arm: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +103,22 @@ class WorldFlowSpec:
     parking_cols: int = 4
     replenish_jitter_xy: float = 0.0
     settle_seconds: float = 0.15
+
+
+PARKING_SLOT_TOL_M = 0.35
+
+
+def parking_slot_index(wf: WorldFlowSpec, pos: Vec3) -> int | None:
+    """Parking grid index (``row * cols + col``) of the cell within ``PARKING_SLOT_TOL_M`` of ``pos``."""
+    ox, oy, _oz = wf.parking_origin
+    sx, sy = wf.parking_spacing
+    col = int(round((float(pos[0]) - ox) / max(sx, 1e-4)))
+    row = int(round((float(pos[1]) - oy) / max(sy, 1e-4)))
+    if not (0 <= col < wf.parking_cols and row >= 0):
+        return None
+    if math.hypot(float(pos[0]) - (ox + col * sx), float(pos[1]) - (oy + row * sy)) > PARKING_SLOT_TOL_M:
+        return None
+    return row * wf.parking_cols + col
 
 
 @dataclass(frozen=True)
@@ -158,6 +187,8 @@ class StreamConfig:
     world_flow: WorldFlowSpec
     judge: JudgePolicySpec = field(default_factory=JudgePolicySpec)
     robot_postures: dict[str, RobotPosturesSpec] = field(default_factory=dict)
+    # ``{binding_name: {str(binding_value): {extra_binding: value, ...}}}``; merged into every job's bindings.
+    binding_variants: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -204,6 +235,14 @@ class PalletOccupancy:
     @property
     def count(self) -> int:
         return sum(len(v) for v in self.stacks.values())
+
+    @property
+    def active_count(self) -> int:
+        """Items in the slots the robot can actually pick from (all slots when ``pick_slots`` is unset)."""
+        slots = self.geometry.zone.pick_slots
+        if slots is None:
+            return self.count
+        return sum(len(self.stacks.get(slot) or []) for slot in slots)
 
     def top_items(self) -> list[ItemState]:
         tops: list[ItemState] = []
@@ -324,6 +363,7 @@ def _parse_zone(raw: Mapping[str, Any], *, role: Literal["source", "sink"]) -> P
         replenish_layers=int(raw.get("replenish_layers", 1)),
         slot_order=_parse_slot_order(raw.get("slot_order"), layout),
         grid_margin_m=float(raw.get("grid_margin_m", 0.12)),
+        pick_slots=_parse_slot_order(raw.get("pick_slots"), layout),
     )
 
 
@@ -408,6 +448,40 @@ def _parse_robot_postures_entry(raw: Mapping[str, Any], *, robot_key: str) -> Ro
     )
 
 
+def _parse_pick_col_order(raw: Any) -> str:
+    val = str(raw or "asc").strip().lower()
+    if val not in ("asc", "right_first"):
+        raise ValueError(f"stream.policy.pick_col_order must be 'asc' or 'right_first', got {raw!r}")
+    return val
+
+
+def _parse_lateral_first_arm(raw: Any) -> str | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    val = str(raw).strip().lower()
+    if val not in ("left", "right"):
+        raise ValueError(f"stream.policy.lateral_first_arm must be 'left' or 'right', got {raw!r}")
+    return val
+
+
+def _parse_binding_variants(raw: Any) -> dict[str, dict[str, dict[str, Any]]]:
+    """``stream.binding_variants``: extra template bindings chosen by an existing binding's value."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("stream.binding_variants must be a mapping")
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for name, table in raw.items():
+        if not isinstance(table, Mapping):
+            raise ValueError(f"stream.binding_variants.{name} must be a mapping of value -> bindings")
+        out[str(name)] = {}
+        for value, extra in table.items():
+            if not isinstance(extra, Mapping):
+                raise ValueError(f"stream.binding_variants.{name}.{value} must be a mapping")
+            out[str(name)][str(value)] = dict(extra)
+    return out
+
+
 def parse_stream_config(
     task_entry: Mapping[str, Any],
     *,
@@ -433,6 +507,9 @@ def parse_stream_config(
     explicit_items = tuple(dict(x) for x in explicit_raw if isinstance(x, Mapping))
     grasps_raw = raw_items.get("grasps") or {}
     cat_raw = raw_items.get("category_rules") or {}
+    defaults_raw = raw_items.get("object_defaults") or {}
+    if not isinstance(defaults_raw, Mapping):
+        raise ValueError("stream.items.object_defaults must be a mapping")
     items = ItemPoolSpec(
         prim_prefix=str(raw_items.get("prim_prefix") or "").strip(),
         explicit_items=explicit_items,
@@ -442,6 +519,7 @@ def parse_stream_config(
         item_height=float(raw_items.get("item_height", 0.23)),
         upright_cos_min=float(raw_items.get("upright_cos_min", 0.85)),
         settled_speed_max=float(raw_items.get("settled_speed_max", 0.05)),
+        object_defaults={str(k): v for k, v in defaults_raw.items()},
     )
     if not items.prim_prefix and not items.explicit_items:
         raise ValueError("stream.items requires 'prim_prefix' or 'explicit_items'")
@@ -487,6 +565,8 @@ def parse_stream_config(
         max_idle_s=max_idle_s,
         park_pose_world=park_pose,
         failed_item_cooldown_jobs=max(0, int(raw_policy.get("failed_item_cooldown_jobs", 3))),
+        pick_col_order=_parse_pick_col_order(raw_policy.get("pick_col_order")),
+        lateral_first_arm=_parse_lateral_first_arm(raw_policy.get("lateral_first_arm")),
     )
 
     raw_wf = merged.get("world_flow") or {}
@@ -553,4 +633,5 @@ def parse_stream_config(
         world_flow=world_flow,
         judge=judge,
         robot_postures=robot_postures,
+        binding_variants=_parse_binding_variants(merged.get("binding_variants")),
     )

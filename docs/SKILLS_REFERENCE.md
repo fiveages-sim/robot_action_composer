@@ -268,6 +268,17 @@ https://github.com/user-attachments/assets/3ae2fb74-8933-49fc-972e-f9ab8237a53b
 
 ---
 
+### 1.7 沟槽抓取与箱体 prim 对齐
+
+运行任务通过 USD Xform prim 与末端 `grasp_center` prim 实时读取位置，不加载几何 profile 文件。Isaac Sim 和 Motrix 均通过 scene backend 读取 world-space prim pose。
+
+- `single_arm.groove.pick` 先张爪并等待张开，再从当前位置规划到预备点、接近箱体 G 点并完成闭合。闭合后记录 G 点到 `grasp_center` 的误差。`close: false` 时只入槽、不闭爪，夹爪保持张开。
+- `single_arm.groove.lift_pull` 接受 `lift_position_delta` 与 `pull_position_delta` 两个参数，先抬后拉，并记录箱体 G 点的实际位移。默认只记录抬升量，不因未达到名义目标而终止。需要硬性判据时可显式设置 `min_actual_lift_mm`。前序 pick 未闭爪时，抬拉过程保持夹爪张开。
+- `dual_arm.groove_pick` 用左右两侧的 `grasp_prim_path` 与 `object_position_offset` 同步规划双手抓取。
+- 双手闭合后可执行 `dual_arm.groove_confirm_closed`。它读取两个 G 点和两个末端 `grasp_center` prim，输出各自实时对齐误差。闭合状态由前序 `robot.wait` 的夹爪反馈确认。
+
+`grasp_prim_path` 应指向箱体上的 `groove_g_posx` 或 `groove_g_negx` Xform。任务参数可用 `object_position_offset` 描述箱体系偏移。运行默认值与兼容性由 task YAML 明确配置。
+
 ## 2. 双臂技能（`dual_arm.*`）
 
 ### 2.1 搬运（carry）
@@ -420,6 +431,10 @@ https://github.com/user-attachments/assets/3464ad42-e5b1-4035-9aa3-f78b69cb3029
     - `align_position`（`[float|null, …]`）：`motion_frame_id` 下中点目标。元素为 `null` 时用「当前中点 + `position_delta`」。
     - `position_delta`（`[float,float,float]`，可选）：与 `align_position` 的 `null` 轴叠加；也可单独使用（三轴相对当前中点）。
     - `orientation_delta_rpy`（`[float,float,float]`）：在该运动系下定义的附加姿态增量（弧度）。
+    - `square_yaw`（`bool`）：双手连线绕中点转正（偏航）。
+    - `level_hands`（`bool`）：按当前两手高度差，把双手位置与姿态绕中点刚性转平（两手同高），
+      消除单手先抬造成的箱子倾斜；相对位姿不变，可在 `ARMS_COUPLED` 下用。
+      `level_hands_min_deg`（默认 0.3）以下不动，`level_hands_max_deg`（默认 10）以上只告警不动。
     - `motion_frame_id`（`str`）：对齐计算坐标系。
   - **执行控制**
     - `arm_movel_duration`（`float`）：覆盖笛卡尔段 movel 时长。
@@ -429,6 +444,59 @@ https://github.com/user-attachments/assets/3464ad42-e5b1-4035-9aa3-f78b69cb3029
     position_delta: [-0.10, 0.0, 0.20]
     motion_frame_id: base_footprint
     ```
+
+### 2.4b 放到托盘并推入（`dual_arm.place_on_pallet` / `dual_arm.slide_in` / `dual_arm.slide_in_finish`）
+
+放箱的松爪、微外张、外张、后撤都在 `dual_arm.place_on_pallet` 里做完（旧的 `release: false` +
+`dual_arm.release_unclamp` / `dual_arm.retreat_open` 已移除；用到旧参数会直接报错）。阶段名 `PlaceRel-*`，
+每段在日志里单独计时，Stream Judge 的放置观察照常工作。
+
+**普通放置**（邻格空着）：一个块即可。
+
+```yaml
+- {skill: dual_arm.place_on_pallet, id: place_on_pallet_01}
+# skill_defaults.place_on_pallet_01: {layout, slot, layer, prepare_offset, release_unclamp_half: 0.006,
+#                                     spread_half: 0.08, retreat_xyz: [-0.20, 0, 0.15], ...}
+```
+
+序列：`Prepare → TranslateClosed → ReleaseOpen（等全开）→ ReleaseUnclamp1..3（仍夹着才动）→ SpreadOpen → RetreatOpen`。
+层间距取 `stack_pitch` 参数 > 物体元数据 `stack_pitch` > 元数据 `height`（旧参数 `crate_height` 等同显式 `stack_pitch`）；
+第 0 层不需要，第 1 层起都没有则报错。
+
+**推入放置**（邻格已有箱子）：双手落稳后只松内侧手；内侧手收起后，外侧手保持抓住把箱子推进槽位。
+
+```yaml
+- {skill: dual_arm.place_on_pallet, id: place_on_pallet_01}   # 偏出格落稳，只松内侧手，外侧手继续抓住
+- {skill: dual_arm.slide_in,        id: slide_in}              # 内侧手收起，外侧手抓着推入
+```
+
+`dual_arm.slide_in`（基于实时位姿，不依赖 prim）：
+
+| 阶段 | 动作 |
+|------|------|
+| `3-InnerClearOpen` | 内侧手向外回收 `slide_in_inner_clear` 并等到该手全开；外侧手保持抓住。放置结束时内侧爪可能还卡在沟槽里，抽出后才能张开 |
+| `4-InnerRetreatOpen` | 内侧手按 `retreat_xyz` 收起，避免挡住推入（`push: base` 到此为止） |
+| `5-GraspPushMid` / `6-GraspPushEnd` | 外侧手保持抓住，推 `slide_in_offset`（手已在箱侧，行程等于偏出量） |
+| `6b-SeatLowerClosed` | 外侧手仍抓住，下移 25 mm，把还吊着的箱子落到托盘上。下移量要大于该块到位公差，否则不会真正下落 |
+| `7-ReleaseOuterOpen` / `8-OuterClearOpen` / `9-RetreatOuterOpen` | 外侧手边松爪边外退离开沟槽，再收手。原地张开会把已到位的箱子顶回去 |
+
+必填：`slide_in_arm`、`slide_in_offset`（须与 `place_on_pallet` 一致）、`spread_half`、`retreat_xyz`、`slide_in_margin`、
+`slide_in_inner_clear`、`slide_in_bumper_z_drop`；可选 `push`（`arm` 默认 | `base`）、`body_tracking`、`motion_frame_id`、`arm_movel_duration`。
+外退方向取「右→左」连线的远离对侧手方向。
+
+**底盘跟随推入**（`push: base`，重箱 / 手臂贴近机身时用）：手固定、底盘平移，手臂不再横向大幅动作。
+
+```yaml
+- {skill: dual_arm.place_on_pallet, id: place_on_pallet_01}
+- {skill: dual_arm.slide_in,        id: slide_in}                 # push: base，停在内侧手收起，外侧手仍抓住
+- {skill: nav.navigate_relative,    id: slide_in_push_by_base}    # 底盘平移，外侧手抓着把箱子带进槽位
+- {skill: dual_arm.slide_in_finish, id: slide_in_finish}
+```
+
+- `dual_arm.slide_in_finish`：外侧手边张开边沿 motion 系横向外退 `clear_dist`，离开沟槽后按 `retreat_xyz` + `bumper_z_rise` 收手。必填 `slide_in_arm` / `clear_dist` / `retreat_xyz` / `bumper_z_rise`；可选 `body_tracking` / `motion_frame_id` / `arm_movel_duration`。外退方向固定为 motion 系 ±Y（须用 `base_footprint` 一类 +Y 朝左的系）。
+- 三个块共用的几何值（`slide_in_arm` / `slide_in_offset` / `spread_half` / `retreat_xyz` / 推板下压量）建议用 YAML 锚点只写一次，
+  参考 `grasp_center_carry_yellow_04.yaml`；它们不一致时 `place_on_pallet` 与 `slide_in` 的落点会对不上。
+- `place_on_pallet` 在 `slide_in_arm` + `slide_in_offset` 给出时**不会**自己把箱子推进格；忘了接 `dual_arm.slide_in` 箱子就停在格外侧（日志有提示）。
 
 ### 2.5 双臂交接物体
 
@@ -723,6 +791,7 @@ https://github.com/user-attachments/assets/db2da0f2-961a-4607-866d-6c431db5126f
     - `settle_time`（`float`，可选）：确认后额外固定等待；接口内置约 `0.1s`，更大时补睡差额。
 - **备注**：
   - 只发 `/mode_command`，不切换 FSM；后续笛卡尔 skill 会按需自动切 OCS2。
+  - 开场的几条模式命令可合成一个块：`commands: [HEAD_GAZE, ARMS_INDEPENDENT, LEFT_ARM_ENABLE]`（按序发完再一次等确认；`LEFT_ARM_ENABLE` 须在 `ARMS_INDEPENDENT` 之后）。
   - `BODY_TRACKING` → `body_state==BODY_TRACKING`；`ARMS_COUPLED` → `bimanual_state==BIMANUAL_COUPLED`；多条合并检查（同字段以后者为准）。
   - 命令字符串需与底层控制器约定一致；接口对未知命令原样发布（无 current_state 映射则跳过等待）。
 - **YAML 示例**：
@@ -741,11 +810,32 @@ https://github.com/user-attachments/assets/db2da0f2-961a-4607-866d-6c431db5126f
       id: coupled_left_move_relative
   ```
 
+### 5.7 `robot.wait`
+
+- **效果**：只等待（仿真时间），不发任何命令。把「等多久」写进 `task_queue`，不要藏在技能内部。
+- **参数**（`seconds` 与 `until` 二选一）：
+  - `seconds`（`float`）：固定等待。
+  - `until`（`str`）：`gripper_open` / `gripper_closed`，等实时夹爪开度满足条件。需同时给 `arm`（`left` / `right` / `both`）与 `timeout`（秒）。
+  - `threshold`（`float`，可选）：开度阈值 [0,1]；默认 open≥`0.98`、closed≤`0.02`。
+  - `require_confirmed`（`bool`，默认 `false`）：`until` 超时是否抛错；默认只打 WARN。
+- **YAML 示例**：
+  ```yaml
+  task_queue:
+    - skill: gripper.set
+      id: right_close
+    - skill: robot.wait
+      id: right_close_wait
+  skill_defaults:
+    right_close:      {arm: right, command: close}
+    right_close_wait: {until: gripper_closed, arm: right, timeout: 2.0}
+  ```
+
+
 ---
 
 ## 6. 配置项放在哪一层（速查）
 
-与 § 开头「约定」一致：**默认** → `skill_defaults`；**按场景覆盖** → `scene_presets.<scene>.skill_params`；**仅本块** → `task_queue` 里该块的 `params`；**与具体技能无关、整任务共用** → `runtime_defaults`（仅 `base_link_entity_path` / `max_stage_duration` / `pose_tol_pos` / `pose_tol_ori`）。  
+与 § 开头「约定」一致：**默认** → `skill_defaults`；**按场景覆盖** → `scene_presets.<scene>.skill_params`；**仅本块** → `task_queue` 里该块的 `params`；**与具体技能无关、整任务共用** → `runtime_defaults`（仅 `base_link_entity_path` / `max_stage_duration` / `pose_tol_pos` / `pose_tol_ori` / `on_arrival_timeout`）。  
 **合并顺序、禁止项与示例**以 [`TASK_CONFIG_YAML.md`](TASK_CONFIG_YAML.md) 为准（本节不展开）。
 
 ### 6.1 笛卡尔到位判定（`runtime_defaults`）
@@ -757,6 +847,7 @@ https://github.com/user-attachments/assets/db2da0f2-961a-4607-866d-6c431db5126f
 | `max_stage_duration` | **覆盖**机器人配置里的 `arrival_timeout`，作为每段笛卡尔到位等待上限（秒） | 与 `arm_movel_duration`（轨迹规划时长）无关；慢轨迹时两者都要够大 |
 | `pose_tol_pos` | 位置容差（米），传给 `check_arrival` | 直接使用 |
 | `pose_tol_ori` | 姿态容差，语义为四元数距离 `1-\|dot\|`（无量纲，通常 `0.03`～`0.08`） | 运行时会换算成**度**再交给 handler；切勿把 `0.03` 当成 0.03° |
+| `on_arrival_timeout` | 到位等待超时后的策略：`abort`（**默认**，抛错中止任务）｜`warn`（只告警并继续） | 可写在 `runtime_defaults`，也可写在单个块的 `params` 里覆盖；用于“松爪/回中”等容许残差的块 |
 
 > 关节 skill（`joint.movej_to_config`）仍用块内自己的 `arrival_timeout`，不受 `max_stage_duration` 覆盖。
 

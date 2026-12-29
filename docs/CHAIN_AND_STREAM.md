@@ -141,6 +141,7 @@ flowchart LR
   - `name_pattern`（默认 `"*"`）：匹配名称模式。
   - `grasps`（映射，如 `{handle_01: handle_01, handle_02: handle_02}`）：注册到所有发现物体的局部抓取点。
   - `category_rules`（映射，子串 → 类别）：按物体名称归类（如 `gray: crate_gray`）。
+  - `object_defaults`（可选 mapping）：给每个 job 的当前物体对象条目补默认字段（如 `height` / `stack_pitch`），用于没有 `.meta/objects` 条目的箱子。
   - `item_height`（默认 `0.23`）、`upright_cos_min`（默认 `0.85`）、`settled_speed_max`（默认 `0.05` m/s）。
 
 - **`stream.sources` 与 `stream.sinks`**（每表至少 1 个 zone，解析为 `PalletZoneSpec`）：
@@ -152,9 +153,14 @@ flowchart LR
   - `safety_radius_m`（默认 `1.45`）：`WorldFlow` 重置该托盘前要求的机器人最小安全距离。
   - `recycle_at_count`（sink 触发清空阈值，默认填满即 `capacity`）。
   - `replenish_below_count`（默认 `0`）与 `replenish_layers`（默认 `1`）：source 触发补货的余量阈值与补货层数。
+  - `pick_slots`（source，可选 `[col, row]` 列表）：只允许从这些格取箱（机器人只能从一侧够到时用）；余量只数这些格里的箱子（`active_count`）。
+  - 补货与清盘的顺序：若某个满盘只是因机器人太近而暂缓清空，本 tick 会先不补货，等机器人退到 `park_pose_world` 清盘后再用完整的回收池补，避免只补一半。
+
+- **`stream.binding_variants`**（可选）：`{<已有绑定名>: {<取值>: {<额外绑定>: 值}}}`，调度器按 job 的绑定取值（如 `pick_side: "-y"`）把额外绑定并入模板变量，用于“同一份 YAML 随取放面切换 profile / 朝向 / 符号”。
 
 - **`stream.policy`**（`RoutingPolicySpec`）：
   - `pick_order`：`"top_layer_first"`（默认）或 `"nearest_top_layer"`。
+  - `pick_col_order`：`"asc"`（默认）或 `"right_first"`（+Y 行列号升序、-Y 行降序，使有邻箱时总是右臂先抓）。`lateral_first_arm`（`left`/`right`，可选）：需要侧拉但首抓臂不同的候选直接跳过。
   - `routing`：`"fill_first"`（默认）、`"round_robin"` 或 `"by_category"`（配合 `category_map: {<item_category>: <sink_zone_id>}`）。
   - `max_jobs`（`null` 表示无限）、`max_consecutive_failures`（默认 `3`）、`failed_item_cooldown_jobs`（默认 `3`）。
   - `verify_placement`（默认 `true`）、`verify_tol_xy`（`0.18`）、`verify_tol_z`（`0.12`）。

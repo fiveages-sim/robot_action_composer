@@ -39,6 +39,7 @@ from robot_action_composer.task_runtime.log_utils import (
     log_sub,
     log_warn,
 )
+from robot_action_composer.record import cinema
 from robot_action_composer.task_runtime.merge.utils import reset_settle_entity_path_from_queue
 from robot_action_composer.task_runtime.registry import get_skill
 from robot_action_composer.task_runtime.config.merged import MergedQueueConfig
@@ -176,6 +177,7 @@ def _execute_block(
         )
         return
     log_block_header(runner_prefix, idx_label, block_id=spec.id, skill=spec.skill)
+    cinema.emit_cue(spec.id, spec.skill, "pre")
     if spec.start_delay_s > 0.0:
         log_detail(f"delaying {spec.start_delay_s:.3f}s before dispatch")
         ctx.sim_time.sleep(spec.start_delay_s)
@@ -190,6 +192,48 @@ def _execute_block(
         except Exception as exc:  # noqa: BLE001
             log_warn(f"pre_block_hook failed on {label}: {exc}")
     skill_fn = get_skill(spec.skill)
+    # 单块覆盖的到位容差/超时只对本块有效：skill_pick 等会把块参数写回 ctx.task_cfg.common，
+    # 不还原的话后面没写容差的块会继承（例如 groove_pick 的 pose_tol_pos 0.004 让放置后的外张判超时）。
+    _tol_before = _arrival_policy_snapshot(ctx)
+    try:
+        _run_skill_block(ctx, spec, skill_fn, label=label, post_block_hook=post_block_hook,
+                         execute_stage_kwargs=execute_stage_kwargs)
+    finally:
+        _arrival_policy_restore(ctx, _tol_before)
+    cinema.emit_cue(spec.id, spec.skill, "post")
+
+
+_ARRIVAL_POLICY_FIELDS = ("max_stage_duration", "pose_tol_pos", "pose_tol_ori", "on_arrival_timeout")
+
+
+def _arrival_policy_snapshot(ctx: Any) -> dict[str, Any] | None:
+    common = getattr(getattr(ctx, "task_cfg", None), "common", None)
+    if common is None:
+        return None
+    return {k: getattr(common, k) for k in _ARRIVAL_POLICY_FIELDS if hasattr(common, k)}
+
+
+def _arrival_policy_restore(ctx: Any, snapshot: dict[str, Any] | None) -> None:
+    if not snapshot:
+        return
+    from dataclasses import replace as _replace
+
+    task_cfg = getattr(ctx, "task_cfg", None)
+    common = getattr(task_cfg, "common", None)
+    if common is None or all(getattr(common, k, None) == v for k, v in snapshot.items()):
+        return
+    ctx.task_cfg = _replace(task_cfg, common=_replace(common, **snapshot))
+
+
+def _run_skill_block(
+    ctx: Any,
+    spec: BlockSpec,
+    skill_fn: Any,
+    *,
+    label: str,
+    post_block_hook: Callable[[Any, BlockSpec], None] | None,
+    execute_stage_kwargs: Mapping[str, Any] | None,
+) -> None:
     result = skill_fn(ctx, spec.params)
     if isinstance(result, SkillPlan):
         plan = result
@@ -231,10 +275,26 @@ def _execute_block(
                     pass
             exec_kw["pose_tol_pos"] = common.pose_tol_pos
             exec_kw["pose_tol_ori"] = common.pose_tol_ori
+            exec_kw["on_arrival_timeout"] = common.on_arrival_timeout
         if spec.params.get("max_stage_duration") is not None:
             exec_kw["arrival_timeout"] = float(spec.params["max_stage_duration"])
         if spec.params.get("pose_tol_pos") is not None:
             exec_kw["pose_tol_pos"] = float(spec.params["pose_tol_pos"])
+        if spec.params.get("on_arrival_timeout") is not None:
+            exec_kw["on_arrival_timeout"] = str(spec.params["on_arrival_timeout"])
+        required = getattr(meta, 'required_arrival', None)
+        if required is not None:
+            timeout, tolerance = required
+            exec_kw.update(arrival_timeout=timeout, pose_tol_pos=tolerance)
+            exec_kw.setdefault('on_arrival_timeout', 'abort')
+        settle = getattr(meta, 'settle_check', None)
+        if settle is not None:
+            s_win, s_tol = settle
+            exec_kw.update(settle_window=float(s_win), settle_pos_tol=float(s_tol))
+        if spec.params.get("settle_window") is not None:
+            exec_kw["settle_window"] = float(spec.params["settle_window"])
+        if spec.params.get("settle_pos_tol") is not None:
+            exec_kw["settle_pos_tol"] = float(spec.params["settle_pos_tol"])
         if execute_stage_kwargs:
             exec_kw.update(dict(execute_stage_kwargs))
         execute_stage_sequence(**exec_kw)

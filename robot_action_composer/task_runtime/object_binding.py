@@ -598,23 +598,28 @@ def resolve_prim_relative_pose(
     tip_prim_path: str,
     *,
     cache: PrimRelativePoseCache | None = None,
+    live: bool = False,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
     """Resolve tip pose in parent frame for ``ee_tip`` conversion.
 
-    Prefer live ``/get_entity_state`` (full xform + articulation). Fall back to
-    ``/get_prim_attribute`` local chain (now includes ``rotateXYZ``).
+    ``live=True`` resolves articulated transforms at their current state and
+    bypasses the static cache. Otherwise use authored USD transforms when available.
     """
     parent = normalize_prim_path(parent_prim_path)
     tip = normalize_prim_path(tip_prim_path)
     key = (parent, tip)
-    if cache is not None and key in cache:
+    if not live and cache is not None and key in cache:
         return cache[key]
     from robot_action_composer.sim_backend.base import (  # pyright: ignore[reportMissingImports]
         get_sim_backend,
     )
 
     backend = get_sim_backend()
-    rel = backend.get_prim_relative_pose(parent, tip)
+    rel = (
+        backend.get_prim_relative_pose(parent, tip, live=True)
+        if live
+        else backend.get_prim_relative_pose(parent, tip)
+    )
     if rel is not None:
         xyz = (float(rel[0][0]), float(rel[0][1]), float(rel[0][2]))
         xyzw = (float(rel[1][0]), float(rel[1][1]), float(rel[1][2]), float(rel[1][3]))
@@ -641,7 +646,7 @@ def resolve_prim_relative_pose(
                 f"[ObjectBind] ee_tip (local) xyz=({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) "
                 f"xyzw=({xyzw[0]:.6f}, {xyzw[1]:.6f}, {xyzw[2]:.6f}, {xyzw[3]:.6f})"
             )
-    if cache is not None:
+    if not live and cache is not None:
         cache[key] = (xyz, xyzw)
     return xyz, xyzw
 
@@ -670,6 +675,27 @@ def _lookup_object_entry(
     if not isinstance(entry, Mapping):
         raise TypeError(f"objects[{object_key!r}] must be a mapping")
     return dict(entry)
+
+
+def object_dimension(
+    objects: Mapping[str, Mapping[str, Any]] | None,
+    object_key: str | None,
+    field: str,
+) -> float | None:
+    """读 ``.meta/objects`` / 任务 ``objects`` 里某物体的数值字段（米），如 ``height`` / ``stack_pitch``。
+
+    物体或字段不存在返回 ``None``；存在但不是正的有限数则抛错（避免静默用坏值）。
+    """
+    entry = _lookup_object_entry(objects, object_key)
+    if entry is None or entry.get(field) is None:
+        return None
+    try:
+        value = float(entry[field])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"objects[{object_key!r}].{field} must be a number, got {entry[field]!r}") from exc
+    if not (value > 0.0) or value == float("inf"):
+        raise ValueError(f"objects[{object_key!r}].{field} must be a positive finite number, got {value}")
+    return value
 
 
 def resolve_object_prim_path(

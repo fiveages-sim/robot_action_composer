@@ -17,6 +17,8 @@ class QueueSliceCommon:
     max_stage_duration: float = 2.0
     pose_tol_pos: float = 0.025
     pose_tol_ori: float = 0.08
+    #: 笛卡尔到位超时：``abort`` 抛错中止任务；``warn`` 只告警继续。
+    on_arrival_timeout: str = "abort"
     require_orientation_reach: bool = False
     use_object_orientation: bool = False
     gripper_open: float | None = None

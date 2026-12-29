@@ -77,6 +77,10 @@ motion-generation --robot fiveages_w2 --task-key navigate_and_dex_grasp --scene 
 motion-generation --robot fiveages_w2 --task-key poc_full_demo --sim motrix
 motion-generation --robot fiveages_w2 --task-key stream_pallet_transfer --scene finite_layer --max-jobs 4 --sim motrix
 
+# 物理后端 + 独立的 OVRTX 实时渲染（先在 lerobot_ros2 执行一次 ./init.sh ovrtx）
+motion-generation --robot fiveages_w2 --task-key poc_full_demo --sim isaac --render ovrtx
+motion-generation --robot fiveages_w2 --task-key poc_full_demo --sim motrix --render ovrtx --render-args="--width 1600 --height 900"
+
 # 先拉起运控和导航
 ros2-stack launch --robot fiveages_w2 --group dex_hand
 ros2-stack status --robot fiveages_w2

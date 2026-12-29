@@ -24,8 +24,10 @@ from robot_action_composer.sim_backend.motrix_socket import (
     default_motrix_scene_socket,
     probe_motrix_socket,
 )
+from robot_action_composer.sim_backend.renderer import OvrtxViewerProcess
 
 __all__ = [
+    "OvrtxViewerProcess",
     "SimBackend",
     "get_sim_backend",
     "set_sim_backend",

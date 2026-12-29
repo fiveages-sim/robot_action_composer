@@ -181,7 +181,9 @@ class IsaacSimBackend:
         tip_prim_path: str,
         *,
         timeout: float = SERVICE_CALL_TIMEOUT,
+        live: bool = False,
     ) -> tuple[Vec3, QuatXyzw] | None:
+        del live
         return None
 
     def ensure_get_prim_attribute_service(

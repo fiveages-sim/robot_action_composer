@@ -188,6 +188,7 @@ def stages_in_command_ee_frame_from_usd(
             pair.parent_prim,
             pair.tip_prim,
             cache=cache,
+            live=True,
         )
         side_attr = "right" if side is ArmSide.RIGHT else "left"
         updated: list[StageTarget] = []

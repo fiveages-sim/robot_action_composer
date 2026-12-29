@@ -508,6 +508,8 @@ def skill_navigate_relative(
         timeout=timeout,
     ):
         return mode_res
+    if params.get('allow_nav2_fallback', True) is False and str(params.get('mode')).strip().lower() == 'direct':
+        raise RuntimeError(f'Direct relative motion failed at target ({gx:.3f}, {gy:.3f}), Nav2 fallback disabled')
 
     log_detail(
         f"[Nav] Relative move (dx={relative_x:.3f}, dy={relative_y:.3f}, dyaw={relative_yaw:.3f}) "

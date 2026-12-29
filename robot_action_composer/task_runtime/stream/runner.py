@@ -15,6 +15,7 @@ from robot_action_composer.isaac_sim import (  # pyright: ignore[reportMissingIm
     get_entity_pose_world_service,
     reset_simulation_state,
 )
+from robot_action_composer.record import cinema
 from robot_action_composer.task_runtime.object_binding import (
     load_leaf_meta_objects,
     merge_objects_registry,
@@ -83,6 +84,85 @@ def _resolve_judge_policy(base: JudgePolicySpec) -> JudgePolicySpec:
         fail_fast_on_phase_fail=fail_fast,
         short_circuit_sim_artifact=short_circuit,
         report_path=report_path,
+    )
+
+
+def _require_nav2_ready_for_stream(
+    interface: Any,
+    *,
+    sim_time: Any,
+    base_link_entity_path: str,
+    max_wait_sec: float = 120.0,
+) -> None:
+    """Hard-require Nav2 + map←base before the first stream job.
+
+    Uses wall-clock polling (not ``sim_time.sleep``) so a stalled ``/clock``
+    cannot deadlock the gate. fasim-motrix keeps publishing clock in its own
+    render loop while the parent waits.
+    """
+    del sim_time, base_link_entity_path
+    deadline = time.monotonic() + max(5.0, float(max_wait_sec))
+    last_log = 0.0
+    try_init = getattr(interface, "_try_init_nav2", None)
+
+    def _is_motrix() -> bool:
+        try:
+            from robot_action_composer.sim_backend import get_sim_backend
+
+            return getattr(get_sim_backend(), "name", "") == "motrix"
+        except Exception:
+            return False
+
+    def _lifecycle_ok() -> bool:
+        if not _is_motrix():
+            return True
+        try:
+            from robot_action_composer.sim_backend.motrix_launcher import _bt_navigator_active
+
+            return bool(_bt_navigator_active())
+        except Exception:
+            return False
+
+    def _tf_ok() -> bool:
+        lookup = getattr(interface, "lookup_transform", None)
+        if not callable(lookup):
+            return True
+        for base_frame in ("base_footprint", "base_link"):
+            try:
+                tf = lookup("map", base_frame, timeout=0.3)
+            except Exception:
+                tf = None
+            if tf is not None:
+                return True
+        return False
+
+    while time.monotonic() < deadline:
+        if callable(try_init):
+            try:
+                try_init()
+            except Exception:
+                pass
+        nav_ok = bool(getattr(interface, "nav_enabled", False))
+        life_ok = _lifecycle_ok()
+        tf_ok = _tf_ok()
+        if nav_ok and life_ok and tf_ok:
+            print("[OK] Nav2 ready for stream (action + lifecycle + map←base TF)")
+            return
+        now = time.monotonic()
+        if now - last_log >= 10.0:
+            last_log = now
+            print(
+                "[Stream] waiting for Nav2 before jobs: "
+                f"nav_enabled={nav_ok} lifecycle_active={life_ok} map_tf={tf_ok} "
+                f"({deadline - now:.0f}s left)...",
+                flush=True,
+            )
+        time.sleep(0.5)
+
+    raise RuntimeError(
+        f"Nav2 not ready for stream within {max_wait_sec:.0f}s "
+        "(need NavigateToPose client, bt_navigator+controller_server active on Motrix, "
+        "and map←base TF). Refusing to start jobs."
     )
 
 
@@ -177,23 +257,6 @@ def _navigate_to_world_park_pose(
             sleep_fn=sleep_fn,
         )
     )
-
-
-def _queue_has_block_id(blocks: Any, target_id: str) -> bool:
-    for b in blocks or ():
-        if isinstance(b, Mapping):
-            if str(b.get("id") or "").strip() == target_id:
-                return True
-            par = b.get("parallel")
-            if isinstance(par, list) and _queue_has_block_id(par, target_id):
-                return True
-        else:
-            if str(getattr(b, "id", "") or "").strip() == target_id:
-                return True
-            par = getattr(b, "parallel", None)
-            if isinstance(par, list) and _queue_has_block_id(par, target_id):
-                return True
-    return False
 
 
 def run_stream_task(
@@ -298,15 +361,14 @@ def run_stream_task(
             if owns_sim_time:
                 sim_time.sleep(2.0)
 
-        if owns_interface and not getattr(interface, "nav_enabled", True):
-            try_init = getattr(interface, "_try_init_nav2", None)
-            if callable(try_init):
-                nav_deadline = time.monotonic() + 15.0
-                while time.monotonic() < nav_deadline and not getattr(interface, "nav_enabled", False):
-                    if try_init():
-                        print("[OK] Nav2 NavigateToPose detected")
-                        break
-                    time.sleep(0.5)
+        # Hard gate: stream jobs need NavigateToPose + map←base TF. Do not start
+        # Job#1 while Nav2 lifecycle is still recovering (goals → status=6).
+        _require_nav2_ready_for_stream(
+            interface,
+            sim_time=sim_time,
+            base_link_entity_path=base_path,
+            max_wait_sec=float(os.environ.get("RAC_STREAM_NAV2_WAIT_S", "120") or "120"),
+        )
 
         obs = observer or WorldStateObserver(
             config,
@@ -323,6 +385,31 @@ def run_stream_task(
             from robot_action_composer.task_runtime.runner import run_task_queue_on_connected_interface
 
             execute_fn = run_task_queue_on_connected_interface
+
+        # Motrix first-frame render.sync can starve SceneBridge briefly; warm pose RPC
+        # before the observe loop so a cold start does not abort the whole stream.
+        try:
+            from robot_action_composer.sim_backend import get_sim_backend
+
+            warm_backend = get_sim_backend()
+            if getattr(warm_backend, "name", "") == "motrix":
+                warm_deadline = time.monotonic() + 60.0
+                warm_err: BaseException | None = None
+                while time.monotonic() < warm_deadline:
+                    try:
+                        warm_backend.get_entity_pose_world(base_path, timeout=20.0, retries=2)
+                        warm_err = None
+                        break
+                    except Exception as exc:  # noqa: BLE001 — warm-up only
+                        warm_err = exc
+                        time.sleep(0.5)
+                if warm_err is not None:
+                    print(
+                        f"[WARN] Motrix SceneBridge warm-up pose failed for {base_path}: {warm_err}",
+                        flush=True,
+                    )
+        except Exception:
+            pass
 
         trace_enabled = os.environ.get("RAC_STREAM_TRACE", "").strip().lower() not in (
             "",
@@ -459,6 +546,7 @@ def run_stream_task(
                 pull_flag = "yes" if job.bindings.get("needs_lateral_pull", True) else "no"
                 pick_mode_tag = f"{job.bindings['first_arm']}-first/pull={pull_flag}"
             slide_arm = job.bindings.get("place_slide_in_arm") or "none"
+            cinema.set_segment(job.job_index - 1, job.item.prim_path)
             print(
                 f"[Stream] Job #{job.job_index} START: {job.item.key} "
                 f"({job.source_zone.zone_id} {list(job.pick_slot)} L{job.pick_layer} "
@@ -476,7 +564,6 @@ def run_stream_task(
                     config=judge_policy,
                     item_height_m=float(config.items.item_height),
                     interface=interface,
-                    hook_before_close=_queue_has_block_id(merged_queue, "bimanual_close_grippers"),
                 )
                 if judge_policy.enabled
                 else None
@@ -516,6 +603,10 @@ def run_stream_task(
                         "base_back_out",
                         "nav_to_place",
                         "place_on_pallet_01",
+                        "slide_in",
+                        "slide_pushin",
+                        "right_pull_out",
+                        "left_grasp_handle_01",
                         "post_place_back_out",
                         "retract_after_place",
                     }
@@ -682,8 +773,13 @@ def run_stream_task(
         )
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
+        # Fail / SIGINT / normal exit: cancel Nav2 + hold arms so chassis/arms do not
+        # keep executing after the stream stops (Judge abort or Ctrl+C).
         try:
             if interface is not None and (not owns_interface or robot_connected):
+                cancel_nav = getattr(interface, "cancel_nav_goal", None)
+                if callable(cancel_nav):
+                    cancel_nav()
                 from ros2_robot_interface import FSM_HOLD  # pyright: ignore[reportMissingImports]
 
                 interface.send_fsm_command(FSM_HOLD)

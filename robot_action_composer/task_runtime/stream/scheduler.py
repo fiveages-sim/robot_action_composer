@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
@@ -254,6 +255,8 @@ def compute_bimanual_crate_pick_binding(
         "place_slot": [int(place_slot[0]), int(place_slot[1])],
         "place_layer": int(place_layer),
         "place_adjacent_occupied": place_slide_active,
+        # 与 place_adjacent_occupied 互补：模板里 ``when`` 只能判真，需要“普通放置”分支时用它。
+        "place_plain": not place_slide_active,
         "place_slide_in_arm": place_outer if place_slide_active else "",
         "place_slide_in_offset": slide_off if place_slide_active else 0.0,
         "place_lateral_offset": (lat_off if place_outer == "left" else -lat_off) if place_slide_active else 0.0,
@@ -449,6 +452,8 @@ class StreamScheduler:
             if occ is None:
                 continue
             for item in occ.top_items():
+                if zone.pick_slots is not None and item.slot not in zone.pick_slots:
+                    continue
                 if not item.upright or item.linear_speed > settled_max:
                     continue
                 if self._cooldown_until.get(item.key, 0) > attempt_counter:
@@ -470,7 +475,9 @@ class StreamScheduler:
                 return (-int(item.layer), dist, item.key)
             # Default: top_layer_first -> higher layer first, +Y row before -Y row, -X col first.
             row_pri = 0 if row == rows - 1 else 1
-            return (-int(item.layer), row_pri, col, item.key)
+            # right_first: the -y approach faces +y, so world +X is on the robot's right -> take high cols first.
+            col_pri = -col if (pol.pick_col_order == "right_first" and row != rows - 1) else col
+            return (-int(item.layer), row_pri, col_pri, item.key)
 
         return sorted(candidates, key=_sort_key)
 
@@ -602,6 +609,13 @@ class StreamScheduler:
                 should_retract_after_place=should_retract_after_place,
                 postures=self._postures,
             )
+            required_arm = self._config.policy.lateral_first_arm
+            if required_arm and bindings["needs_lateral_pull"] and bindings["first_arm"] != required_arm:
+                continue
+            for var_name, table in self._config.binding_variants.items():
+                extra = table.get(str(bindings.get(var_name)))
+                if extra:
+                    bindings.update(copy.deepcopy(extra))
             return StreamJob(
                 job_index=int(job_index),
                 item=item,

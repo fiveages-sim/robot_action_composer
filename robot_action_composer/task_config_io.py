@@ -14,10 +14,8 @@ from robot_action_composer.task_chain import (
 )
 
 _FORBIDDEN_ROOT_KEYS: frozenset[str] = frozenset({"pick", "place", "handover", "carry", "drawer"})
-# skill_params / objects / active_object / stream / chain / judge live on task or scene root but are not runtime_defaults
-_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset(
-    {"skill_params", "objects", "active_object", "stream", "chain", "judge", "cinematography"}
-)
+# skill_params / objects / active_object / stream / chain live on task or scene root but are not runtime_defaults
+_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset({"skill_params", "objects", "active_object", "stream", "chain"})
 RUNTIME_DEFAULTS_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "base_link_entity_path",
@@ -28,6 +26,7 @@ RUNTIME_DEFAULTS_ALLOWED_KEYS: frozenset[str] = frozenset(
         "max_stage_duration",
         "pose_tol_pos",
         "pose_tol_ori",
+        "on_arrival_timeout",
         "gripper_open",
         "gripper_closed",
     }
@@ -93,12 +92,12 @@ def load_task_dict_from_yaml(path: Path) -> dict[str, Any]:
 
 
 def _should_skip_task_cfg_path(path: Path, *, root: Path) -> bool:
-    """Skip hidden path segments, ``__pycache__``, and companion ``*.camera.yaml`` scripts."""
+    """Skip hidden path segments, ``__pycache__`` and ``<task>.camera.yaml`` cinema scripts."""
     try:
         rel = path.relative_to(root)
     except ValueError:
         return True
-    if path.name.lower().endswith((".camera.yaml", ".camera.yml")):
+    if path.stem.endswith(".camera"):
         return True
     return any(part == "__pycache__" or part.startswith(".") for part in rel.parts)
 

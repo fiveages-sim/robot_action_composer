@@ -7,9 +7,25 @@ import os
 from pathlib import Path
 import socket
 import threading
+import time
 from typing import Any, Mapping, Sequence
 
 from robot_action_composer.sim_backend.base import QuatWxyz, QuatXyzw, Vec3
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
+# First-frame Motrix render.sync / physics catch-up often blocks SceneBridge >8s.
+_DEFAULT_POSE_TIMEOUT_S = _env_float("RAC_MOTRIX_POSE_TIMEOUT", 45.0)
+_DEFAULT_POSE_RETRIES = max(1, int(_env_float("RAC_MOTRIX_POSE_RETRIES", 5)))
 
 
 def default_motrix_scene_socket(domain_id: int | None = None) -> Path:
@@ -126,18 +142,31 @@ class MotrixSocketBackend:
         self,
         entity: str,
         *,
-        timeout: float = 8.0,
-        retries: int = 3,
-        retry_delay: float = 0.2,
+        timeout: float | None = None,
+        retries: int | None = None,
+        retry_delay: float = 0.4,
     ) -> tuple[Vec3, QuatXyzw]:
-        del retries, retry_delay
-        res = self._rpc({"op": "get_pose", "prim": entity}, timeout=timeout)
-        pos = res["position"]
-        quat = res["orientation"]
-        return (
-            (float(pos[0]), float(pos[1]), float(pos[2])),
-            (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])),
-        )
+        rpc_timeout = float(timeout) if timeout is not None else _DEFAULT_POSE_TIMEOUT_S
+        attempts = int(retries) if retries is not None else _DEFAULT_POSE_RETRIES
+        last_exc: BaseException | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                res = self._rpc({"op": "get_pose", "prim": entity}, timeout=rpc_timeout)
+                pos = res["position"]
+                quat = res["orientation"]
+                return (
+                    (float(pos[0]), float(pos[1]), float(pos[2])),
+                    (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])),
+                )
+            except RuntimeError as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                transient = "timed out" in msg or "timeout" in msg or "closed empty" in msg
+                if not transient or attempt + 1 >= max(1, attempts):
+                    raise
+                time.sleep(max(0.05, float(retry_delay)) * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     def get_prim_relative_pose(
         self,
@@ -145,12 +174,14 @@ class MotrixSocketBackend:
         tip_prim_path: str,
         *,
         timeout: float = 8.0,
+        live: bool = False,
     ) -> tuple[Vec3, QuatXyzw]:
         res = self._rpc(
             {
                 "op": "get_relative_pose",
                 "parent": parent_prim_path,
                 "tip": tip_prim_path,
+                "live": bool(live),
             },
             timeout=timeout,
         )
@@ -344,8 +375,12 @@ class MotrixSocketBackend:
         entities: Sequence[str] | None = None,
         *,
         prefix: str | None = None,
-        timeout: float = 8.0,
+        timeout: float | None = None,
+        retries: int | None = None,
+        retry_delay: float = 0.4,
     ) -> dict[str, tuple[Vec3, QuatXyzw, float]]:
+        rpc_timeout = float(timeout) if timeout is not None else _DEFAULT_POSE_TIMEOUT_S
+        attempts = int(retries) if retries is not None else _DEFAULT_POSE_RETRIES
         req: dict[str, Any] = {"op": "get_poses"}
         if entities is not None:
             req["prims"] = [str(e) for e in entities]
@@ -353,7 +388,22 @@ class MotrixSocketBackend:
             req["prefix"] = str(prefix)
         else:
             req["prefix"] = "/World"
-        res = self._rpc(req, timeout=timeout)
+        last_exc: BaseException | None = None
+        res: dict[str, Any] | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                res = self._rpc(req, timeout=rpc_timeout)
+                break
+            except RuntimeError as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                transient = "timed out" in msg or "timeout" in msg or "closed empty" in msg
+                if not transient or attempt + 1 >= max(1, attempts):
+                    raise
+                time.sleep(max(0.05, float(retry_delay)) * (attempt + 1))
+        if res is None:
+            assert last_exc is not None
+            raise last_exc
         raw_poses = res.get("poses") or {}
         out: dict[str, tuple[Vec3, QuatXyzw, float]] = {}
         for prim, entry in raw_poses.items():

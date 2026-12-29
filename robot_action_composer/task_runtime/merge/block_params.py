@@ -9,6 +9,12 @@ from typing import Any
 from robot_action_composer.task_runtime.types import BlockSpec, ParallelSpec
 
 _DRAWER_SKILL_PREFIX = "single_arm.drawer."
+# skill 名 → skill_defaults 中的共用条目名
+_GROOVE_SHARED_DEFAULTS = {
+    "single_arm.groove.pick": "single_arm.groove.pick",
+    "single_arm.groove.lift_pull": "single_arm.groove.lift_pull",
+    "dual_arm.groove_confirm_closed": "dual_arm.groove_confirm_closed",
+}
 
 
 def _inherits_dual_arm_carry_block(param_key: str) -> bool:
@@ -157,6 +163,13 @@ def _skill_defaults_for_block(skill: str, param_key: str, skill_defaults: dict[s
     if skill == "single_arm.insert":
         merged = dict(skill_defaults.get("single_arm.insert") or {})
         if param_key != "single_arm.insert":
+            merged.update(skill_defaults.get(param_key) or {})
+        return merged
+    if skill in _GROOVE_SHARED_DEFAULTS:
+        # 沟槽抓取：等待/阈值写在共用条目里，各 id 只写差异。
+        shared = _GROOVE_SHARED_DEFAULTS[skill]
+        merged = dict(skill_defaults.get(shared) or {})
+        if param_key != shared:
             merged.update(skill_defaults.get(param_key) or {})
         return merged
     if skill == "single_arm.move_to_object":

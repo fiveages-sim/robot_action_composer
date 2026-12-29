@@ -171,9 +171,16 @@ def test_motrix_socket_backend_and_delegation(tmp_path: Path) -> None:
             assert try_get_prim_local_rotation_xyzw("/World/a") == pytest.approx((0.0, 0.0, 0.0, 1.0))
 
             # object_binding fast paths use backend.get_prim_relative_pose without /get_prim_attribute
-            rel_t, rel_q = object_binding.resolve_prim_relative_pose("/World/link7", "/World/link7/tcp")
+            relative_cache = {}
+            rel_t, rel_q = object_binding.resolve_prim_relative_pose(
+                "/World/link7", "/World/link7/tcp", cache=relative_cache
+            )
             assert rel_t == pytest.approx((0.1, -0.2, 0.3))
             assert rel_q == pytest.approx((0.0, 0.70710678, 0.0, 0.70710678))
+            object_binding.resolve_prim_relative_pose(
+                "/World/link7", "/World/link7/tcp", cache=relative_cache, live=True
+            )
+            assert calls[-1]["live"] is True
 
             off = object_binding.resolve_object_local_offset_from_grasp_prim(
                 "/World/crate", "/World/crate/handle_02"

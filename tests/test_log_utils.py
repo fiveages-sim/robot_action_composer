@@ -156,3 +156,46 @@ def test_execute_stage_sequence_timeout_formats_mm_and_deg(
     out = capsys.readouterr().out
     assert "[WARN] timeout [TaskQ-Pick-2-CloseIn]:" in out
     assert "right_arm pos_err=5.8mm ori_err=2.5deg (6.03s)" in out
+
+
+def test_block_arrival_tolerance_does_not_leak_to_next_block() -> None:
+    """skill_pick 等会把块参数写回 ctx.task_cfg.common；容差/超时只能对本块生效。"""
+    from dataclasses import replace
+
+    from robot_action_composer.task_runtime.config.single_arm import QueueSliceCommon
+
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Cfg:
+        common: Any
+
+    skill_name = "_test_dummy.leak_tol"
+    base = QueueSliceCommon(max_stage_duration=10.0, pose_tol_pos=0.01, pose_tol_ori=0.03)
+    ctx = SimpleNamespace(
+        interface=SimpleNamespace(),
+        robot_cfg=SimpleNamespace(arrival_timeout=1.0, arrival_poll=0.05, gripper_action_wait=0.0),
+        sim_time=SimpleNamespace(now_seconds=lambda: 0.0, sleep=lambda _s: None),
+        task_cfg=_Cfg(common=base),
+        repeat_index=0,
+    )
+    seen: list[float] = []
+
+    def _tight_skill(c: Any, params: Any) -> tuple[list[Any], ExecutionMeta]:
+        seen.append(c.task_cfg.common.pose_tol_pos)
+        c.task_cfg = _Cfg(common=replace(c.task_cfg.common, pose_tol_pos=0.004, arm="right"))
+        return [], ExecutionMeta(send_mode=SendMode.STAMPED, frame_id="base_footprint", warn_prefix="t")
+
+    def _plain_skill(c: Any, params: Any) -> tuple[list[Any], ExecutionMeta]:
+        seen.append(c.task_cfg.common.pose_tol_pos)
+        return [], ExecutionMeta(send_mode=SendMode.STAMPED, frame_id="base_footprint", warn_prefix="t")
+
+    for name, fn in ((skill_name, _tight_skill), (skill_name + "2", _plain_skill)):
+        try:
+            register_skill(name, fn)
+        except ValueError:
+            pass
+    _execute_block(ctx, BlockSpec(id="a", skill=skill_name, params={}), runner_prefix="TaskQ", idx_label="1/2")
+    _execute_block(ctx, BlockSpec(id="b", skill=skill_name + "2", params={}), runner_prefix="TaskQ", idx_label="2/2")
+    assert seen == [0.01, 0.01]
+    assert ctx.task_cfg.common.arm == "right"   # 非容差字段（臂别）仍保留

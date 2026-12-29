@@ -144,6 +144,18 @@ _MESSAGES: dict[str, dict[Lang, str]] = {
     "motion.sim.select": {"en": "Select simulation backend", "zh": "选择仿真后端"},
     "motion.sim.motrix": {"en": "Motrix (windowed)", "zh": "Motrix（带窗口）"},
     "motion.sim.motrix_headless": {"en": "Motrix (headless)", "zh": "Motrix（无头模式）"},
+    "motion.sim.motrix_ovrtx": {
+        "en": "Motrix physics + OVRTX live viewer",
+        "zh": "Motrix 物理 + OVRTX 实时观看窗口",
+    },
+    "motion.sim.isaac_ovrtx": {
+        "en": "Isaac Sim — PhysX physics + OVRTX live viewer",
+        "zh": "Isaac Sim — PhysX 物理 + OVRTX 实时观看窗口",
+    },
+    "motion.sim.isaac_newton_ovrtx": {
+        "en": "Isaac Sim — Newton physics + OVRTX live viewer",
+        "zh": "Isaac Sim — Newton 物理 + OVRTX 实时观看窗口",
+    },
     "motion.sim.isaac": {"en": "Isaac Sim — PhysX (windowed)", "zh": "Isaac Sim — PhysX（带窗口）"},
     "motion.sim.isaac_headless": {
         "en": "Isaac Sim — PhysX (headless)",
