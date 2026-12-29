@@ -1855,6 +1855,15 @@ def run_motion_generation(
         motrix_extra["external_render"] = True
     if keep_sim:
         motrix_extra["keep_alive"] = True
+    stream_launch = bool(task_entry is not None and _is_stream_task(task_entry))
+    if not stream_launch and execution_chain_segments:
+        stream_launch = any(
+            _is_stream_task((robot_entry.get("tasks") or {}).get(seg["task_key"]))
+            for seg in execution_chain_segments
+        )
+    if stream_launch:
+        # Moving Boxes stream navigates immediately; other tasks keep the old ready gate.
+        motrix_extra["wait_nav2"] = True
 
     def _start_viewer(render_socket: Path | str, usd: Path | None = None) -> None:
         nonlocal viewer
@@ -1895,6 +1904,7 @@ def run_motion_generation(
                     socket_path=socket_path,
                     headless=(sim_mode == "motrix-headless"),
                     robot_key=robot_key,
+                    no_atm=True,
                     **motrix_extra,
                 )
             active_backend = MotrixSocketBackend(socket_path)
@@ -1923,6 +1933,7 @@ def run_motion_generation(
                     usd_path=env_scene_path,
                     headless=use_ovrtx or sim_mode.endswith("-headless"),
                     physics=resolved_isaac_physics,
+                    no_atm=True,
                     keep_alive=keep_sim,
                     **isaac_extra,
                 )
@@ -1956,6 +1967,7 @@ def run_motion_generation(
                             socket_path=socket_path,
                             headless=False,
                             robot_key=robot_key,
+                            no_atm=True,
                             **motrix_extra,
                         )
                         active_backend = MotrixSocketBackend(socket_path)

@@ -15,7 +15,9 @@ from robot_action_composer.task_chain import (
 
 _FORBIDDEN_ROOT_KEYS: frozenset[str] = frozenset({"pick", "place", "handover", "carry", "drawer"})
 # skill_params / objects / active_object / stream / chain live on task or scene root but are not runtime_defaults
-_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset({"skill_params", "objects", "active_object", "stream", "chain"})
+_STRIPPED_ROOT_KEYS: frozenset[str] = frozenset(
+    {"skill_params", "objects", "active_object", "stream", "chain", "judge", "cinematography"}
+)
 RUNTIME_DEFAULTS_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "base_link_entity_path",

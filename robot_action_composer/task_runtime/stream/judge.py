@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +31,33 @@ _CATEGORY_PRIORITY: dict[FailureCategory, int] = {
     "WBC_OPT_CONFLICT": 2,
     "SIM_PHYSICS_ARTIFACT": 3,
 }
+_ACTIVE_MANIP_PHASES = frozenset(
+    {
+        "grasp",
+        "first_pull_handle",
+        "first_pull_out",
+        "second_grasp_handle",
+        "pick",
+        "place",
+        "slide_in_push",
+    }
+)
+_GRASP_FAILURE_CODES = frozenset(
+    {
+        "GRASP_MISSED_EMPTY",
+        "GRASP_GRIPPER_NOT_CLOSED",
+        "GRASP_NO_CONTACT",
+        "GRASP_TARGET_TIPPED",
+        "FIRST_PULL_MISSED_GRASP",
+    }
+)
+_FINGER_TOKEN_RE = re.compile(r"(?:left|right)_(?:finger|pad|knuckle|inner|outer)")
+_LEFT_ARM_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z])(?:left_gripper|left_arm|arm_l|arm_left|l_arm|l_gripper|left_hand|l_hand|left_rg75|l_rg75)(?:[^a-z]|$)"
+)
+_RIGHT_ARM_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z])(?:right_gripper|right_arm|arm_r|arm_right|r_arm|r_gripper|right_hand|r_hand|right_rg75|r_rg75)(?:[^a-z]|$)"
+)
 
 
 class JudgeAbortError(RuntimeError):
@@ -254,6 +282,8 @@ def classify_failure(
     raw_ee_err = evidence.get("ee_pos_error_m")
     ee_err = float(raw_ee_err) if isinstance(raw_ee_err, (int, float)) else None
     sat_joints = [str(j) for j in (evidence.get("saturated_joints") or ())]
+    j67_sat = evidence.get("j67_saturated") is True
+    min_j67 = evidence.get("min_j67_margin_deg")
     fsm_hold = evidence.get("fsm_in_hold") is True
     wbc_state = evidence.get("wbc_state")
     base_locked = isinstance(wbc_state, Mapping) and wbc_state.get("base_state") == 0
@@ -265,17 +295,23 @@ def classify_failure(
 
     if (
         failure_code == "WBC_TRACKING_CONFLICT"
-        or (fsm_hold and (phase in ("grasp", "pick", "place") or phase.startswith("stage:")))
-        or (bool(sat_joints) and ee_or_ok_bad)
+        or (fsm_hold and (phase in _ACTIVE_MANIP_PHASES or phase.startswith("stage:")))
+        or ((bool(sat_joints) or j67_sat) and ee_or_ok_bad)
         or (
             ee_err is not None
             and ee_err >= max(0.08, cfg.ee_pos_conflict_m)
             and base_locked
-            and failure_code in ("TARGET_NOT_LIFTED", "PLACEMENT_OUT_OF_TOLERANCE")
+            and (
+                failure_code in ("TARGET_NOT_LIFTED", "PLACEMENT_OUT_OF_TOLERANCE")
+                or failure_code in _GRASP_FAILURE_CODES
+            )
         )
     ):
         ee_cm = f"{ee_err * 100.0:.1f}cm" if ee_err is not None else "NA"
-        sat_str = ", ".join(sat_joints) if sat_joints else ("FSM_HOLD(自碰撞/保护触发)" if fsm_hold else "无")
+        sat_parts = list(sat_joints)
+        if j67_sat:
+            sat_parts.append(f"j67_margin={min_j67}deg" if min_j67 is not None else "j67_saturated")
+        sat_str = ", ".join(sat_parts) if sat_parts else ("FSM_HOLD(自碰撞/保护触发)" if fsm_hold else "无")
         feedback = (
             f"WBC/可达性冲突：末端跟踪误差 {ee_cm}，受限关节/状态=[{sat_str}]。"
             "禁止原地微调手部坐标，请优先调用 nav 调整底盘站位或调整 waist 高度/俯仰。"
@@ -557,6 +593,36 @@ def _job_pick_mode(job: StreamJob) -> str:
 
 def _job_slide_in_arm(job: StreamJob) -> str:
     return str((job.bindings or {}).get("place_slide_in_arm") or "none")
+
+
+def _contacting_arm_sides(links: Sequence[str]) -> set[str]:
+    """Extract unambiguous arm sides from contacting link names, ignoring finger sub-links."""
+    sides: set[str] = set()
+    for link in links:
+        cleaned = _FINGER_TOKEN_RE.sub("", str(link).lower())
+        if _LEFT_ARM_TOKEN_RE.search(cleaned):
+            sides.add("left")
+        if _RIGHT_ARM_TOKEN_RE.search(cleaned):
+            sides.add("right")
+    return sides
+
+
+def _sim_contact_info(evidence: Mapping[str, Any]) -> tuple[bool, bool | None, tuple[str, ...]]:
+    """Read (contact_available, gripper_contact_active, contacting_gripper_links) from probe evidence."""
+    sim_phys = evidence.get("sim_physics")
+    phys_map = sim_phys if isinstance(sim_phys, Mapping) else {}
+    contact_avail = bool(phys_map.get("contact_available", False))
+    contact_active = evidence.get("gripper_contact_active")
+    if contact_active is None:
+        contact_active = phys_map.get("gripper_contact_active")
+    links = tuple(str(x) for x in (phys_map.get("contacting_gripper_links") or ()))
+    return contact_avail, contact_active, links
+
+
+def _format_grip_pair(l_grip: float | None, r_grip: float | None) -> str:
+    l_s = "NA" if l_grip is None else f"{l_grip:.2f}"
+    r_s = "NA" if r_grip is None else f"{r_grip:.2f}"
+    return f"L_grip={l_s} R_grip={r_s}"
 
 
 class StreamJobJudge:

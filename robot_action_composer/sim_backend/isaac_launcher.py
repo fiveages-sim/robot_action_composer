@@ -206,17 +206,12 @@ class ManagedIsaacProcess:
             f"[Isaac] launching: {' '.join(cmd)} (log={self.log_path})",
             flush=True,
         )
-        env = dict(os.environ)
-        dom = env.get("ROS_DOMAIN_ID", "0").strip() or "0"
-        if dom != "0" and not env.get("FASIM_SDG_RUNTIME", "").strip():
-            # The SDG capture socket is shared by default; a domain-0 GUI Isaac would own it.
-            env["FASIM_SDG_RUNTIME"] = f"/tmp/fasim_sdg_d{dom}"
         # Kit is a grandchild behind python.sh, so it watches this pid itself.
-        env.pop("FASIM_LIVE_SOCKET", None)
+        proc_env.pop("FASIM_LIVE_SOCKET", None)
         if self.keep_alive:
-            env.pop("FASIM_OWNER_PID", None)
+            proc_env.pop("FASIM_OWNER_PID", None)
         else:
-            env["FASIM_OWNER_PID"] = str(os.getpid())
+            proc_env["FASIM_OWNER_PID"] = str(os.getpid())
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(self.usd_path.parent),

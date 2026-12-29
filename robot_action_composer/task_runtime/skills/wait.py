@@ -5,8 +5,8 @@
 - ``robot.wait``：只等待，不发任何命令。两种用法，二选一：
     * 定时：``seconds``（仿真秒）
     * 条件：``until`` + ``timeout``（夹爪开度达到阈值即返回，超时按 ``require_confirmed`` 处理）
-- ``gripper.set``：只发夹爪 ``target_command``，**不等待**。需要等夹爪就在后面接一个
-  ``robot.wait``。
+- ``gripper.set``：只发夹爪命令，**不等待**。默认 ``target_command``；``force_feedback: false``
+  时改发关节位置。需要等夹爪就在后面接一个 ``robot.wait``。
 
 示例::
 
@@ -169,11 +169,14 @@ def wait_gripper_state(
 def skill_gripper_set(
     ctx: QueueRuntimeContext, params: Mapping[str, Any]
 ) -> tuple[list[Any], ExecutionMeta]:
-    """只发夹爪 ``target_command``，不等待（等待请接 ``robot.wait``）。
+    """只发夹爪命令，不等待（等待请接 ``robot.wait``）。
 
     params:
         arm (str): ``left`` / ``right`` / ``both``。
         command (str | int): ``open`` / ``close`` 或 0 / 1（1=开，0=闭）。
+        force_feedback (bool, 可选): 默认 True，走 ``target_command`` 并保留力反馈软停。
+            False 时改发关节位置命令，控制器进入直接位置模式并关闭力反馈。
+            张爪托着箱子再闭爪时，托举载荷会超过软停阈值，需要关掉力反馈才能闭合。
     """
     label = "gripper.set"
     arms = _arms(params, label)
@@ -184,13 +187,22 @@ def skill_gripper_set(
         value = int(raw)
     else:
         raise ValueError(f"{label}: command must be 'open', 'close', 0 or 1, got {raw!r}")
+    force_feedback = bool(params.get("force_feedback", True))
 
     for arm in arms:
         handler = getattr(ctx.interface, f"{arm}_gripper_handler", None)
         if handler is None:
             raise RuntimeError(f"{label}: {arm} gripper handler is not available")
-        handler.send_target_command(value)
-    log_sub(f"gripper: {'+'.join(arms)} -> {'open' if value else 'close'}")
+        if force_feedback:
+            handler.send_target_command(value)
+            continue
+        cfg = getattr(handler, "config", None)
+        if cfg is None or not hasattr(handler, "send_joint_positions"):
+            raise RuntimeError(f"{label}: {arm} gripper cannot send a direct position command")
+        position = cfg.gripper_max_position if value else cfg.gripper_min_position
+        handler.send_joint_positions(float(position))
+    mode = "" if force_feedback else " (direct position)"
+    log_sub(f"gripper: {'+'.join(arms)} -> {'open' if value else 'close'}{mode}")
     return [], _meta(ctx)
 
 

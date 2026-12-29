@@ -28,9 +28,14 @@ class _Clock:
 class _Grip:
     def __init__(self) -> None:
         self.commands: list[int] = []
+        self.positions: list[float] = []
+        self.config = SimpleNamespace(gripper_min_position=0.0, gripper_max_position=0.0384)
 
     def send_target_command(self, v: int) -> None:
         self.commands.append(v)
+
+    def send_joint_positions(self, position: float) -> None:
+        self.positions.append(position)
 
 
 def _ctx(interface=None, clock=None):
@@ -92,6 +97,19 @@ def test_gripper_set_sends_command_without_waiting() -> None:
     assert right.commands == [0, 1]
     assert left.commands == [1]
     assert clock.slept == []
+
+
+def test_gripper_set_direct_position_skips_force_feedback_command() -> None:
+    left, right = _Grip(), _Grip()
+    iface = SimpleNamespace(left_gripper_handler=left, right_gripper_handler=right)
+    get_skill("gripper.set")(
+        _ctx(iface),
+        {"arm": "both", "command": "close", "force_feedback": False},
+    )
+    assert left.commands == []
+    assert right.commands == []
+    assert left.positions == [0.0]
+    assert right.positions == [0.0]
 
 
 def test_gripper_set_rejects_bad_command() -> None:

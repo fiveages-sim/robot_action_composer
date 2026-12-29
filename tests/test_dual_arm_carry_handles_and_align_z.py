@@ -60,7 +60,7 @@ def test_carry_handles_with_pregrasp_lift_and_ee_tip(monkeypatch: pytest.MonkeyP
     )
 
     # Mock pad_tcp -> mount_link (left/right symmetric along +/-Y in mount_link, R = Rz(+90°))
-    def _fake_rel_pose(parent: str, tip: str, *, cache: Any = None):
+    def _fake_rel_pose(parent: str, tip: str, *, cache: Any = None, live: bool = False):
         sign = -1.0 if "/left_" in parent else 1.0
         return (0.10995, sign * 0.035, -0.078), q_rz_90
 
@@ -406,7 +406,7 @@ def test_carry_handles_and_parallel_place_in_world_frame_plus_base_link_align(
     monkeypatch.setattr(
         frames_mod,
         "resolve_prim_relative_pose",
-        lambda parent, tip, *, cache=None: (
+        lambda parent, tip, *, cache=None, live=False: (
             (0.10995, (-1.0 if "/left_" in parent else 1.0) * 0.035, -0.078),
             q_rz_90,
         ),

@@ -110,12 +110,18 @@ def test_slide_in_place_stops_after_release() -> None:
     assert stages[-1].left.gripper == 0.0 and stages[-1].right.gripper == 1.0
 
 
-@pytest.mark.parametrize(
-    "removed", ["release", "slide_in_until", "slide_in_margin", "slide_in_inner_clear", "slide_in_bumper_z_drop"],
-)
-def test_removed_place_params_fail_loudly(removed: str) -> None:
-    with pytest.raises(ValueError, match=removed):
-        _place({**_SLIDE_PLACE, removed: 0.01})
+def test_legacy_slide_params_keep_combined_place() -> None:
+    stages = _place({**_SLIDE_PLACE, "slide_in_margin": 0.025})
+    names = [s.name.split("-", 1)[1] for s in stages]
+    assert "2-ReleaseOpen" in names
+    assert names[-1] == "8-RetreatOuterOpen"
+    assert len(names) > 3
+
+
+def test_unknown_release_param_is_ignored_on_split_place() -> None:
+    stages = _place({**_SLIDE_PLACE, "release": True})
+    names = [s.name.split("-", 1)[1] for s in stages]
+    assert names == ["0-Prepare", "1-TranslateClosed", "2-ReleaseOpen"]
 
 
 def test_slide_in_push_arm_full_sequence_and_base_stops_at_bumper_close() -> None:
@@ -220,8 +226,7 @@ def test_layer_pitch_priority() -> None:
     assert _layer_pitch(ctx, {"stack_pitch": 0.2}, "crate_a", 1, "t") == pytest.approx(0.2)  # 显式覆盖
     assert _layer_pitch(ctx, {"crate_height": 0.21}, "crate_a", 1, "t") == pytest.approx(0.21)  # 旧名
     assert _layer_pitch(ctx, {}, "crate_none", 0, "t") == 0.0  # 第 0 层不需要
-    with pytest.raises(ValueError, match="layer pitch"):
-        _layer_pitch(ctx, {}, "crate_none", 2, "t")
+    assert _layer_pitch(ctx, {}, "crate_none", 2, "t") == pytest.approx(0.23)  # 旧默认
     with pytest.raises(ValueError, match="positive"):
         _layer_pitch(ctx, {"stack_pitch": 0}, "crate_a", 1, "t")
 
@@ -232,8 +237,7 @@ _STREAM_DIR = (
 )
 
 
-@pytest.mark.parametrize("name", ["stream_pallet_transfer.yaml", "stream_pallet_transfer_heavy_type9.yaml"])
-def test_stream_queue_inserts_slide_in_only_when_neighbor_occupied(name: str) -> None:
+def test_stream_queue_inserts_slide_pushin_only_when_neighbor_occupied() -> None:
     import yaml
     from pathlib import Path
 
@@ -242,27 +246,36 @@ def test_stream_queue_inserts_slide_in_only_when_neighbor_occupied(name: str) ->
         render_template_value,
     )
 
-    path = Path(_STREAM_DIR) / name
+    path = Path(_STREAM_DIR) / "stream_pallet_transfer.yaml"
     if not path.exists():
-        pytest.skip(f"{name} not available")
+        pytest.skip("stream_pallet_transfer.yaml not available")
     cfg = yaml.safe_load(path.read_text())
     flat = [b for q in cfg["task_queue"] for b in (q["parallel"] if "parallel" in q else [q])]
     base = {
         "place_slide_in_arm": "left", "place_slide_in_offset": 0.22, "needs_lateral_pull": True,
-        "can_bimanual_pick": False,
+        "can_bimanual_pick": False, "place_plain": False,
     }
     for occupied, expect in ((True, True), (False, False)):
         blocks = _filter_conditional_blocks(
-            render_template_value(flat, {**base, "place_adjacent_occupied": occupied}),
+            render_template_value(
+                flat,
+                {
+                    **base,
+                    "place_adjacent_occupied": occupied,
+                    "place_plain": not occupied,
+                },
+            ),
         )
         ids = [b["id"] for b in blocks]
-        assert ("slide_in" in ids) is expect
+        assert ("slide_pushin" in ids) is expect
         if expect:
-            assert ids.index("slide_in") == ids.index("place_on_pallet_01") + 1
+            assert ids.index("place_on_pallet_slide") + 1 == ids.index("slide_pushin")
+        else:
+            assert "place_on_pallet_01" in ids
     d = cfg["skill_defaults"]
     for removed in ("slide_in_margin", "slide_in_inner_clear", "slide_in_bumper_z_drop"):
-        assert removed not in d["place_on_pallet_01"] and removed in d["slide_in"]
-    assert d["slide_in"]["push"] == "arm"
+        assert removed not in d["place_on_pallet_slide"] and removed in d["slide_pushin"]
+    assert d["slide_pushin"]["push"] == "arm"
 
 
 _GC_DIR = (

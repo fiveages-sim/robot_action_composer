@@ -269,6 +269,8 @@ class ManagedMotrixProcess:
         robot_key: str | None = None,
         startup_timeout_sec: float = 180.0,
         keep_alive: bool = False,
+        no_atm: bool = False,
+        wait_nav2: bool = False,
     ) -> None:
         self.usd_path = Path(usd_path).expanduser().resolve()
         if not self.usd_path.is_file():
@@ -281,6 +283,8 @@ class ManagedMotrixProcess:
         )
         self.headless = bool(headless)
         self.external_render = bool(external_render)
+        self.no_atm = bool(no_atm)
+        self.wait_nav2 = bool(wait_nav2)
         self.robot_key = str(robot_key or "").strip() or None
         self._proc: subprocess.Popen | None = None
         self._log_file: TextIO | None = None
@@ -298,6 +302,8 @@ class ManagedMotrixProcess:
         ]
         if self.robot_key:
             cmd.extend(["--robot", self.robot_key])
+        if self.no_atm:
+            cmd.append("--ros2-no-atm")
         if self.external_render:
             # Physics paced to wall time without RenderApp; an external viewer renders instead.
             cmd.extend(["--headless", "--realtime"])
@@ -416,6 +422,12 @@ class ManagedMotrixProcess:
                 continue
             if desc_ready_at is None:
                 desc_ready_at = time.monotonic()
+                if not self.wait_nav2:
+                    print(
+                        f"[Motrix] ready (socket={self.socket_path})",
+                        flush=True,
+                    )
+                    return
                 print(
                     f"[Motrix] ros2_control ready; waiting for Nav2 "
                     f"(socket={self.socket_path})",
