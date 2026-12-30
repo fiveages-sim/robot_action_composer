@@ -244,6 +244,11 @@ def skill_navigate_to_object(
         direct_approach_max_dist_m (float, 可选): 无途径点且当前底盘到目标点距离不超过该值
             （且航向差不超过 ``direct_approach_max_yaw_rad``，默认 35°）时，直接用闭环 ``cmd_vel``
             全向伺服平滑平移到位，跳过 Nav2 全局规划。默认 0.0（禁用）。
+        reference_object_prim_path / reference_object_key (str, 可选): 移动参考系（如流水线承载车
+            ``conveyor_carriage``）。设置后自动启用 ``track_moving_target``：闭环伺服每步实时计算
+            目标物体与机器人底盘相对该参考系的位置，并在参考系内判稳，消除流水线运动导致的到达偏差。
+        track_moving_target (bool, 可选): 直接闭环伺服期间每步重新读取目标物体实时位姿（默认 False；
+            配置 ``reference_object_*`` 时自动为 True）。
         via_offsets (list, 可选): 途径点列表（相对物体坐标 ``[dx, dy]`` 或 ``[dx, dy, yaw]``，
             遵循 ``offset_frame``；缺省 ``yaw`` 沿用终点朝向）。
         via_world_waypoints (list, 可选): 途径点列表（世界坐标 ``[x, y]`` 或 ``[x, y, yaw]``，
@@ -269,10 +274,25 @@ def skill_navigate_to_object(
     offset_y = float(params.get("approach_offset_y", 0.0))
     yaw = float(params.get("yaw", 0.0))
     offset_frame = str(params.get("offset_frame", "world") or "world").strip().lower()
-    if offset_frame not in ("world", "object"):
+    if offset_frame not in ("world", "object", "reference"):
         raise ValueError(
-            f"nav.navigate_to_object offset_frame must be 'world' or 'object', got {offset_frame!r}"
+            "nav.navigate_to_object offset_frame must be 'world', 'object', or 'reference', "
+            f"got {offset_frame!r}"
         )
+    ref_path = resolve_object_prim_path(
+        params,
+        objects=getattr(ctx, "objects", None),
+        prim_param="reference_object_prim_path",
+        key_params="reference_object_key",
+        required=False,
+        label="nav.navigate_to_object",
+    )
+    if offset_frame == "reference" and not ref_path:
+        raise ValueError(
+            "nav.navigate_to_object offset_frame='reference' requires "
+            "reference_object_prim_path or reference_object_key"
+        )
+    track_moving_target = bool(params.get("track_moving_target", False)) or bool(ref_path)
     # Default map: legacy warehouse demos (spawn≈world origin).
     # base_footprint: Isaac GT odom-safe (dex_hand / robot teleported away from origin).
     frame_id = str(params.get("frame_id", "map")).strip() or "map"
@@ -296,22 +316,47 @@ def skill_navigate_to_object(
 
     obj_yaw = 0.0
     cos_obj, sin_obj = 1.0, 0.0
-    if offset_frame == "object":
-        ori = getattr(obj_pose, "orientation", None)
-        if ori is None:
-            raise ValueError(
-                f"nav.navigate_to_object offset_frame='object' requires orientation on resolved pose for {object_path!r}"
-            )
-        obj_yaw = _yaw_from_quat_xyzw((float(ori.x), float(ori.y), float(ori.z), float(ori.w)))
-        cos_obj = math.cos(obj_yaw)
-        sin_obj = math.sin(obj_yaw)
-        nav_x = obj_x + cos_obj * offset_x - sin_obj * offset_y
-        nav_y = obj_y + sin_obj * offset_x + cos_obj * offset_y
-        target_yaw = math.atan2(math.sin(obj_yaw + yaw), math.cos(obj_yaw + yaw))
-    else:
-        nav_x = obj_x + offset_x
-        nav_y = obj_y + offset_y
-        target_yaw = yaw
+    ref_yaw0 = 0.0
+    if ref_path:
+        (_rx0, _ry0, _rz0), rq0 = get_entity_pose_world_service(ref_path)
+        ref_yaw0 = _yaw_from_quat_xyzw(rq0)
+
+    def _target_from_obj_and_ref(
+        ox: float,
+        oy: float,
+        oq: tuple[float, float, float, float] | None,
+        ryaw: float,
+    ) -> tuple[float, float, float, float]:
+        oyaw = _yaw_from_quat_xyzw(oq) if oq is not None else 0.0
+        if offset_frame == "object":
+            co, so = math.cos(oyaw), math.sin(oyaw)
+            tx = ox + co * offset_x - so * offset_y
+            ty = oy + so * offset_x + co * offset_y
+            tyaw = math.atan2(math.sin(oyaw + yaw), math.cos(oyaw + yaw))
+        elif offset_frame == "reference":
+            cr, sr = math.cos(ryaw), math.sin(ryaw)
+            tx = ox + cr * offset_x - sr * offset_y
+            ty = oy + sr * offset_x + cr * offset_y
+            tyaw = math.atan2(math.sin(ryaw + yaw), math.cos(ryaw + yaw))
+        else:
+            tx = ox + offset_x
+            ty = oy + offset_y
+            tyaw = yaw
+        return tx, ty, tyaw, oyaw
+
+    ori = getattr(obj_pose, "orientation", None)
+    if offset_frame == "object" and ori is None:
+        raise ValueError(
+            f"nav.navigate_to_object offset_frame='object' requires orientation on resolved pose for {object_path!r}"
+        )
+    obj_q0 = (
+        (float(ori.x), float(ori.y), float(ori.z), float(ori.w))
+        if ori is not None
+        else None
+    )
+    nav_x, nav_y, target_yaw, obj_yaw = _target_from_obj_and_ref(obj_x, obj_y, obj_q0, ref_yaw0)
+    cos_obj = math.cos(obj_yaw)
+    sin_obj = math.sin(obj_yaw)
 
     via_poses: list[tuple[float, float, float]] = []
     via_offsets_raw = params.get("via_offsets")
@@ -375,8 +420,35 @@ def skill_navigate_to_object(
                     math.atan2(math.sin(target_yaw - cur_yaw), math.cos(target_yaw - cur_yaw))
                 )
                 if dist_err <= direct_max_dist and yaw_err <= direct_max_yaw:
+                    live_target_fn = None
+                    live_ref_fn = None
+                    if track_moving_target:
+                        def _read_live_target() -> tuple[float, float, float]:
+                            (lox, loy, _loz), loq = get_entity_pose_world_service(object_path)
+                            lryaw = 0.0
+                            if ref_path:
+                                (_lrx, _lry, _lrz), lrq = get_entity_pose_world_service(ref_path)
+                                lryaw = _yaw_from_quat_xyzw(lrq)
+                            tx, ty, tyaw, _ = _target_from_obj_and_ref(
+                                float(lox), float(loy), loq, lryaw
+                            )
+                            return tx, ty, tyaw
+
+                        def _read_live_ref() -> tuple[float, float, float]:
+                            ref_prim = ref_path or object_path
+                            (lrx, lry, _lrz), lrq = get_entity_pose_world_service(ref_prim)
+                            return float(lrx), float(lry), _yaw_from_quat_xyzw(lrq)
+
+                        live_target_fn = _read_live_target
+                        live_ref_fn = _read_live_ref
+
+                    track_note = (
+                        f" [tracking rel {ref_path.rsplit('/', 1)[-1]}]"
+                        if ref_path
+                        else (" [tracking moving target]" if track_moving_target else "")
+                    )
                     log_detail(
-                        f"[Nav] {log_context} direct approach ({dist_err:.3f}m, "
+                        f"[Nav] {log_context} direct approach{track_note} ({dist_err:.3f}m, "
                         f"dyaw={math.degrees(yaw_err):.1f}deg) → ({nav_x:.3f}, {nav_y:.3f}) "
                         f"yaw={target_yaw:.3f}"
                     )
@@ -391,8 +463,12 @@ def skill_navigate_to_object(
                         max_v_xy=float(params.get("direct_approach_max_v_xy", 0.35)),
                         max_w_z=float(params.get("direct_approach_max_w_z", 0.55)),
                         max_initial_err_m=direct_max_dist + 0.05,
+                        linear_gain=float(params.get("direct_approach_linear_gain", 1.5)),
+                        settle_timeout_s=float(params.get("direct_approach_settle_timeout_s", 0.8)),
+                        live_target_fn=live_target_fn,
+                        live_ref_fn=live_ref_fn,
                         log_label="Direct object approach",
-                        sub_prefix=f"nav {log_context} (direct)",
+                        sub_prefix=f"nav {log_context} (direct{track_note})",
                     )
                     if servo_ok:
                         return [], _default_meta(ctx)
@@ -892,10 +968,12 @@ def _servo_base_to_world_pose(
     min_creep_v: float = 0.035,
     max_accel_xy: float = 1.6,
     max_accel_w: float = 2.2,
+    live_target_fn: Callable[[], tuple[float, float, float]] | None = None,
+    live_ref_fn: Callable[[], tuple[float, float, float]] | None = None,
     log_label: str = "Fine align",
     sub_prefix: str = "nav pallet: fine align",
 ) -> bool:
-    """Closed-loop holonomic ``cmd_vel`` servo to a nearby world pose."""
+    """Closed-loop holonomic ``cmd_vel`` servo to a nearby world or moving-reference pose."""
     base_path = getattr(ctx, "base_link_entity_path", None) or ""
     iface = getattr(ctx, "interface", None)
     node = (getattr(iface, "robot_node", None) or getattr(iface, "node", None)) if iface is not None else None
@@ -914,15 +992,44 @@ def _servo_base_to_world_pose(
     if not callable(sleep_fn):
         sleep_fn = time.sleep
 
-    def _read_err() -> tuple[float, float, float, float, float, float, float]:
+    def _to_ref_xy_yaw(
+        x: float, y: float, yaw_val: float, ref_pose: tuple[float, float, float] | None
+    ) -> tuple[float, float, float]:
+        if ref_pose is None:
+            return x, y, yaw_val
+        rx, ry, ryaw = ref_pose
+        cr, sr = math.cos(ryaw), math.sin(ryaw)
+        dx, dy = x - rx, y - ry
+        return (
+            cr * dx + sr * dy,
+            -sr * dx + cr * dy,
+            math.atan2(math.sin(yaw_val - ryaw), math.cos(yaw_val - ryaw)),
+        )
+
+    def _read_err() -> tuple[float, float, float, float, float, float, float, tuple[float, float, float] | None]:
         (bx, by, _bz), quat = get_entity_pose_world_service(base_path)
         cur_yaw = _yaw_from_quat_xyzw(quat)
-        ex = float(target_x) - float(bx)
-        ey = float(target_y) - float(by)
-        eyaw = math.atan2(math.sin(float(target_yaw) - cur_yaw), math.cos(float(target_yaw) - cur_yaw))
-        return float(bx), float(by), cur_yaw, ex, ey, math.hypot(ex, ey), eyaw
+        if live_target_fn is not None:
+            tx, ty, tyaw = live_target_fn()
+        else:
+            tx, ty, tyaw = float(target_x), float(target_y), float(target_yaw)
+        ref_pose = live_ref_fn() if live_ref_fn is not None else None
+        if ref_pose is not None:
+            # Compute target & base both in the moving reference frame (e.g. conveyor_carriage),
+            # then rotate reference-frame error back to world XY for the base-frame velocity loop.
+            bx_r, by_r, _ = _to_ref_xy_yaw(float(bx), float(by), cur_yaw, ref_pose)
+            tx_r, ty_r, _ = _to_ref_xy_yaw(float(tx), float(ty), float(tyaw), ref_pose)
+            ex_r, ey_r = tx_r - bx_r, ty_r - by_r
+            cr, sr = math.cos(ref_pose[2]), math.sin(ref_pose[2])
+            ex = cr * ex_r - sr * ey_r
+            ey = sr * ex_r + cr * ey_r
+        else:
+            ex = float(tx) - float(bx)
+            ey = float(ty) - float(by)
+        eyaw = math.atan2(math.sin(float(tyaw) - cur_yaw), math.cos(float(tyaw) - cur_yaw))
+        return float(bx), float(by), cur_yaw, ex, ey, math.hypot(ex, ey), eyaw, ref_pose
 
-    bx, by, cur_yaw, ex, ey, dist, eyaw = _read_err()
+    bx, by, cur_yaw, ex, ey, dist, eyaw, _ref0 = _read_err()
     if dist <= pos_tol_m and abs(eyaw) <= yaw_tol_rad:
         _refresh_base_pose(ctx)
         return True
@@ -944,7 +1051,7 @@ def _servo_base_to_world_pose(
     prev_vx, prev_vy, prev_wz = 0.0, 0.0, 0.0
     try:
         while True:
-            bx, by, cur_yaw, ex, ey, dist, eyaw = _read_err()
+            bx, by, cur_yaw, ex, ey, dist, eyaw, _ref_now = _read_err()
             if (
                 dist <= pos_tol_m
                 and abs(eyaw) <= yaw_tol_rad
@@ -985,20 +1092,22 @@ def _servo_base_to_world_pose(
         _publish_twist(0.0, 0.0, 0.0)
         if settle_timeout_s > 0.0:
             t_stop = float(now_fn())
-            prev_x, prev_y, prev_yaw, *_ = _read_err()
+            bx0, by0, cy0, *_rest0, ref_p0 = _read_err()
+            prev_x, prev_y, prev_yaw = _to_ref_xy_yaw(bx0, by0, cy0, ref_p0)
             settled_ticks = 0
             while True:
                 sleep_fn(dt_step)
                 _publish_twist(0.0, 0.0, 0.0)
-                bx, by, cur_yaw, *_ = _read_err()
-                step_xy = math.hypot(bx - prev_x, by - prev_y)
+                bx, by, cur_yaw, *_rest, ref_p = _read_err()
+                cur_x, cur_y, cur_y_ref = _to_ref_xy_yaw(bx, by, cur_yaw, ref_p)
+                step_xy = math.hypot(cur_x - prev_x, cur_y - prev_y)
                 step_yaw = abs(
                     math.atan2(
-                        math.sin(cur_yaw - prev_yaw),
-                        math.cos(cur_yaw - prev_yaw),
+                        math.sin(cur_y_ref - prev_yaw),
+                        math.cos(cur_y_ref - prev_yaw),
                     )
                 )
-                prev_x, prev_y, prev_yaw = bx, by, cur_yaw
+                prev_x, prev_y, prev_yaw = cur_x, cur_y, cur_y_ref
                 settled_ticks = (
                     settled_ticks + 1
                     if (step_xy <= 0.002 and step_yaw <= 0.003)
@@ -1009,12 +1118,16 @@ def _servo_base_to_world_pose(
                 ):
                     break
         _refresh_base_pose(ctx)
-        bx, by, _cy, _ex, _ey, dist, eyaw = _read_err()
+        bx, by, cy_end, _ex, _ey, dist, eyaw, ref_end = _read_err()
+        ref_note = ""
+        if ref_end is not None:
+            bx_r, by_r, _ = _to_ref_xy_yaw(bx, by, cy_end, ref_end)
+            ref_note = f" rel_ref=({bx_r:.3f}, {by_r:.3f})"
         log_detail(
             f"[Nav] {log_label} complete: err_xy={dist:.3f}m err_yaw={eyaw:.3f}rad "
-            f"-> base=({bx:.3f}, {by:.3f})"
+            f"-> base=({bx:.3f}, {by:.3f}){ref_note}"
         )
-        log_sub(f"{sub_prefix} -> ({bx:.3f}, {by:.3f}) err={dist * 1000.0:.0f}mm")
+        log_sub(f"{sub_prefix} -> ({bx:.3f}, {by:.3f}){ref_note} err={dist * 1000.0:.0f}mm")
     return True
 
 

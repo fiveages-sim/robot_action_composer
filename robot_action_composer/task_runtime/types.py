@@ -228,6 +228,22 @@ def is_navigation_skill(spec: BlockSpec) -> bool:
     return spec.skill.startswith("nav.")
 
 
+def block_requires_nav2(spec: BlockSpec) -> bool:
+    """Return False for pure direct-approach / direct-relative cmd_vel blocks that skip Nav2."""
+    if not is_navigation_skill(spec):
+        return False
+    p = spec.params
+    if spec.skill == "nav.navigate_to_object":
+        direct_dist = float(p.get("direct_approach_max_dist_m", 0.0) or 0.0)
+        has_via = bool(p.get("via_offsets")) or bool(p.get("via_world_waypoints"))
+        if direct_dist > 0.0 and not has_via:
+            return False
+    if spec.skill == "nav.navigate_relative":
+        if str(p.get("mode", "nav2") or "nav2").strip().lower() == "direct":
+            return False
+    return True
+
+
 def queue_has_navigation(blocks: Iterable[QueueBlock | Mapping[str, Any]]) -> bool:
     """Check parsed blocks or a rendered stream queue, stopping at the first nav skill."""
     def has_nav(block: QueueBlock | Mapping[str, Any]) -> bool:
@@ -237,3 +253,14 @@ def queue_has_navigation(blocks: Iterable[QueueBlock | Mapping[str, Any]]) -> bo
         return is_navigation_skill(spec)
 
     return any(has_nav(block) for block in blocks)
+
+
+def queue_requires_nav2(blocks: Iterable[QueueBlock | Mapping[str, Any]]) -> bool:
+    """Return True only when at least one nav block relies on the Nav2 stack/map TF."""
+    def needs_nav2(block: QueueBlock | Mapping[str, Any]) -> bool:
+        spec = block_spec_from_mapping(block) if isinstance(block, Mapping) else block
+        if isinstance(spec, ParallelSpec):
+            return any(block_requires_nav2(child) for child in spec.skills)
+        return block_requires_nav2(spec)
+
+    return any(needs_nav2(block) for block in blocks)

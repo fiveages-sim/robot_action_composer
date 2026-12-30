@@ -49,6 +49,7 @@ from robot_action_composer.task_runtime.types import (
     QueueBlock,
     is_navigation_skill,
     queue_has_navigation,
+    queue_requires_nav2,
     SkillPlan,
     block_spec_from_mapping,
 )
@@ -951,7 +952,7 @@ def run_task_queue(
         if reset_env:
             reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
             # Isaac GT odom TF can lag PhysX after STOP→PLAY; nav goals need map←base.
-            if queue_has_navigation(specs):
+            if queue_requires_nav2(specs):
                 _wait_nav_tf_ready(interface, sim_time=sim_time)
 
         _apply_restore_state_if_needed(
@@ -1095,7 +1096,7 @@ def run_task_queue_on_connected_interface(
         # Earlier segments' async judges must finish observing before the world is reset.
         wait_background_judge_finalizers()
         reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
-        if queue_has_navigation(specs):
+        if queue_requires_nav2(specs):
             _wait_nav_tf_ready(interface, sim_time=sim_time)
 
     _apply_restore_state_if_needed(
@@ -1290,7 +1291,7 @@ def run_task_queue_interactive_on_connected_interface(
 
     if reset_env:
         reset_queue_task_environment(specs=specs, runtime=runtime, robot_cfg=robot_cfg, sim_time=sim_time)
-        if queue_has_navigation(specs):
+        if queue_requires_nav2(specs):
             _wait_nav_tf_ready(interface, sim_time=sim_time)
 
     ctx = build_queue_runtime_context(

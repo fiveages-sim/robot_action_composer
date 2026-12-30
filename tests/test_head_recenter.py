@@ -103,3 +103,50 @@ def test_head_recenter_raises_when_head_pose_unavailable() -> None:
 
     with pytest.raises(RuntimeError, match="head_current_target"):
         fn(ctx, {"wait_timeout": 0.0})
+
+
+def test_send_mode_command_sets_head_gaze_auto_before_modes() -> None:
+    fn = get_skill("robot.send_mode_command")
+    events: list[tuple] = []
+
+    class _FakeModeInterface:
+        arm_controller = "/ocs2_wbc_controller"
+        MODE_SWITCH_SETTLE_TIME_SEC = 0.0
+
+        def set_node_parameters(self, *, full_node_name: str, parameters: dict) -> bool:
+            events.append(("params", full_node_name, dict(parameters)))
+            return True
+
+        def send_mode_command(self, cmd: str) -> None:
+            events.append(("mode", cmd))
+
+        def wait_until_mode_commands_applied(self, cmds, **_kwargs) -> bool:
+            events.append(("wait", list(cmds)))
+            return True
+
+    ctx = SimpleNamespace(
+        interface=_FakeModeInterface(),
+        sim_time=None,
+        scratch={},
+        use_stamped=True,
+        frame_id="base_footprint",
+    )
+    stages, _meta = fn(
+        ctx,
+        {
+            "commands": ["RIGHT_ARM_ENABLE", "LEFT_ARM_DISABLE", "HEAD_GAZE"],
+            "head_gaze_auto": True,
+            "head_gaze_ratio": 0.8,
+            "require_confirmed": True,
+        },
+    )
+
+    assert stages == []
+    assert events == [
+        ("params", "/ocs2_wbc_controller", {"head_gaze_auto": True, "head_gaze_ratio": 0.8}),
+        ("mode", "RIGHT_ARM_ENABLE"),
+        ("mode", "LEFT_ARM_DISABLE"),
+        ("mode", "HEAD_GAZE"),
+        ("wait", ["RIGHT_ARM_ENABLE", "LEFT_ARM_DISABLE", "HEAD_GAZE"]),
+    ]
+

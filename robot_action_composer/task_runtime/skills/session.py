@@ -293,12 +293,17 @@ def skill_send_mode_command(
         command / mode (str | list): 单条或列表；也可用 ``commands``。
             如 ``ARMS_COUPLED``、``BODY_TRACKING``、``BODY_FREE``、``BASE_LOCK``。
         commands (list, 可选): 多条模式命令，按顺序发布（与 ``command`` 二选一或合并）。
+        head_gaze_auto (bool, 可选): 若提供，在发送 mode 前写入控制器 ROS 参数
+            ``head_gaze_auto``（开启后单臂使能时 ``HEAD_GAZE`` 自动聚焦启用侧手臂）。
+        head_gaze_ratio (float, 可选): 若提供（``[0.0, 1.0]``），写入控制器 ROS 参数
+            ``head_gaze_ratio``（``0.0``=左手、``0.5``=双手中点、``1.0``=右手）。
         wait_for_state (bool, 可选): 是否等 current_state 确认，默认 True。
         wait_timeout (float, 可选): 全部命令确认超时（秒），默认 5.0。
         require_confirmed (bool, 可选): 为 true 时，current_state 未确认则抛错并中止后续队列。默认 false（只警告）。
         settle_time (float, 可选): 确认后（或跳过确认时）额外固定等待；
             接口内置约 0.1s，更大时补睡差额。
     """
+    import math
     import time
 
     cmds: list[str] = []
@@ -313,10 +318,32 @@ def skill_send_mode_command(
             cmds.extend(str(x).strip().upper() for x in raw if x is not None and str(x).strip())
         elif str(raw).strip():
             cmds.append(str(raw).strip().upper())
-    if not cmds:
+
+    gaze_params: dict[str, Any] = {}
+    if "head_gaze_auto" in params and params["head_gaze_auto"] is not None:
+        raw_auto = params["head_gaze_auto"]
+        if not isinstance(raw_auto, bool):
+            raise ValueError(
+                f"robot.send_mode_command: head_gaze_auto must be a bool, got {raw_auto!r}"
+            )
+        gaze_params["head_gaze_auto"] = raw_auto
+    if "head_gaze_ratio" in params and params["head_gaze_ratio"] is not None:
+        try:
+            ratio = float(params["head_gaze_ratio"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"robot.send_mode_command: head_gaze_ratio must be numeric, got {params['head_gaze_ratio']!r}"
+            ) from exc
+        if not math.isfinite(ratio) or ratio < 0.0 or ratio > 1.0:
+            raise ValueError(
+                f"robot.send_mode_command: head_gaze_ratio must be finite in [0.0, 1.0], got {ratio!r}"
+            )
+        gaze_params["head_gaze_ratio"] = ratio
+
+    if not cmds and not gaze_params:
         raise ValueError(
-            "robot.send_mode_command requires non-empty params.command / params.mode "
-            "or params.commands"
+            "robot.send_mode_command requires non-empty params.command / params.mode, "
+            "params.commands, or head_gaze_auto / head_gaze_ratio"
         )
 
     wait_for_state = bool(params.get("wait_for_state", True))
@@ -335,18 +362,45 @@ def skill_send_mode_command(
         settle_extra = max(0.0, settle_target - iface_settle)
 
     iface = ctx.interface
-    if not hasattr(iface, "send_mode_command"):
+    if cmds and not hasattr(iface, "send_mode_command"):
         raise RuntimeError("robot.send_mode_command: interface has no send_mode_command")
     sim_time = getattr(ctx, "sim_time", None)
     sleep_fn = sim_time.sleep if sim_time else time.sleep
     time_now_fn = sim_time.now_seconds if sim_time else None
+
+    if gaze_params:
+        ctrl = str(getattr(iface, "arm_controller", "") or "").strip()
+        setter = getattr(iface, "set_node_parameters", None)
+        if not ctrl or not callable(setter):
+            msg = (
+                f"robot.send_mode_command: cannot set {gaze_params!r} "
+                f"(arm_controller={ctrl!r}, has_setter={callable(setter)})"
+            )
+            if require_confirmed:
+                raise RuntimeError(msg)
+            log_warn(msg)
+        else:
+            param_ok = bool(setter(full_node_name=ctrl, parameters=gaze_params))
+            if param_ok:
+                log_detail(f"[Session] robot.send_mode_command set {ctrl} {gaze_params!r}")
+                if not cmds:
+                    log_sub(
+                        "params: "
+                        + ", ".join(f"{k}={v}" for k, v in gaze_params.items())
+                        + " -> OK"
+                    )
+            else:
+                msg = f"robot.send_mode_command: failed to set {ctrl} {gaze_params!r}"
+                if require_confirmed:
+                    raise RuntimeError(msg)
+                log_warn(msg)
 
     for command in cmds:
         iface.send_mode_command(command)
         log_detail(f"[Session] robot.send_mode_command command={command!r}")
 
     ok = True
-    if wait_for_state and hasattr(iface, "wait_until_mode_commands_applied"):
+    if cmds and wait_for_state and hasattr(iface, "wait_until_mode_commands_applied"):
         log_detail(
             f"[Session] robot.send_mode_command waiting up to {wait_timeout:.1f}s "
             f"for modes={cmds!r}"
@@ -361,7 +415,7 @@ def skill_send_mode_command(
         )
         if ok:
             log_detail(f"[Session] robot.send_mode_command wait_ok=True modes={cmds!r}")
-    elif wait_for_state and hasattr(iface, "wait_until_mode_command_applied"):
+    elif cmds and wait_for_state and hasattr(iface, "wait_until_mode_command_applied"):
         # 旧接口兜底：仍按批末一次确认最后一条
         ok = bool(
             iface.wait_until_mode_command_applied(
@@ -371,16 +425,22 @@ def skill_send_mode_command(
                 sleep_fn=sleep_fn,
             )
         )
-    if wait_for_state and not ok:
-        message = (
-            f"robot.send_mode_command: modes {cmds!r} not confirmed on "
-            f"/ocs2_wbc_controller/current_state within {wait_timeout:.1f}s"
-        )
-        if require_confirmed:
-            raise RuntimeError(message)
-        log_warn(message)
-    else:
-        log_sub(f"mode: {', '.join(cmds)} -> {'OK' if ok else 'SENT'}")
+    if cmds:
+        if wait_for_state and not ok:
+            message = (
+                f"robot.send_mode_command: modes {cmds!r} not confirmed on "
+                f"/ocs2_wbc_controller/current_state within {wait_timeout:.1f}s"
+            )
+            if require_confirmed:
+                raise RuntimeError(message)
+            log_warn(message)
+        else:
+            extra = (
+                " (" + ", ".join(f"{k}={v}" for k, v in gaze_params.items()) + ")"
+                if gaze_params
+                else ""
+            )
+            log_sub(f"mode: {', '.join(cmds)}{extra} -> {'OK' if ok else 'SENT'}")
 
     if settle_extra > 0.0:
         sleep_fn(settle_extra)
