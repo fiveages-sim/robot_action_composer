@@ -422,3 +422,31 @@ def test_navigate_to_object_object_frame_and_direct_approach(monkeypatch) -> Non
     assert abs(servo_calls[0][2] - 0.0) < 1e-6
 
 
+def test_navigate_to_pose_via_world_waypoints_uses_through_poses(monkeypatch) -> None:
+    through_calls: list[list[tuple[float, float, float]]] = []
+
+    def _fake_through(_ctx, *, waypoints_world, **_kw):
+        through_calls.append(list(waypoints_world))
+        return [], nav_mod._default_meta(_ctx)
+
+    monkeypatch.setattr(nav_mod, "_execute_world_nav_through_poses", _fake_through)
+    ctx = _make_ctx()
+    nav_mod.skill_navigate_to_pose(
+        ctx,
+        {
+            "x": 1.512,
+            "y": 0.95,
+            "yaw": 3.1415926,
+            "via_world_waypoints": [[0.60, 0.30, 0.62], [1.20, 0.85]],
+            "via_mode": "through",
+        },
+    )
+    assert len(through_calls) == 1
+    assert through_calls[0] == [
+        (0.60, 0.30, 0.62),
+        (1.20, 0.85, 3.1415926),
+        (1.512, 0.95, 3.1415926),
+    ]
+
+
+

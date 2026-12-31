@@ -224,6 +224,20 @@ class DryRun:
         self.attach: dict[str, tuple[str, np.ndarray]] = {}
         self.holders: dict[str, list[str]] = {}
         self.pair_rel: dict[str, np.ndarray] = {}
+        self._tip_from_parent: dict[str, np.ndarray] = {}
+        for side, pair in (world.ee_tip or {}).items():
+            if side in world.grippers:
+                self._tip_from_parent[side] = world.grippers[side].tip_from_parent
+            else:
+                parent = str(getattr(pair, "parent_prim", "") or "")
+                tip = str(getattr(pair, "tip_prim", "") or "")
+                if parent and tip:
+                    try:
+                        Tp = orthonormal(world.T0(parent))
+                        Tt = orthonormal(world.T0(tip))
+                        self._tip_from_parent[side] = np.linalg.inv(Tp) @ Tt
+                    except KeyError:
+                        pass
         self._seg: SegmentResult | None = None
         self._block = ""
         self._skill = ""
@@ -243,8 +257,8 @@ class DryRun:
             if path in (parent, tip):
                 p, R = self.robot.ee_world(side)
                 T = _T(p, R)
-                if path == tip and side in self.world.grippers:
-                    T = T @ self.world.grippers[side].tip_from_parent
+                if path == tip and side in self._tip_from_parent:
+                    T = T @ self._tip_from_parent[side]
                 return T
         if not self.base_path:
             return None
@@ -255,8 +269,8 @@ class DryRun:
         return self._robot_prim_T(self.base_path) @ rel
 
     def tip_T(self, side: str) -> np.ndarray:
-        g = self.world.grippers.get(side)
-        if g is None:
+        tip_rel = self._tip_from_parent.get(side)
+        if tip_rel is None:
             p, R = self.robot.ee_world(side)
             return _T(p, R)
         ee_tip_cfg = getattr(self.robot_cfg, "ee_tip", None) or {}
@@ -265,9 +279,9 @@ class DryRun:
         if raw_parent:
             pframe = raw_parent.replace("{arm}", side)
             if self.robot.model.has_frame(pframe):
-                return self.robot.T_world_frame(pframe) @ g.tip_from_parent
+                return self.robot.T_world_frame(pframe) @ tip_rel
         p, R = self.robot.ee_world(side)
-        return _T(p, R) @ g.tip_from_parent
+        return _T(p, R) @ tip_rel
 
     # ------------------------------------------------------------ issues
     def _issue(
@@ -552,6 +566,87 @@ class DryRun:
             self._grasp(side, prev)
         elif frac > prev + 0.3:
             self._release(side)
+
+    def _grasp_dex_hand(self, sides: Sequence[str]) -> None:
+        """Attach nearest movable rigid body engaged by dex-hand palm/fingers."""
+        active = [s for s in sides if s in ("left", "right")]
+        if not active or not self.world.bodies:
+            return
+        tips = {s: self.tip_T(s) for s in active}
+        best: str | None = None
+        best_score = math.inf
+        for body in self.world.bodies:
+            pts = self.world.body_points_world(body)
+            if len(pts) == 0:
+                continue
+            if len(active) == 2:
+                p_l, p_r = tips["left"][:3, 3], tips["right"][:3, 3]
+                d_l = float(np.linalg.norm(pts - p_l, axis=1).min())
+                d_r = float(np.linalg.norm(pts - p_r, axis=1).min())
+                mid = 0.5 * (p_l + p_r)
+                T_b = self.world.body_T(body)
+                d_mid = float(np.linalg.norm(T_b[:3, 3] - mid))
+                if d_l <= 0.085 and d_r <= 0.085 and d_mid <= 0.16:
+                    score = max(d_l, d_r) + 0.5 * d_mid
+                    if score < best_score:
+                        best, best_score = body, score
+            else:
+                s = active[0]
+                p_s = tips[s][:3, 3]
+                d_s = float(np.linalg.norm(pts - p_s, axis=1).min())
+                if d_s <= 0.085 and d_s < best_score:
+                    best, best_score = body, d_s
+        if best is None:
+            self._issue("WARN", "GRASP_EMPTY", f"dex_hand ({'+'.join(active)}) closes on nothing (no object near palm)")
+            return
+        for s in active:
+            Tinv = np.linalg.inv(tips[s])
+            self.attach[s] = (best, Tinv @ self.world.body_T(best))
+            holders = self.holders.setdefault(best, [])
+            if s not in holders:
+                holders.append(s)
+        holders = self.holders.get(best, [])
+        if len(holders) >= 2:
+            Ta, Tb = _T(*self.robot.ee_world(holders[0])), _T(*self.robot.ee_world(holders[1]))
+            self.pair_rel[best] = np.linalg.inv(Ta) @ Tb
+
+    def _emulate_dex_hand(self, params: Mapping[str, Any]) -> None:
+        from robot_action_composer.task_runtime.skills.dex_hand import _resolve_hand_pose_positions  # noqa: PLC0415
+
+        arm = str(params.get("arm") or "both").strip().lower()
+        if arm not in ("left", "right", "both"):
+            raise ValueError(f"dex_hand.set_pose: invalid arm {arm!r}")
+        sides = ("left", "right") if arm == "both" else (arm,)
+        pose_name = str(params.get("pose") or "").strip().lower()
+        closing_sides: list[str] = []
+        opening_sides: list[str] = []
+        for side in sides:
+            q = _resolve_hand_pose_positions(params, side=side)
+            side_pose = str(params.get(f"{side}_pose") or pose_name).strip().lower()
+            if side_pose in ("open", "open_flat"):
+                is_open = True
+            elif side_pose in ("palm_clamp", "clamp", "power_grasp", "close", "pinch_edge"):
+                is_open = False
+            else:
+                finger_vals = q[3:] if len(q) > 3 else q
+                is_open = (sum(abs(float(v)) for v in finger_vals) / max(len(finger_vals), 1)) < 0.12
+            prev = self.robot.grip_open.get(side, 1.0)
+            target_open = 1.0 if is_open else 0.2
+            self.robot.grip_open[side] = target_open
+            if target_open < prev - 0.3:
+                closing_sides.append(side)
+            elif target_open > prev + 0.3:
+                opening_sides.append(side)
+        self._stage = f"dex_hand:{pose_name or 'custom'}({arm})"
+        self._clear_acc = {}
+        if closing_sides:
+            self._grasp_dex_hand(closing_sides)
+            self._check_state(None, check_held_env=False)
+        for s in opening_sides:
+            self._release(s)
+        if opening_sides:
+            self._check_state(None, check_held_env=True)
+        self._record(None)
 
     # --------------------------------------------------------------- motion
     def _base_free(self) -> bool:
@@ -912,6 +1007,8 @@ class DryRun:
                         self._emulate_modes(params)
                     elif spec.skill == "robot.fsm_command":
                         self._emulate_fsm(params)
+                    elif spec.skill == "dex_hand.set_pose":
+                        self._emulate_dex_hand(params)
                     elif spec.skill.startswith(("robot.", "env.", "joint.")):
                         self._stage = "skipped"
                         self._issue("INFO", "SKILL_EMULATION_SKIPPED", f"{spec.skill} has no offline model; ignored")

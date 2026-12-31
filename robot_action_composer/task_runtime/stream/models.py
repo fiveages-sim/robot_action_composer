@@ -143,6 +143,7 @@ class JudgePolicySpec:
     place_tol_xy_m: float = 0.08
     place_tol_z_m: float = 0.04
     place_tilt_max_deg: float = 12.0
+    place_tilt_fail_deg: float | None = None
     max_z_plunge_during_spread_m: float = 0.004
     short_circuit_sim_artifact: bool = False
     ee_pos_conflict_m: float = 0.05
@@ -166,6 +167,9 @@ class RobotPosturesSpec:
     pick_approach_distance_l0: float = 0.45
     pick_approach_distance: float = 0.52
     pick_approach_distance_bimanual: float | None = None
+    pick_approach_distance_inner: float | None = None
+    place_approach_distance: float = 0.45
+    place_approach_distance_inner: float | None = None
     pick_lateral_offset: float = 0.0
     second_pick_offset_x: float = 0.011
     bimanual_pick_offset_x: float = 0.0125
@@ -174,6 +178,44 @@ class RobotPosturesSpec:
     recenter_position_delta: Vec3 = (-0.12, 0.0, 0.11)
     layer_recenter_deltas: dict[int, Vec3] = field(default_factory=dict)
     layer_recenter_body_positions: dict[int, Vec3] = field(default_factory=dict)
+    waist_turn_place_enabled: bool = False
+    waist_turn_yaw_rad: float = 3.10
+    waist_turn_min_layer: int = 0
+    waist_turn_layer_body_positions: dict[int, tuple[float, ...]] = field(default_factory=dict)
+    waist_turn_approach_distance_by_layer: dict[int, float] = field(default_factory=dict)
+    waist_turn_approach_distance_inner_by_layer: dict[int, float] = field(default_factory=dict)
+    inner_row_body_lock_min_layer: int | None = None
+    inner_row_layer_body_positions: dict[int, tuple[float, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WorkzoneSpec:
+    """Configuration for continuous ground-truth workzone triggering (``stream.mode: workzone``)."""
+
+    zone_id: str = "workbench"
+    object_key: str = "workbench"
+    sink_object_key: str = "outfeed_belt"
+    roi_x: tuple[float, float] = (-1.45, -0.35)
+    roi_y: tuple[float, float] = (-0.92, -0.10)
+    roi_z: tuple[float, float] = (0.80, 1.25)
+    # Optional outfeed/exclusion frame in world XY to exclude items already on outfeed belt:
+    # (origin_x, origin_y, yaw_rad, u_min, u_max, v_min, v_max)
+    exclude_oriented_box: tuple[float, float, float, float, float, float, float] | None = None
+    settle_s: float = 0.6
+    waybill_local_axis: Vec3 = (0.0, 0.0, 1.0)
+    waybill_up_cos_min: float = 0.78
+    waybill_down_cos_max: float = -0.78
+    default_item_size: Vec3 = (0.21, 0.21, 0.09)
+    palm_contact_margin_m: float = 0.004
+    outfeed_world_xy: tuple[float, float] = (-0.35, -0.855)
+    outfeed_yaw_rad: float = -0.2818
+    # Aim point on outfeed_belt for the waybill_up sweep (defaults to outfeed_world_xy when unset).
+    sweep_outfeed_world_xy: tuple[float, float] | None = None
+    workbench_flip_world_xy: tuple[float, float] = (-0.92, -0.42)
+    verify_waybill_up: bool = True
+    verify_waybill_cos_min: float = 0.75
+    verify_left_workzone: bool = True
+    keep_alive_when_empty: bool = True
 
 
 @dataclass(frozen=True)
@@ -189,6 +231,8 @@ class StreamConfig:
     robot_postures: dict[str, RobotPosturesSpec] = field(default_factory=dict)
     # ``{binding_name: {str(binding_value): {extra_binding: value, ...}}}``; merged into every job's bindings.
     binding_variants: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    mode: Literal["pallet", "workzone"] = "pallet"
+    workzone: WorkzoneSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -216,6 +260,8 @@ class ItemState:
     slot: tuple[int, int] | None = None
     layer: int | None = None
     in_parking: bool = False
+    settled_s: float = 0.0
+    size: Vec3 | None = None
 
 
 @dataclass(frozen=True)
@@ -404,6 +450,10 @@ def _parse_robot_postures_entry(raw: Mapping[str, Any], *, robot_key: str) -> Ro
             layer_recenter_body[int(layer_idx)] = _as_vec3(vals, (0.0, 0.0, 0.0))
     raw_bi_dist = raw.get("pick_approach_distance_bimanual")
     pick_approach_distance_bimanual = float(raw_bi_dist) if raw_bi_dist is not None else None
+    raw_pick_inner = raw.get("pick_approach_distance_inner")
+    pick_approach_distance_inner = float(raw_pick_inner) if raw_pick_inner is not None else None
+    raw_place_inner = raw.get("place_approach_distance_inner")
+    place_approach_distance_inner = float(raw_place_inner) if raw_place_inner is not None else None
     return RobotPosturesSpec(
         layer_body_positions=layer_body,
         retract_body_positions=_as_float_tuple(
@@ -437,6 +487,9 @@ def _parse_robot_postures_entry(raw: Mapping[str, Any], *, robot_key: str) -> Ro
         pick_approach_distance_l0=float(raw.get("pick_approach_distance_l0", 0.45)),
         pick_approach_distance=float(raw.get("pick_approach_distance", 0.52)),
         pick_approach_distance_bimanual=pick_approach_distance_bimanual,
+        pick_approach_distance_inner=pick_approach_distance_inner,
+        place_approach_distance=float(raw.get("place_approach_distance", 0.45)),
+        place_approach_distance_inner=place_approach_distance_inner,
         pick_lateral_offset=max(0.0, float(raw.get("pick_lateral_offset", 0.0))),
         second_pick_offset_x=float(raw.get("second_pick_offset_x", 0.011)),
         bimanual_pick_offset_x=float(raw.get("bimanual_pick_offset_x", 0.0125)),
@@ -445,6 +498,36 @@ def _parse_robot_postures_entry(raw: Mapping[str, Any], *, robot_key: str) -> Ro
         recenter_position_delta=_as_vec3(raw.get("recenter_position_delta"), (-0.12, 0.0, 0.11)),
         layer_recenter_deltas=layer_recenter,
         layer_recenter_body_positions=layer_recenter_body,
+        waist_turn_place_enabled=bool(raw.get("waist_turn_place_enabled", False)),
+        waist_turn_yaw_rad=float(raw.get("waist_turn_yaw_rad", 3.10)),
+        waist_turn_min_layer=max(0, int(raw.get("waist_turn_min_layer", 0))),
+        waist_turn_layer_body_positions={
+            int(k): _as_float_tuple(
+                v,
+                field_name=f"stream.robot_postures.{robot_key}.waist_turn_layer_body_positions.{k}",
+            )
+            for k, v in (raw.get("waist_turn_layer_body_positions") or {}).items()
+        },
+        waist_turn_approach_distance_by_layer={
+            int(k): float(v)
+            for k, v in (raw.get("waist_turn_approach_distance_by_layer") or {}).items()
+        },
+        waist_turn_approach_distance_inner_by_layer={
+            int(k): float(v)
+            for k, v in (raw.get("waist_turn_approach_distance_inner_by_layer") or {}).items()
+        },
+        inner_row_body_lock_min_layer=(
+            max(0, int(raw["inner_row_body_lock_min_layer"]))
+            if raw.get("inner_row_body_lock_min_layer") is not None
+            else None
+        ),
+        inner_row_layer_body_positions={
+            int(k): _as_float_tuple(
+                v,
+                field_name=f"stream.robot_postures.{robot_key}.inner_row_layer_body_positions.{k}",
+            )
+            for k, v in (raw.get("inner_row_layer_body_positions") or {}).items()
+        },
     )
 
 
@@ -482,6 +565,54 @@ def _parse_binding_variants(raw: Any) -> dict[str, dict[str, dict[str, Any]]]:
     return out
 
 
+def _as_range2(raw: Any, default: tuple[float, float], *, name: str) -> tuple[float, float]:
+    lo, hi = _as_vec2(raw, default)
+    if lo > hi:
+        raise ValueError(f"{name} range must have min <= max, got [{lo}, {hi}]")
+    return (lo, hi)
+
+
+def _parse_workzone(raw: Any) -> WorkzoneSpec:
+    if not isinstance(raw, Mapping):
+        raise ValueError("stream.workzone must be a mapping when stream.mode == 'workzone'")
+    excl_raw = raw.get("exclude_oriented_box")
+    excl_box: tuple[float, float, float, float, float, float, float] | None = None
+    if excl_raw is not None:
+        if not isinstance(excl_raw, (list, tuple)) or len(excl_raw) != 7:
+            raise ValueError(
+                "stream.workzone.exclude_oriented_box must be "
+                "[ox, oy, yaw_rad, u_min, u_max, v_min, v_max]"
+            )
+        excl_box = tuple(float(v) for v in excl_raw)  # type: ignore[assignment]
+    return WorkzoneSpec(
+        zone_id=str(raw.get("zone_id") or "workbench").strip() or "workbench",
+        object_key=str(raw.get("object_key") or "workbench").strip() or "workbench",
+        sink_object_key=str(raw.get("sink_object_key") or "outfeed_belt").strip() or "outfeed_belt",
+        roi_x=_as_range2(raw.get("roi_x"), (-1.45, -0.35), name="stream.workzone.roi_x"),
+        roi_y=_as_range2(raw.get("roi_y"), (-0.92, -0.10), name="stream.workzone.roi_y"),
+        roi_z=_as_range2(raw.get("roi_z"), (0.80, 1.25), name="stream.workzone.roi_z"),
+        exclude_oriented_box=excl_box,
+        settle_s=max(0.0, float(raw.get("settle_s", 0.6))),
+        waybill_local_axis=_as_vec3(raw.get("waybill_local_axis"), (0.0, 0.0, 1.0)),
+        waybill_up_cos_min=float(raw.get("waybill_up_cos_min", 0.78)),
+        waybill_down_cos_max=float(raw.get("waybill_down_cos_max", -0.78)),
+        default_item_size=_as_vec3(raw.get("default_item_size"), (0.21, 0.21, 0.09)),
+        palm_contact_margin_m=float(raw.get("palm_contact_margin_m", 0.004)),
+        outfeed_world_xy=_as_vec2(raw.get("outfeed_world_xy"), (-0.35, -0.855)),
+        outfeed_yaw_rad=float(raw.get("outfeed_yaw_rad", -0.2818)),
+        sweep_outfeed_world_xy=(
+            _as_vec2(raw.get("sweep_outfeed_world_xy"), (0.0, 0.0))
+            if raw.get("sweep_outfeed_world_xy") is not None
+            else None
+        ),
+        workbench_flip_world_xy=_as_vec2(raw.get("workbench_flip_world_xy"), (-0.92, -0.42)),
+        verify_waybill_up=bool(raw.get("verify_waybill_up", True)),
+        verify_waybill_cos_min=float(raw.get("verify_waybill_cos_min", 0.75)),
+        verify_left_workzone=bool(raw.get("verify_left_workzone", True)),
+        keep_alive_when_empty=bool(raw.get("keep_alive_when_empty", True)),
+    )
+
+
 def parse_stream_config(
     task_entry: Mapping[str, Any],
     *,
@@ -499,6 +630,12 @@ def parse_stream_config(
             sc = presets.get(scene)
             if isinstance(sc, Mapping) and isinstance(sc.get("stream"), Mapping):
                 merged = deep_merge_dicts(merged, sc["stream"])
+
+    mode_raw = str(merged.get("mode") or "pallet").strip().lower()
+    if mode_raw not in ("pallet", "workzone"):
+        raise ValueError(f"stream.mode must be 'pallet' or 'workzone', got {mode_raw!r}")
+    mode: Literal["pallet", "workzone"] = mode_raw  # type: ignore[assignment]
+    workzone = _parse_workzone(merged.get("workzone")) if mode == "workzone" else None
 
     raw_items = merged.get("items") or {}
     if not isinstance(raw_items, Mapping):
@@ -528,10 +665,32 @@ def parse_stream_config(
     raw_sinks = merged.get("sinks") or ()
     sources = tuple(_parse_zone(s, role="source") for s in raw_sources if isinstance(s, Mapping))
     sinks = tuple(_parse_zone(s, role="sink") for s in raw_sinks if isinstance(s, Mapping))
-    if not sources:
-        raise ValueError("stream requires at least one entry in 'sources'")
-    if not sinks:
-        raise ValueError("stream requires at least one entry in 'sinks'")
+    if mode == "pallet":
+        if not sources:
+            raise ValueError("stream requires at least one entry in 'sources'")
+        if not sinks:
+            raise ValueError("stream requires at least one entry in 'sinks'")
+    elif workzone is not None:
+        if not sources:
+            sources = (
+                PalletZoneSpec(
+                    zone_id=workzone.zone_id,
+                    object_key=workzone.object_key,
+                    role="source",
+                    layout=(1, 1),
+                    max_layers=1,
+                ),
+            )
+        if not sinks:
+            sinks = (
+                PalletZoneSpec(
+                    zone_id=workzone.sink_object_key,
+                    object_key=workzone.sink_object_key,
+                    role="sink",
+                    layout=(1, 1),
+                    max_layers=1,
+                ),
+            )
 
     seen_zone_ids: set[str] = set()
     for z in (*sources, *sinks):
@@ -605,6 +764,11 @@ def parse_stream_config(
         place_tol_xy_m=max(0.0, float(raw_judge.get("place_tol_xy_m", 0.08))),
         place_tol_z_m=max(0.0, float(raw_judge.get("place_tol_z_m", 0.04))),
         place_tilt_max_deg=max(0.0, float(raw_judge.get("place_tilt_max_deg", 12.0))),
+        place_tilt_fail_deg=(
+            max(0.0, float(raw_judge["place_tilt_fail_deg"]))
+            if raw_judge.get("place_tilt_fail_deg") is not None
+            else None
+        ),
         max_z_plunge_during_spread_m=max(0.0, float(raw_judge.get("max_z_plunge_during_spread_m", 0.004))),
         short_circuit_sim_artifact=bool(raw_judge.get("short_circuit_sim_artifact", False)),
         ee_pos_conflict_m=max(0.005, float(raw_judge.get("ee_pos_conflict_m", 0.05))),
@@ -634,4 +798,6 @@ def parse_stream_config(
         judge=judge,
         robot_postures=robot_postures,
         binding_variants=_parse_binding_variants(merged.get("binding_variants")),
+        mode=mode,
+        workzone=workzone,
     )

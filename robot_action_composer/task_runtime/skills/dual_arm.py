@@ -791,21 +791,23 @@ def _bimanual_object_aligned_place_stages(
             body_frame_id=body_frame_id,
         )
     )
-    stages.append(
-        StageTarget(
-            name="PlaceObj-3-Release",
-            left=ArmTarget(pose=_pose_with_xyz_quat(p_l_seat, q_l_seat), gripper=gripper_open),
-            right=ArmTarget(pose=_pose_with_xyz_quat(p_r_seat, q_r_seat), gripper=gripper_open),
-            frame_id=motion_frame,
-            skip_gripper_command=False,
-            wait_gripper_settle=True,
-            wait_gripper_open_min=(0.95 if gripper_open >= 0.5 else None),
-            hold_current_pose=True,
-            skip_arrival_check=True,
-            body_pose=body_pose,
-            body_frame_id=body_frame_id,
+    skip_release_gripper = bool(params.get("skip_gripper_command", False))
+    if not skip_release_gripper:
+        stages.append(
+            StageTarget(
+                name="PlaceObj-3-Release",
+                left=ArmTarget(pose=_pose_with_xyz_quat(p_l_seat, q_l_seat), gripper=gripper_open),
+                right=ArmTarget(pose=_pose_with_xyz_quat(p_r_seat, q_r_seat), gripper=gripper_open),
+                frame_id=motion_frame,
+                skip_gripper_command=False,
+                wait_gripper_settle=True,
+                wait_gripper_open_min=(0.95 if gripper_open >= 0.5 else None),
+                hold_current_pose=True,
+                skip_arrival_check=True,
+                body_pose=body_pose,
+                body_frame_id=body_frame_id,
+            )
         )
-    )
     if _is_nonzero_vec3(post_rel_delta):
         stages.append(
             StageTarget(
@@ -1350,6 +1352,46 @@ def _pallet_hand_mid_target(
     )
     local = cell_center(frame, layout, slot)
     cx, cy = parent_xy(frame, local)
+    support_prim = str(params.get("support_prim_path") or "").strip()
+    support_key = str(params.get("support_object_key") or "").strip()
+    if layer >= 1 and (support_prim or support_key):
+        support_path = support_prim or ""
+        if not support_path and support_key and isinstance(ctx.objects, Mapping) and support_key in ctx.objects:
+            support_path = resolve_object_prim_path(
+                {"object_key": support_key},
+                objects=ctx.objects,
+                prim_param="object_prim_path",
+                key_params="object_key",
+                required=False,
+                label=f"{label} support_crate",
+            ) or ""
+        if support_path:
+            try:
+                sup_pose = _pose_in_motion_frame(
+                    ctx,
+                    prim_path=support_path,
+                    motion_frame=motion_frame,
+                    object_role="place_support_crate",
+                    label=label,
+                    params=params,
+                )
+                ox = float(sup_pose.position.x) - cx
+                oy = float(sup_pose.position.y) - cy
+                max_shift = float(params.get("support_xy_max_shift_m", 0.030))
+                shift_mag = math.hypot(ox, oy)
+                if math.isfinite(shift_mag) and shift_mag > 1e-6:
+                    if shift_mag > max_shift > 0.0:
+                        scale = max_shift / shift_mag
+                        ox *= scale
+                        oy *= scale
+                    cx += ox
+                    cy += oy
+                    log_detail(
+                        f"[{label}] aligned L{layer} slot={list(slot)} XY to support crate "
+                        f"{support_key or support_path!r} (shift=({ox * 1000.0:+.1f},{oy * 1000.0:+.1f})mm)"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log_warn(f"[{label}] support crate {support_key or support_path!r} lookup skipped: {exc}")
     top_pose = _pose_in_motion_frame(
         ctx,
         prim_path=_surface_child(pallet_path, "top"),

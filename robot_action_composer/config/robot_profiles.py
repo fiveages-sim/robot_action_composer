@@ -13,14 +13,36 @@ def default_motion_ros2_interface(
     *,
     pose_position_threshold: float = 0.02,
     pose_orientation_threshold: float = 0.05,
+    namespace: str = "",
+    topic_prefix: str = "",
+    node_name: str | None = None,
+    discovery_timeout: float | None = None,
+    connect_ready_timeout: float | None = None,
 ) -> ROS2RobotInterfaceConfig:
     """Minimal ROS2 interface config; ``connect()`` auto-detects topics and bimanual layout."""
     from ros2_robot_interface import ROS2RobotInterfaceConfig
 
-    return ROS2RobotInterfaceConfig(
-        pose_position_threshold=pose_position_threshold,
-        pose_orientation_threshold=pose_orientation_threshold,
-    )
+    ns_clean = str(namespace or "").strip().strip("/")
+    prefix_clean = str(topic_prefix or "").strip()
+    if ns_clean and not prefix_clean:
+        prefix_clean = f"/{ns_clean}"
+
+    kwargs: dict[str, object] = {
+        "pose_position_threshold": pose_position_threshold,
+        "pose_orientation_threshold": pose_orientation_threshold,
+    }
+    if ns_clean:
+        kwargs["namespace"] = ns_clean
+    if prefix_clean:
+        kwargs["topic_prefix"] = prefix_clean
+    if node_name:
+        kwargs["node_name"] = str(node_name).strip()
+    if discovery_timeout is not None:
+        kwargs["discovery_timeout"] = float(discovery_timeout)
+    if connect_ready_timeout is not None:
+        kwargs["connect_ready_timeout"] = float(connect_ready_timeout)
+
+    return ROS2RobotInterfaceConfig(**kwargs)
 
 
 @dataclass(frozen=True)

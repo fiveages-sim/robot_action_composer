@@ -642,7 +642,8 @@ class OfflineUsdBackend:
             out[e] = (p, q, 0.0)
         return out
 
-    def get_prim_relative_pose(self, parent_prim_path: str, tip_prim_path: str, *, timeout: float = 8.0):
+    def get_prim_relative_pose(self, parent_prim_path: str, tip_prim_path: str, *, timeout: float = 8.0, live: bool = False, **_kwargs: Any):
+        del live, _kwargs
         del timeout
         Tp = orthonormal(self.world.T0(parent_prim_path))
         Tt = orthonormal(self.world.T0(tip_prim_path))

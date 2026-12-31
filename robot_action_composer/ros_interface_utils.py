@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from geometry_msgs.msg import Pose
@@ -16,6 +17,8 @@ def build_ros2_interface_from_robot_cfg(robot_cfg: Any) -> ROS2RobotInterface:
     cfg = getattr(robot_cfg, "ros2_interface", None)
     if cfg is None:
         cfg = ROS2RobotInterfaceConfig()
+    else:
+        cfg = copy.deepcopy(cfg)
     return ROS2RobotInterface(cfg)
 
 

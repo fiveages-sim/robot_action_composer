@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from fnmatch import fnmatch
 import math
+import time
 from typing import Any
 
 from robot_action_composer.sim_backend.base import QuatXyzw, SimBackend, Vec3, get_sim_backend
@@ -22,6 +23,7 @@ from robot_action_composer.task_runtime.stream.models import (
     PalletOccupancy,
     PalletZoneSpec,
     StreamConfig,
+    WorkzoneSpec,
     WorldSnapshot,
     parking_slot_index,
 )
@@ -40,6 +42,49 @@ def _quat_z_cos(quat_xyzw: QuatXyzw) -> float:
         return 1.0
     inv_n2 = 1.0 / n2
     return 1.0 - 2.0 * (qx * qx + qy * qy) * inv_n2
+
+
+def waybill_world_normal(quat_xyzw: QuatXyzw, local_axis: Vec3 = (0.0, 0.0, 1.0)) -> Vec3:
+    """Rotate ``local_axis`` by quaternion ``xyzw`` into world coordinates."""
+    qx, qy, qz, qw = (
+        float(quat_xyzw[0]),
+        float(quat_xyzw[1]),
+        float(quat_xyzw[2]),
+        float(quat_xyzw[3]),
+    )
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if n < 1e-12:
+        ax, ay, az = float(local_axis[0]), float(local_axis[1]), float(local_axis[2])
+        an = math.sqrt(ax * ax + ay * ay + az * az) or 1.0
+        return (ax / an, ay / an, az / an)
+    qx, qy, qz, qw = qx / n, qy / n, qz / n, qw / n
+    ax, ay, az = float(local_axis[0]), float(local_axis[1]), float(local_axis[2])
+    an = math.sqrt(ax * ax + ay * ay + az * az) or 1.0
+    ax, ay, az = ax / an, ay / an, az / an
+    # v' = v + 2*w*(q_xyz x v) + 2*(q_xyz x (q_xyz x v))
+    tx = 2.0 * (qy * az - qz * ay)
+    ty = 2.0 * (qz * ax - qx * az)
+    tz = 2.0 * (qx * ay - qy * ax)
+    rx = ax + qw * tx + (qy * tz - qz * ty)
+    ry = ay + qw * ty + (qz * tx - qx * tz)
+    rz = az + qw * tz + (qx * ty - qy * tx)
+    return (rx, ry, rz)
+
+
+def point_in_workzone(pos: Vec3, wz: WorkzoneSpec) -> bool:
+    """Check whether world point ``pos`` lies inside ``wz`` ROI and outside its exclude box."""
+    x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
+    if not (wz.roi_x[0] <= x <= wz.roi_x[1] and wz.roi_y[0] <= y <= wz.roi_y[1] and wz.roi_z[0] <= z <= wz.roi_z[1]):
+        return False
+    if wz.exclude_oriented_box is not None:
+        ox, oy, yaw, umin, umax, vmin, vmax = wz.exclude_oriented_box
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy = x - ox, y - oy
+        u = c * dx + s * dy
+        v = -s * dx + c * dy
+        if umin <= u <= umax and vmin <= v <= vmax:
+            return False
+    return True
 
 
 def _yaw_from_quat_xyzw(q: QuatXyzw) -> float:
@@ -65,19 +110,33 @@ class WorldStateObserver:
         objects: Mapping[str, Any] | None,
         base_link_entity_path: str,
         backend: SimBackend | None = None,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
         self._objects = objects or {}
         self._base_link_entity_path = normalize_prim_path(base_link_entity_path)
         self._backend = backend
+        self._clock_fn = clock_fn or time.monotonic
         self._geometries: dict[str, PalletGeometry] | None = None
         self._tracked_items: list[tuple[str, str, str]] | None = None  # (key, prim_path, category)
+        self._settled_since: dict[str, float] = {}
 
     def _sim(self) -> SimBackend:
         return self._backend if self._backend is not None else get_sim_backend()
 
+    def _item_size_from_objects(self, key: str) -> Vec3 | None:
+        entry = self._objects.get(key)
+        if isinstance(entry, Mapping):
+            raw = entry.get("size")
+            if isinstance(raw, (list, tuple)) and len(raw) == 3:
+                return (float(raw[0]), float(raw[1]), float(raw[2]))
+        return None
+
     def _ensure_pallet_geometries(self) -> dict[str, PalletGeometry]:
         if self._geometries is not None:
+            return self._geometries
+        if self._config.mode == "workzone":
+            self._geometries = {}
             return self._geometries
         sim = self._sim()
         geoms: dict[str, PalletGeometry] = {}
@@ -190,6 +249,8 @@ class WorldStateObserver:
         raw_poses = sim.get_entity_poses_world(prim_list)
 
         wf = self._config.world_flow
+        wz = self._config.workzone if self._config.mode == "workzone" else None
+        now = float(self._clock_fn())
         stacks_by_zone: dict[str, dict[tuple[int, int], list[ItemState]]] = {
             zid: {} for zid in geoms
         }
@@ -200,17 +261,32 @@ class WorldStateObserver:
                 continue
             pos, quat, speed = raw_poses[prim]
             upright = _quat_z_cos(quat) >= self._config.items.upright_cos_min
-            zone_id, slot, layer = self._classify_pallet_placement(geoms, pos)
-
-            # Off-pallet items sitting on a parking grid cell are pool inventory; a crate knocked onto
-            # the floor elsewhere is not.
-            in_parking = (
-                zone_id is None
-                and wf.enabled
-                and upright
-                and speed <= self._config.items.settled_speed_max
-                and parking_slot_index(wf, pos) is not None
-            )
+            settled_s = 0.0
+            if wz is not None:
+                in_wz = point_in_workzone(pos, wz)
+                zone_id = wz.zone_id if in_wz else None
+                slot, layer = ((0, 0), 0) if in_wz else (None, None)
+                if in_wz and speed <= self._config.items.settled_speed_max:
+                    t0 = self._settled_since.get(key)
+                    if t0 is None:
+                        self._settled_since[key] = now
+                        settled_s = 0.0
+                    else:
+                        settled_s = max(0.0, now - t0)
+                else:
+                    self._settled_since.pop(key, None)
+                in_parking = False
+            else:
+                zone_id, slot, layer = self._classify_pallet_placement(geoms, pos)
+                # Off-pallet items sitting on a parking grid cell are pool inventory; a crate knocked onto
+                # the floor elsewhere is not.
+                in_parking = (
+                    zone_id is None
+                    and wf.enabled
+                    and upright
+                    and speed <= self._config.items.settled_speed_max
+                    and parking_slot_index(wf, pos) is not None
+                )
             state = ItemState(
                 key=key,
                 prim_path=prim,
@@ -223,9 +299,11 @@ class WorldStateObserver:
                 slot=slot,
                 layer=layer,
                 in_parking=in_parking,
+                settled_s=settled_s,
+                size=self._item_size_from_objects(key),
             )
             items_map[key] = state
-            if zone_id is not None and slot is not None:
+            if wz is None and zone_id is not None and slot is not None:
                 stacks_by_zone[zone_id].setdefault(slot, []).append(state)
 
         # Sort stacks bottom-to-top by Z and assign clean contiguous stack layer indices.
@@ -315,3 +393,31 @@ class WorldStateObserver:
                 f"(z={item.position[2]:.3f}, expected={expected_z:.3f})",
             )
         return True, f"slot={list(expected_slot)} layer={expected_layer} err_xy={err_xy:.3f}m err_z={err_z:.3f}m"
+
+    def verify_workzone_outcome(
+        self,
+        snapshot: WorldSnapshot,
+        *,
+        item_key: str,
+        wz: WorkzoneSpec,
+    ) -> tuple[bool, str]:
+        """Verify processed workzone item left the workbench upright with waybill UP."""
+        item = snapshot.items.get(item_key)
+        if item is None:
+            return False, f"item {item_key!r} missing from snapshot"
+        if float(item.position[2]) < 0.40:
+            return False, f"item {item_key!r} dropped to floor (z={item.position[2]:.3f}m)"
+        if wz.verify_left_workzone and point_in_workzone(item.position, wz):
+            return (
+                False,
+                f"item {item_key!r} still inside workzone {wz.zone_id!r} "
+                f"(pos=({item.position[0]:.3f},{item.position[1]:.3f},{item.position[2]:.3f}))",
+            )
+        wn = waybill_world_normal(item.orientation, wz.waybill_local_axis)
+        cos_z = float(wn[2])
+        if wz.verify_waybill_up and cos_z < wz.verify_waybill_cos_min:
+            return (
+                False,
+                f"item {item_key!r} waybill not facing up (cos_z={cos_z:+.3f} < {wz.verify_waybill_cos_min:.2f})",
+            )
+        return True, f"left_workzone=True waybill_cos_z={cos_z:+.3f} pos=({item.position[0]:.3f},{item.position[1]:.3f},{item.position[2]:.3f})"

@@ -251,7 +251,60 @@ def run_preflight(
         if scene_name == "__all__" and idx > 0:
             dry = DryRun(world=world, model=model, robot_cfg=robot_cfg, cfg=cfg, custom_locked=dry.custom_locked)
             world.overrides.clear()
-        runtime, merged_queue = _build_runtime_for_scene(task_entry=entry, scene=sname, allowed=allowed)
+        if isinstance(entry.get("stream"), Mapping) and str(entry["stream"].get("mode") or "").strip().lower() == "workzone":
+            from robot_action_composer.preflight.usd_world import T_to_pose  # noqa: PLC0415
+            from robot_action_composer.task_runtime.object_binding import load_leaf_meta_objects, merge_objects_registry  # noqa: PLC0415
+            from robot_action_composer.task_runtime.stream.models import parse_stream_config  # noqa: PLC0415
+            from robot_action_composer.task_runtime.stream.scheduler import StreamScheduler  # noqa: PLC0415
+            from robot_action_composer.task_runtime.stream.template import build_job_runtime  # noqa: PLC0415
+            from robot_action_composer.task_runtime.stream.world_state import WorldStateObserver  # noqa: PLC0415
+
+            scfg = parse_stream_config(entry, scene=sname)
+            cdir = entry.get("_config_dir")
+            meta_o = load_leaf_meta_objects(cdir) if cdir else {}
+            sc_o = ((entry.get("scene_presets") or {}).get(sname) or {}).get("objects")
+            objs_reg = merge_objects_registry(meta_objects=meta_o, task_objects=entry.get("objects"), scene_objects=sc_o)
+
+            class _UsdBackend:
+                def get_entity_pose_world(self, p: str, **_kw: Any) -> Any:
+                    return T_to_pose(world.world_T(p))
+
+                def get_entity_poses_world(self, ps: list[str], **_kw: Any) -> dict[str, Any]:
+                    out: dict[str, Any] = {}
+                    for p in ps:
+                        try:
+                            pos, quat = T_to_pose(world.world_T(p))
+                            out[p] = (pos, quat, 0.0)
+                        except Exception:
+                            pass
+                    return out
+
+                def list_prims(self, prefix: str, **_kw: Any) -> dict[str, list[str]]:
+                    return {"links": [b for b in world.bodies if b.startswith(prefix)]}
+
+            t_clk = [0.0]
+            obs = WorldStateObserver(
+                scfg,
+                objects=objs_reg,
+                base_link_entity_path=base_path,
+                backend=_UsdBackend(),  # type: ignore[arg-type]
+                clock_fn=lambda: t_clk[0],
+            )
+            obs.observe()
+            t_clk[0] = (scfg.workzone.settle_s if scfg.workzone else 0.0) + 1.0
+            snap = obs.observe()
+            job = StreamScheduler(scfg, robot_key=rkey).next_job(snap, 1)
+            if job is None:
+                raise RuntimeError(f"preflight workzone found no item inside {scfg.workzone.zone_id!r} ROI")
+            runtime, merged_queue = build_job_runtime(
+                entry, scene=sname, job=job, item_pool=scfg.items, allowed=allowed
+            )
+            report.notes.append(
+                f"workzone job preview: item={job.item.key} waybill={job.bindings.get('waybill_state')} "
+                f"cos_z={job.bindings.get('waybill_cos_z')}"
+            )
+        else:
+            runtime, merged_queue = _build_runtime_for_scene(task_entry=entry, scene=sname, allowed=allowed)
         judge_spec = resolve_task_judge_spec(entry, scene=sname)
         evaluator = make_judge_evaluator(runtime.objects, runtime.active_object) if judge_spec.enabled else None
         seg_ctx = SegmentContext(

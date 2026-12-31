@@ -118,11 +118,13 @@ def build_job_runtime(
     meta_objects = load_leaf_meta_objects(config_dir) if config_dir else {}
     task_objects = dict(task_entry.get("objects") or {})
     scene_objects = dict(scene_sd.get("objects") or {})
-    task_objects[job.item.key] = {
+    item_entry: dict[str, Any] = {
         **copy.deepcopy(item_pool.object_defaults),
         "object_prim_path": job.item.prim_path,
-        "grasps": dict(item_pool.grasps),
     }
+    if item_pool.grasps:
+        item_entry["grasps"] = dict(item_pool.grasps)
+    task_objects[job.item.key] = item_entry
     objects_reg = merge_objects_registry(
         meta_objects=meta_objects,
         task_objects=task_objects,

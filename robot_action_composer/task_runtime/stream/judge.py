@@ -867,7 +867,19 @@ class StreamJobJudge:
                 )
 
         # Detect workflow anomaly: gripper opened at release then re-closed before spreading outward.
-        if any(tok in stage_name for tok in ("OuterBumperClose", "BumperPush", "BumperClearOut")):
+        # Deactivate once the sequence moves into slide-in push/seating stages, where the outer
+        # slide_in_arm intentionally stays clamped closed (load compliance can flex its jaw fraction).
+        if any(
+            tok in stage_name
+            for tok in (
+                "OuterBumperClose",
+                "BumperPush",
+                "BumperClearOut",
+                "InnerRetreatOpen",
+                "GraspPush",
+                "SeatLowerClosed",
+            )
+        ):
             self._release_open_phase_active = False
         elif any(tok in stage_name for tok in ("ReleaseOpen", "ReleaseUnclamp", "UnhookDrop", "Spread")):
             self._release_open_phase_active = True
@@ -1258,10 +1270,14 @@ class StreamJobJudge:
                 layer_ok = item.layer == self._job.place_layer
                 upright_ok = bool(item.upright) and up_cos >= self._cfg.target_upright_cos_min
                 tilt_ok = tilt <= self._cfg.place_tilt_max_deg
+                tilt_fail = (
+                    self._cfg.place_tilt_fail_deg is not None
+                    and tilt > float(self._cfg.place_tilt_fail_deg)
+                )
                 xy_ok = err_xy is None or err_xy <= self._cfg.place_tol_xy_m
                 z_ok = err_z is None or abs(err_z) <= self._cfg.place_tol_z_m
 
-                if not (zone_ok and slot_ok and layer_ok and upright_ok and xy_ok and z_ok):
+                if not (zone_ok and slot_ok and layer_ok and upright_ok and xy_ok and z_ok) or tilt_fail:
                     final_status = "FAIL"
                 elif not tilt_ok:
                     final_status = "WARN"

@@ -16,7 +16,7 @@ from robot_action_composer.task_chain import (
 _FORBIDDEN_ROOT_KEYS: frozenset[str] = frozenset({"pick", "place", "handover", "carry", "drawer"})
 # skill_params / objects / active_object / stream / chain live on task or scene root but are not runtime_defaults
 _STRIPPED_ROOT_KEYS: frozenset[str] = frozenset(
-    {"skill_params", "objects", "active_object", "stream", "chain", "judge", "cinematography"}
+    {"skill_params", "objects", "active_object", "stream", "chain", "fleet", "judge", "cinematography"}
 )
 RUNTIME_DEFAULTS_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
@@ -247,6 +247,13 @@ def discover_task_configs(
                     raw,
                     context=f"Robot {robot_dir_name!r} task {task_key!r}",
                 )
+            elif isinstance(raw.get("fleet"), Mapping):
+                from robot_action_composer.task_runtime.fleet.runner import validate_fleet_task_structure
+
+                validate_fleet_task_structure(
+                    raw,
+                    context=f"Robot {robot_dir_name!r} task {task_key!r}",
+                )
             else:
                 tq = raw.get("task_queue")
                 if not isinstance(tq, list) or len(tq) == 0:
@@ -261,7 +268,7 @@ def discover_task_configs(
                 )
             task_key_paths[task_key] = path
             entry = dict(raw)
-            if is_chain_task(entry):
+            if is_chain_task(entry) or isinstance(entry.get("fleet"), Mapping):
                 if not isinstance(entry.get("scene_presets"), dict) or not entry["scene_presets"]:
                     entry["scene_presets"] = {"default": {}}
                 if not entry.get("default_scene"):

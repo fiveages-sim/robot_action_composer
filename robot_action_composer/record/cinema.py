@@ -423,11 +423,12 @@ def set_segment(index: int, active_object_prim: str = "") -> None:
         _SEGMENT_OBJECT = str(active_object_prim or "")
 
 
-def emit_cue(block_id: str, skill: str, phase: str = "pre") -> None:
+def emit_cue(block_id: str, skill: str, phase: str = "pre", *, segment: int | None = None) -> None:
     with _STATE_LOCK:
-        take, segment, obj = _ACTIVE, _SEGMENT, _SEGMENT_OBJECT
+        take, default_segment, obj = _ACTIVE, _SEGMENT, _SEGMENT_OBJECT
     if take is not None:
-        take.cue(block_id=block_id, skill=skill, phase=phase, segment=segment, active_object_prim=obj)
+        seg_val = default_segment if segment is None else int(segment)
+        take.cue(block_id=block_id, skill=skill, phase=phase, segment=seg_val, active_object_prim=obj)
 
 
 def stop_active() -> dict[str, Any] | None:

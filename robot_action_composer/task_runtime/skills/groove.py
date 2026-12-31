@@ -99,7 +99,9 @@ def groove_pick_full(ctx, params):
     def after_open():
         reached, elapsed = wait_gripper_state(ctx, 'gripper_open', (arm,), opened_threshold, opened_timeout)
         if not reached:
-            raise RuntimeError(f'{arm}: gripper did not open within {opened_timeout:.2f}s')
+            from robot_action_composer.motion_generation.sequence.cartesian_stages import _live_gripper_open_fractions
+            live = _live_gripper_open_fractions(ctx.interface)
+            raise RuntimeError(f'{arm}: gripper did not open within {opened_timeout:.2f}s (live={live}, threshold={opened_threshold})')
         print(f'[groove] {arm} gripper open after {elapsed:.2f}s', flush=True)
         stages, pick_meta = skill_pick(ctx, args)
         if settle_window > 0.0:
@@ -329,6 +331,11 @@ def dual_groove_pick(ctx, params):
             left_stage,
             name=f'DualGroove-Pick-{index}',
             right=right_stage.right,
+            wait_gripper_open_min=(
+                0.98
+                if (not close_here and left_stage.wait_gripper_settle and left_stage.wait_gripper_open_min is None)
+                else left_stage.wait_gripper_open_min
+            ),
         ))
     out_meta = replace(
         left_meta,

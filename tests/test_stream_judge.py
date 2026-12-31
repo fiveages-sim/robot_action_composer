@@ -656,6 +656,38 @@ def test_judge_detects_gripper_reclose_before_spread_and_aborts() -> None:
     assert "[Next-Round Advice]" in rendered
 
 
+def test_judge_slide_in_clamping_outer_arm_not_flagged_as_reclosed() -> None:
+    """During slide-in GraspPush, jaw flex on the closed outer slide_in_arm is not a release re-close."""
+    sim = _JudgeSimBackend()
+    iface = _FakeInterface()
+    job, obs, init_snap = _make_job_and_snapshot(sim)
+    job.bindings["place_slide_in_arm"] = "left"
+    job.bindings["place_adjacent_occupied"] = True
+    judge = StreamJobJudge(
+        job_idx=1,
+        job=job,
+        initial_snapshot=init_snap,
+        observer=obs,
+        config=JudgePolicySpec(fail_fast_on_phase_fail=True),
+        item_height_m=0.28,
+        interface=iface,
+    )
+
+    sim.poses["/World/crates/crate_a"] = ((-0.3, 2.667, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+    iface.left_arm_handler.z = 0.425
+    iface.right_arm_handler.z = 0.425
+    iface.set_grippers(0.16, 0.99)
+    judge.on_stage_end("PlaceRel-2-ReleaseOpen", {"ok": True}, {"ok": True})
+    judge.on_stage_end("PlaceRel-3-InnerClearOpen", {"ok": True}, {"ok": True})
+    judge.on_stage_end("PlaceRel-4-InnerRetreatOpen", {"ok": True}, {"ok": True})
+    # Outer left arm stays clamped closed; lifting crate briefly flexes jaw 0.40 -> 0.23
+    iface.set_grippers(0.40, 1.0)
+    judge.on_stage_end("PlaceRel-5-GraspPushMid", {"ok": True}, {"ok": True})
+    iface.set_grippers(0.23, 1.0)
+    judge.on_stage_end("PlaceRel-6-GraspPushEnd", {"ok": True}, {"ok": True})
+    assert all(c.failure_code != "GRIPPER_RECLOSED_BEFORE_SPREAD" for c in judge._checks)
+
+
 def test_judge_stage_spread_drag_fail_fast_with_advice() -> None:
     sim = _JudgeSimBackend()
     iface = _FakeInterface()

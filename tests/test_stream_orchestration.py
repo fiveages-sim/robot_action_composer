@@ -819,8 +819,8 @@ def test_scheduler_place_via_waypoints_same_corridor_vs_cross_pallet() -> None:
     assert j3.bindings["pick_side"] == "-y"
     wps = j3.bindings["place_via_waypoints"]
     assert len(wps) == 2
-    assert wps[0] == pytest.approx([-1.65, -1.35, math.pi * 0.5])
-    assert wps[1] == pytest.approx([-1.65, 1.45, 0.0])
+    assert wps[0] == pytest.approx([-1.85, -1.65, math.pi * 0.5])
+    assert wps[1] == pytest.approx([-1.85, 2.867 * 0.5, 0.0])
 
 
 def test_place_slide_in_binding_all_quadrants_and_4quad_waypoints() -> None:
@@ -895,8 +895,8 @@ def test_place_slide_in_binding_all_quadrants_and_4quad_waypoints() -> None:
     assert j3.bindings["place_side"] == "+y"
     assert j3.bindings["place_adjacent_occupied"] is False
     assert j3.bindings["place_via_waypoints"] == [
-        pytest.approx([-1.65, -1.35, math.pi * 0.5]),
-        pytest.approx([-1.65, 2.867 + 1.25, 0.0]),
+        pytest.approx([-1.85, -1.65, math.pi * 0.5]),
+        pytest.approx([-1.85, 2.867 + 1.65, 0.0]),
     ]
 
     # Fill [1, 1] L0 -> next job places [0, 1] (+y) with right slide-in
@@ -1460,6 +1460,214 @@ def test_binding_variants_selected_by_existing_binding_value() -> None:
     entry["stream"]["sources"][0]["approach_sides"] = ["-y"]
     job = StreamScheduler(parse_stream_config(entry, scene="default")).next_job(obs.observe(), 1)
     assert job is not None and job.bindings["profile"] == "right_posx" and job.bindings["sign"] == 0.006
+
+
+class _Fake3x3SimBackend(FakeSimBackend):
+    """In-memory mock SimBackend simulating two 1.2x0.9m 3x3 pallets with 3x3x4 = 36 crates."""
+
+    def __init__(self, layers: int = 4) -> None:
+        self.poses = {}
+        self.static_prims = {}
+        self.set_body_calls = []
+        self.robot_prim = "/World/FiveAges_W2/Linkhou_S2/base_footprint"
+        self.poses[self.robot_prim] = ((-2.3, 1.3, 0.04), (0.0, 0.0, 0.0, 1.0), 0.0)
+        self._add_pallet_3x3("/World/default/pallet", (0.0, 0.0, 0.15))
+        self._add_pallet_3x3("/World/default/pallet_01", (0.0, 2.867, 0.15))
+        self.crate_links = []
+        colors = ("yellow", "gray", "blue")
+        for layer in range(layers):
+            z = 0.15 + layer * 0.219
+            for row in range(3):
+                y = (row - 1) * 0.300
+                for col in range(3):
+                    x = (col - 1) * 0.400
+                    color = colors[(col + row + layer) % 3]
+                    prim = f"/World/default/crates/crate_{color}_l{layer}_c{col}_r{row}"
+                    self.crate_links.append(prim)
+                    self.poses[prim] = ((x, y, z), (0.0, 0.0, 0.0, 1.0), 0.0)
+
+    def _add_pallet_3x3(self, root: str, center_top: Vec3) -> None:
+        cx, cy, tz = center_top
+        id_q: QuatXyzw = (0.0, 0.0, 0.0, 1.0)
+        self.static_prims[f"{root}/edge_mid_pos_x"] = ((cx + 0.60, cy, tz), id_q)
+        self.static_prims[f"{root}/edge_mid_neg_x"] = ((cx - 0.60, cy, tz), id_q)
+        self.static_prims[f"{root}/edge_mid_pos_y"] = ((cx, cy + 0.45, tz), id_q)
+        self.static_prims[f"{root}/edge_mid_neg_y"] = ((cx, cy - 0.45, tz), id_q)
+        self.static_prims[f"{root}/top"] = ((cx, cy, tz), id_q)
+
+
+def _sample_3x3_entry() -> dict[str, Any]:
+    entry = _sample_task_entry()
+    entry["stream"]["items"]["item_height"] = 0.219
+    entry["stream"]["sources"] = [
+        {
+            "zone_id": "pallet",
+            "object_key": "pallet",
+            "layout": "3x3",
+            "max_layers": 4,
+            "approach_sides": ["+y", "-y"],
+            "safety_radius_m": 1.45,
+            "replenish_below_count": 0,
+            "replenish_layers": 4,
+        }
+    ]
+    entry["stream"]["sinks"] = [
+        {
+            "zone_id": "pallet_01",
+            "object_key": "pallet_01",
+            "layout": "3x3",
+            "max_layers": 1,
+            "approach_sides": ["-y", "+y"],
+            "safety_radius_m": 1.65,
+            "recycle_at_count": 9,
+            "slot_order": [
+                [2, 1], [1, 1], [0, 1],
+                [2, 0], [1, 0], [0, 0],
+                [0, 2], [1, 2], [2, 2],
+            ],
+        }
+    ]
+    entry["stream"]["policy"]["pick_col_order"] = "right_first"
+    entry["stream"]["policy"]["lateral_first_arm"] = "right"
+    entry["stream"]["world_flow"].update(
+        {
+            "parking_origin": (4.3, -1.3, 0.02),
+            "parking_spacing": (0.65, 0.55),
+            "parking_cols": 6,
+        }
+    )
+    entry["stream"]["robot_postures"] = {
+        "fiveages_w2": {
+            "layer_body_positions": {
+                0: [-1.3, -2.6, -1.3, 0.0],
+                1: [-1.0, -2.0, -1.0, 0.0],
+                2: [-0.65, -1.3, -0.65, 0.0],
+                3: [-0.3, -0.6, -0.35, 0.0],
+            },
+            "retract_body_positions": [-1.3, -2.6, -1.3, 0.0],
+            "retract_left_arm_positions": [-0.638, 1.528, 1.562, -1.680, 0.0, -0.787, 0.0],
+            "retract_right_arm_positions": [0.638, 1.528, -1.562, -1.680, 0.0, -0.787, 0.0],
+            "pre_pick_left_arm_positions": [-0.55, 1.0266, 0.8165, -1.8487, -0.9908, -0.5437, -0.4515],
+            "pre_pick_right_arm_positions": [0.55, 1.0266, -0.8165, -1.8487, 0.9908, -0.5437, 0.4515],
+            "pre_pick_head_positions": [0.0, 0.18],
+            "retract_head_positions": [0.0, 0.0],
+            "pick_approach_distance_l0": 0.45,
+            "pick_approach_distance": 0.50,
+            "pick_approach_distance_inner": 0.38,
+            "place_approach_distance": 0.45,
+            "place_approach_distance_inner": 0.38,
+            "place_slide_in_offset": 0.19,
+            "place_lateral_offset": 0.16,
+        }
+    }
+    return entry
+
+
+def test_3x3_full_layer_schedule_pick_order_slide_in_and_inner_approach() -> None:
+    entry = _sample_3x3_entry()
+    cfg = parse_stream_config(entry, scene="default")
+    sim = _Fake3x3SimBackend(layers=4)
+    obs = WorldStateObserver(cfg, objects=entry["objects"], base_link_entity_path=sim.robot_prim, backend=sim)
+    sched = StreamScheduler(cfg, robot_key="fiveages_w2")
+
+    picked: list[tuple[tuple[int, int], str, bool, str, bool, float]] = []
+    placed: list[tuple[tuple[int, int], str, bool, str, bool, float]] = []
+
+    for job_idx in range(1, 10):
+        snap = obs.observe()
+        job = sched.next_job(snap, job_idx)
+        assert job is not None, f"Deadlock on 3x3 job {job_idx}"
+        b = job.bindings
+        picked.append((
+            job.pick_slot,
+            b["pick_side"],
+            b["needs_lateral_pull"],
+            b["first_arm"],
+            b["pick_is_inner_row"],
+            b["pick_approach_distance"],
+        ))
+        placed.append((
+            job.place_slot,
+            b["place_side"],
+            b["place_adjacent_occupied"],
+            b["place_slide_in_arm"],
+            b["place_is_inner_row"],
+            b["place_approach_distance"],
+        ))
+        # Simulate moving the picked crate into the sink target slot on layer 0
+        sc, sr = job.place_slot
+        tx = (sc - 1) * 0.400
+        ty = 2.867 + (sr - 1) * 0.300
+        sim.poses[job.item.prim_path] = ((tx, ty, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+
+    # Row 2 (+y) -> Row 1 (+y, inner) -> Row 0 (-y); first 2 cols right-pull, 3rd col bimanual
+    assert [p[0] for p in picked] == [
+        (0, 2), (1, 2), (2, 2),
+        (0, 1), (1, 1), (2, 1),
+        (2, 0), (1, 0), (0, 0),
+    ]
+    assert [p[1] for p in picked] == ["+y"] * 6 + ["-y"] * 3
+    assert [p[2] for p in picked] == [True, True, False, True, True, False, True, True, False]
+    for _slot, _side, pull, arm, _inner, _dist in picked:
+        if pull:
+            assert arm == "right"
+    assert [p[4] for p in picked] == [False, False, False, True, True, True, False, False, False]
+    assert [p[5] for p in picked] == [0.50, 0.50, 0.50, 0.38, 0.38, 0.38, 0.50, 0.50, 0.50]
+
+    # Sink order: Row 1 (-y, inner) -> Row 0 (-y) -> Row 2 (+y); col 1st plain, 2nd & 3rd slide-in left
+    assert [p[0] for p in placed] == [
+        (2, 1), (1, 1), (0, 1),
+        (2, 0), (1, 0), (0, 0),
+        (0, 2), (1, 2), (2, 2),
+    ]
+    assert [p[1] for p in placed] == ["-y"] * 6 + ["+y"] * 3
+    assert [p[2] for p in placed] == [False, True, True, False, True, True, False, True, True]
+    assert [p[3] for p in placed] == ["", "left", "left", "", "left", "left", "", "left", "left"]
+    assert [p[4] for p in placed] == [True, True, True, False, False, False, False, False, False]
+    assert [p[5] for p in placed] == [0.38, 0.38, 0.38, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45]
+
+
+def test_3x3_blocks_sandwiched_middle_column_and_inner_row_until_clear() -> None:
+    entry = _sample_3x3_entry()
+    entry["stream"]["sources"][0]["pick_slots"] = [[1, 2], [1, 1]]  # only sandwiched mid-col & blocked mid-row
+    cfg = parse_stream_config(entry, scene="default")
+    sim = _Fake3x3SimBackend(layers=1)
+    obs = WorldStateObserver(cfg, objects=entry["objects"], base_link_entity_path=sim.robot_prim, backend=sim)
+    sched = StreamScheduler(cfg, robot_key="fiveages_w2")
+    assert sched.next_job(obs.observe(), 1) is None
+
+    # Remove (0, 2): now (1, 2) has right side free and becomes pickable via right-arm pull!
+    sim.poses["/World/default/crates/crate_blue_l0_c0_r2"] = ((4.3, -1.3, 0.02), (0.0, 0.0, 0.0, 1.0), 0.0)
+    job = sched.next_job(obs.observe(), 1)
+    assert job is not None
+    assert job.pick_slot == (1, 2)
+    assert job.bindings["needs_lateral_pull"] is True
+    assert job.bindings["first_arm"] == "right"
+
+
+def test_3x3_world_flow_recycle_and_replenish_36_crates() -> None:
+    entry = _sample_3x3_entry()
+    cfg = parse_stream_config(entry, scene="default")
+    sim = _Fake3x3SimBackend(layers=4)
+    obs = WorldStateObserver(cfg, objects=entry["objects"], base_link_entity_path=sim.robot_prim, backend=sim)
+    wf = WorldFlowController(cfg, backend=sim)
+
+    # Park 27 crates and place 9 crates onto sink pallet_01 (full sink + empty source)
+    for idx, prim in enumerate(sim.crate_links):
+        if idx < 9:
+            c, r = divmod(idx, 3)
+            sim.poses[prim] = (((c - 1) * 0.4, 2.867 + (r - 1) * 0.3, 0.15), (0.0, 0.0, 0.0, 1.0), 0.0)
+        else:
+            pidx = idx - 9
+            pr, pc = divmod(pidx, 6)
+            sim.poses[prim] = ((4.3 + pc * 0.65, -1.3 + pr * 0.55, 0.02), (0.0, 0.0, 0.0, 1.0), 0.0)
+
+    res = wf.tick(obs.observe())
+    assert res.cleared_sinks == ["pallet_01"]
+    assert res.replenished_sources == ["pallet"]
+    snap_after = obs.observe()
+    assert snap_after.pallets["pallet"].count == 36
+    assert snap_after.pallets["pallet_01"].count == 0
 
 
 @pytest.fixture(autouse=True)

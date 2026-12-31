@@ -540,6 +540,7 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
         stage_prefix="TaskQ-Pick",
         hold_current_pose_on_grasp=pk.hold_current_pose_on_grasp,
         close_gripper=pk.close_gripper,
+        skip_gripper_command=bool(params.get("skip_gripper_command", False)),
     )
     if params.get("prepare_above_crate_clearance") is not None:
         arm_seq = _prepend_crate_clearance_stage(
@@ -1581,6 +1582,7 @@ def skill_move_to_pose(
             "single_arm.move_to_pose: 'orientation' must be {x,y,z,w} or [x,y,z,w]"
         )
 
+    skip_gripper = bool(params.get("skip_gripper_command", False))
     grip_v = float(params["gripper"]) if params.get("gripper") is not None else ctx.gripper_for_return_home
     motion_frame_id = str(
         params.get("motion_frame_id", ctx.frame_id) or ctx.frame_id
@@ -1595,6 +1597,7 @@ def skill_move_to_pose(
         home_pose=pose,
         gripper=grip_v,
         stage_name="TaskQ-MoveToPose",
+        skip_gripper_command=skip_gripper,
     )
     stages = assign_to_arm(arm_seq, arm_side)
     if ctx.use_stamped:

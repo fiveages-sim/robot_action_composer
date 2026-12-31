@@ -229,17 +229,22 @@ def is_navigation_skill(spec: BlockSpec) -> bool:
 
 
 def block_requires_nav2(spec: BlockSpec) -> bool:
-    """Return False for pure direct-approach / direct-relative cmd_vel blocks that skip Nav2."""
+    """Return False for pure direct-approach / direct-relative / mode=direct cmd_vel blocks."""
     if not is_navigation_skill(spec):
         return False
     p = spec.params
+    mode = str(p.get("mode", "nav2") or "nav2").strip().lower()
+    if mode == "direct" and spec.skill in {
+        "nav.navigate_to_object",
+        "nav.navigate_to_pose",
+        "nav.navigate_to_pallet",
+        "nav.navigate_relative",
+    }:
+        return False
     if spec.skill == "nav.navigate_to_object":
         direct_dist = float(p.get("direct_approach_max_dist_m", 0.0) or 0.0)
         has_via = bool(p.get("via_offsets")) or bool(p.get("via_world_waypoints"))
         if direct_dist > 0.0 and not has_via:
-            return False
-    if spec.skill == "nav.navigate_relative":
-        if str(p.get("mode", "nav2") or "nav2").strip().lower() == "direct":
             return False
     return True
 

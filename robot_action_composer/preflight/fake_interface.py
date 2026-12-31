@@ -197,6 +197,12 @@ class FakeInterface:
     def get_fsm_state(self) -> None:
         return None
 
+    def send_left_hand_joint_positions(self, positions: list[float]) -> None:
+        self.left_hand_positions = [float(v) for v in positions]
+
+    def send_right_hand_joint_positions(self, positions: list[float]) -> None:
+        self.right_hand_positions = [float(v) for v in positions]
+
     def execute_circle(
         self,
         arm: str,

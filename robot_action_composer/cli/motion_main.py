@@ -128,6 +128,11 @@ def _is_stream_task(task_entry: Mapping[str, Any] | None) -> bool:
     return isinstance(task_entry, Mapping) and isinstance(task_entry.get("stream"), Mapping)
 
 
+def _is_fleet_task(task_entry: Mapping[str, Any] | None) -> bool:
+    """Return True if ``task_entry`` defines a multi-robot fleet orchestration config."""
+    return isinstance(task_entry, Mapping) and isinstance(task_entry.get("fleet"), Mapping)
+
+
 def _chain_preset_info(
     task_entry: Mapping[str, Any],
     scene_name: str,
@@ -2194,6 +2199,25 @@ def run_motion_generation(
             assert task_entry is not None
             scene_presets = task_entry["scene_presets"]
             use_stamped = task_entry.get("use_stamped", True)
+            if _is_fleet_task(task_entry):
+                from robot_action_composer.task_runtime.fleet import run_fleet_task
+
+                _robots_root_raw = robot_entry.get("robots_root")
+                _fleet_robots_root = Path(str(_robots_root_raw)) if _robots_root_raw else None
+                run_fleet_task(
+                    robot_cfg=robot_entry["robot_cfg"],
+                    task_entry=task_entry,
+                    tasks_registry=robot_entry.get("tasks") or {},
+                    allowed=allowed,
+                    reset_env=reset_env,
+                    use_stamped=use_stamped,
+                    task_key=task_key,
+                    scene=scene,
+                    robots_root=_fleet_robots_root,
+                    diag_dir=(workspace_dir / ".diag" if workspace_dir else None),
+                    scene_usd=env_scene_path,
+                )
+                return
             if _is_stream_task(task_entry):
                 from robot_action_composer.task_runtime.stream import run_stream_task
 

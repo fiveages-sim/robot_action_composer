@@ -178,7 +178,14 @@ def _execute_block(
         )
         return
     log_block_header(runner_prefix, idx_label, block_id=spec.id, skill=spec.skill)
-    cinema.emit_cue(spec.id, spec.skill, "pre")
+    _rid = str(getattr(ctx, "robot_id", "") or "").strip()
+    _cue_id = (
+        f"{_rid}.{spec.id}"
+        if (_rid and spec.id)
+        else (f"{_rid}.{spec.skill}" if _rid else spec.id)
+    )
+    _seg_idx = getattr(getattr(ctx, "segment", None), "index", None) if _rid else None
+    cinema.emit_cue(_cue_id, spec.skill, "pre", segment=_seg_idx)
     if spec.start_delay_s > 0.0:
         log_detail(f"delaying {spec.start_delay_s:.3f}s before dispatch")
         ctx.sim_time.sleep(spec.start_delay_s)
@@ -201,7 +208,7 @@ def _execute_block(
                          execute_stage_kwargs=execute_stage_kwargs)
     finally:
         _arrival_policy_restore(ctx, _tol_before)
-    cinema.emit_cue(spec.id, spec.skill, "post")
+    cinema.emit_cue(_cue_id, spec.skill, "post", segment=_seg_idx)
 
 
 _ARRIVAL_POLICY_FIELDS = ("max_stage_duration", "pose_tol_pos", "pose_tol_ori", "on_arrival_timeout")
@@ -296,6 +303,14 @@ def _run_skill_block(
             exec_kw["settle_window"] = float(spec.params["settle_window"])
         if spec.params.get("settle_pos_tol") is not None:
             exec_kw["settle_pos_tol"] = float(spec.params["settle_pos_tol"])
+        if spec.params.get("use_cartesian_trajectory") is not None:
+            exec_kw["cartesian_trajectory"] = bool(spec.params["use_cartesian_trajectory"])
+        if spec.params.get("trajectory_blend_ratio") is not None:
+            exec_kw["trajectory_blend_ratio"] = float(spec.params["trajectory_blend_ratio"])
+        if spec.params.get("trajectory_max_linear_velocity") is not None:
+            exec_kw["trajectory_max_linear_velocity"] = float(spec.params["trajectory_max_linear_velocity"])
+        if spec.params.get("trajectory_max_angular_velocity") is not None:
+            exec_kw["trajectory_max_angular_velocity"] = float(spec.params["trajectory_max_angular_velocity"])
         if execute_stage_kwargs:
             exec_kw.update(dict(execute_stage_kwargs))
         execute_stage_sequence(**exec_kw)
@@ -510,6 +525,8 @@ def build_queue_runtime_context(
     object_resolution: Any | None = None,
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] | None = None,
     ee_tip_pose_cache: dict[tuple[str, str], Any] | None = None,
+    fleet: Any | None = None,
+    robot_id: str = "",
 ) -> QueueRuntimeContext:
     """FSM / connect 之后构造 :class:`QueueRuntimeContext`。"""
     queue_task = runtime.single_arm
@@ -576,6 +593,8 @@ def build_queue_runtime_context(
         active_object=runtime.active_object,
         grasp_offset_cache=grasp_offset_cache if grasp_offset_cache is not None else {},
         ee_tip_pose_cache=ee_tip_pose_cache if ee_tip_pose_cache is not None else {},
+        fleet=fleet,
+        robot_id=str(robot_id or ""),
     )
 
 
@@ -1084,6 +1103,8 @@ def run_task_queue_on_connected_interface(
     perturb_seed: int | None = None,
     pre_block_hook: Callable[[Any, BlockSpec], None] | None = None,
     post_block_hook: Callable[[Any, BlockSpec], None] | None = None,
+    fleet: Any | None = None,
+    robot_id: str = "",
 ) -> None:
     """Execute one task_queue on an already-connected interface (no connect/disconnect)."""
     specs: list[QueueBlock] = [
@@ -1122,6 +1143,8 @@ def run_task_queue_on_connected_interface(
         object_resolution=object_resolution,
         grasp_offset_cache=grasp_offset_cache,
         ee_tip_pose_cache=ee_tip_pose_cache,
+        fleet=fleet,
+        robot_id=robot_id,
     )
 
     task_judge, eff_pre_hook, eff_post_hook = _prepare_task_judge_hooks(
@@ -1140,6 +1163,7 @@ def run_task_queue_on_connected_interface(
             )
         )
 
+    _rprefix = f"TaskQ:{robot_id}" if robot_id else "TaskQ"
     try:
         for idx, spec in enumerate(specs):
             lbl = f"block {idx + 1}/{len(specs)}"
@@ -1147,7 +1171,7 @@ def run_task_queue_on_connected_interface(
                 _execute_parallel(
                     ctx,
                     spec,
-                    runner_prefix="TaskQ",
+                    runner_prefix=_rprefix,
                     idx_label=lbl,
                     execute_stage_kwargs=execute_stage_kwargs,
                     task_key=task_key,
@@ -1160,7 +1184,7 @@ def run_task_queue_on_connected_interface(
                 _execute_block(
                     ctx,
                     spec,
-                    runner_prefix="TaskQ",
+                    runner_prefix=_rprefix,
                     idx_label=lbl,
                     execute_stage_kwargs=execute_stage_kwargs,
                     task_key=task_key,

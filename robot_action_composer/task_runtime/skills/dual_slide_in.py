@@ -23,6 +23,7 @@ from geometry_msgs.msg import Pose
 from robot_action_composer.motion_generation.sequence.cartesian_stages import (  # pyright: ignore[reportMissingImports]
     ArmTarget,
     StageTarget,
+    _lr_unit_xy_left_from_right,
     _pose_translate_copy,
     build_bimanual_slide_in_sequence,
 )
@@ -33,13 +34,26 @@ from robot_action_composer.task_runtime.ee_motion_frame import (
     clone_pose,
     param_vec3,
 )
-from robot_action_composer.task_runtime.log_utils import fmt_xyz, log_sub
+from robot_action_composer.task_runtime.log_utils import fmt_xyz, log_detail, log_sub, log_warn
+from robot_action_composer.task_runtime.object_binding import resolve_object_prim_path
+from robot_action_composer.task_runtime.pallet_grid import (
+    cell_center,
+    edge_prim_path,
+    pallet_frame_from_edges,
+    parent_xy,
+    parse_layout,
+    parse_slot,
+)
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.skills.dual_arm import (
+    _PLACE_EDGE_ROLE,
     _apply_arm_movel_duration,
     _dual_mode,
     _hold_body_tracking_pose,
+    _pose_in_motion_frame,
+    _surface_child,
 )
+from robot_action_composer.task_runtime.skills.single_arm import _refresh_live_base_pose_if_available
 from robot_action_composer.task_runtime.types import ExecutionMeta
 
 
@@ -78,6 +92,174 @@ def _required_float(params: Mapping[str, Any], key: str, label: str) -> float:
     return value
 
 
+def _resolve_closed_loop_push_context(
+    ctx: QueueRuntimeContext,
+    params: Mapping[str, Any],
+    *,
+    left_current: Pose,
+    right_current: Pose,
+    arm: str,
+    nominal_offset: float,
+    motion_frame: str,
+    label: str,
+) -> dict[str, Any] | None:
+    """Compute exact closed-loop push vector & live-trim context in ``motion_frame``.
+
+    Activates only when pallet target keys (``object_key``/``object_prim_path``, ``layout``, ``slot``)
+    are supplied. On ``layer >= 1`` with ``support_object_key``/``support_prim_path``, tracks the actual
+    supporting crate XY (clamped within ``support_xy_max_shift_m``) so stacked crates nest cleanly.
+    """
+    has_pallet = bool(params.get("object_key") or params.get("object_prim_path"))
+    if not (has_pallet and params.get("layout") and params.get("slot") is not None):
+        return None
+    pallet_path = resolve_object_prim_path(
+        params,
+        objects=getattr(ctx, "objects", None),
+        prim_param="object_prim_path",
+        key_params=("object_key", "reference_object_key"),
+        required=False,
+        label=label,
+    )
+    if not pallet_path:
+        return None
+    crate_key = str(params.get("crate_object_key") or getattr(ctx, "active_object", "") or "").strip()
+    crate_params: dict[str, Any] = {}
+    if params.get("crate_object_prim_path"):
+        crate_params["object_prim_path"] = params.get("crate_object_prim_path")
+    if crate_key:
+        crate_params["object_key"] = crate_key
+    crate_path = resolve_object_prim_path(
+        crate_params,
+        objects=getattr(ctx, "objects", None),
+        prim_param="object_prim_path",
+        key_params="object_key",
+        required=False,
+        label=f"{label} crate",
+    )
+    if not crate_path:
+        return None
+
+    try:
+        layout = parse_layout(str(params["layout"]))
+        slot = parse_slot(params.get("slot"))
+        if slot is None:
+            return None
+        layer = int(params.get("layer", 0) or 0)
+        _refresh_live_base_pose_if_available(ctx)
+        edge_pose: dict[str, Pose] = {}
+        for side, role in _PLACE_EDGE_ROLE.items():
+            edge_pose[side] = _pose_in_motion_frame(
+                ctx,
+                prim_path=edge_prim_path(pallet_path, side),
+                motion_frame=motion_frame,
+                object_role=role,
+                label=label,
+                params=params,
+            )
+        frame = pallet_frame_from_edges(
+            (float(edge_pose["+x"].position.x), float(edge_pose["+x"].position.y)),
+            (float(edge_pose["-x"].position.x), float(edge_pose["-x"].position.y)),
+            (float(edge_pose["+y"].position.x), float(edge_pose["+y"].position.y)),
+            (float(edge_pose["-y"].position.x), float(edge_pose["-y"].position.y)),
+        )
+        cx, cy = parent_xy(frame, cell_center(frame, layout, slot))
+        support_prim = str(params.get("support_prim_path") or "").strip()
+        support_key = str(params.get("support_object_key") or "").strip()
+        if layer >= 1 and (support_prim or support_key):
+            objs = getattr(ctx, "objects", None)
+            support_path = support_prim or ""
+            if not support_path and support_key and isinstance(objs, Mapping) and support_key in objs:
+                support_path = resolve_object_prim_path(
+                    {"object_key": support_key},
+                    objects=objs,
+                    prim_param="object_prim_path",
+                    key_params="object_key",
+                    required=False,
+                    label=f"{label} support_crate",
+                ) or ""
+            if support_path:
+                sup_pose = _pose_in_motion_frame(
+                    ctx,
+                    prim_path=support_path,
+                    motion_frame=motion_frame,
+                    object_role="slide_in_support_crate",
+                    label=label,
+                    params=params,
+                )
+                ox, oy = float(sup_pose.position.x) - cx, float(sup_pose.position.y) - cy
+                max_shift = float(params.get("support_xy_max_shift_m", 0.030))
+                smag = math.hypot(ox, oy)
+                if math.isfinite(smag) and smag > 1e-6:
+                    if smag > max_shift > 0.0:
+                        ox *= max_shift / smag
+                        oy *= max_shift / smag
+                    cx += ox
+                    cy += oy
+        bot_pose = _pose_in_motion_frame(
+            ctx,
+            prim_path=_surface_child(crate_path, "bottom"),
+            motion_frame=motion_frame,
+            object_role="slide_in_crate_bottom",
+            label=label,
+            params=params,
+        )
+        raw_dx = cx - float(bot_pose.position.x)
+        raw_dy = cy - float(bot_pose.position.y)
+    except Exception as exc:  # noqa: BLE001
+        log_warn(f"[{label}] closed-loop target alignment unavailable, using nominal offset: {exc}")
+        return None
+
+    ux, uy = _lr_unit_xy_left_from_right(left_current, right_current)
+    sign = 1.0 if arm == "left" else -1.0
+    in_x, in_y = -sign * ux, -sign * uy
+    orth_x, orth_y = -in_y, in_x
+    slide_s = abs(float(nominal_offset))
+    push_bias = float(params.get("slide_in_push_bias_m", 0.005) or 0.0)
+    in_dist_raw = raw_dx * in_x + raw_dy * in_y
+    in_dist = max(0.5 * slide_s, min(slide_s + 0.045, in_dist_raw + push_bias))
+    orth_max = max(0.0, float(params.get("slide_in_orth_trim_max_m", 0.025)))
+    orth_dist = max(-orth_max, min(orth_max, raw_dx * orth_x + raw_dy * orth_y))
+    push_dx = in_x * in_dist + orth_x * orth_dist
+    push_dy = in_y * in_dist + orth_y * orth_dist
+    log_detail(
+        f"[{label}] closed-loop push: slot={list(slot)} L{layer} nominal={slide_s:.3f}m "
+        f"measured_in={in_dist_raw:.3f}m (+bias {push_bias * 1000.0:+.1f}mm -> {in_dist:.3f}m) "
+        f"orth={orth_dist * 1000.0:+.1f}mm"
+    )
+    return {
+        "push_xy_delta": (push_dx, push_dy),
+        "target_xy": (cx, cy),
+        "crate_path": crate_path,
+        "in_axis": (in_x, in_y),
+        "orth_axis": (orth_x, orth_y),
+        "layer": layer,
+    }
+
+
+def _resolve_closed_loop_push_xy(
+    ctx: QueueRuntimeContext,
+    params: Mapping[str, Any],
+    *,
+    left_current: Pose,
+    right_current: Pose,
+    arm: str,
+    nominal_offset: float,
+    motion_frame: str,
+    label: str,
+) -> tuple[float, float] | None:
+    info = _resolve_closed_loop_push_context(
+        ctx,
+        params,
+        left_current=left_current,
+        right_current=right_current,
+        arm=arm,
+        nominal_offset=nominal_offset,
+        motion_frame=motion_frame,
+        label=label,
+    )
+    return info["push_xy_delta"] if info is not None else None
+
+
 def skill_slide_in(
     ctx: QueueRuntimeContext, params: Mapping[str, Any],
 ) -> tuple[list[StageTarget], ExecutionMeta]:
@@ -110,6 +292,7 @@ def skill_slide_in(
     margin = _required_float(params, "slide_in_margin", label)
     inner_clear = _required_float(params, "slide_in_inner_clear", label)
     drop = _required_float(params, "slide_in_bumper_z_drop", label)
+    push_lift = float(params.get("slide_in_push_lift_z", 0.0) or 0.0)
     if "retreat_xyz" not in params:
         raise ValueError(f"{label}: missing required param 'retreat_xyz'")
     retreat = param_vec3(params, "retreat_xyz", (0.0, 0.0, 0.0))
@@ -119,6 +302,93 @@ def skill_slide_in(
     l0, r0, motion_frame = _live_dual_poses(ctx, params, label)
     body_pose, body_frame_id = _body_pose(ctx, params, label)
     _apply_arm_movel_duration(ctx, duration=params.get("arm_movel_duration"), label=label)
+    push_ctx = (
+        _resolve_closed_loop_push_context(
+            ctx,
+            params,
+            left_current=l0,
+            right_current=r0,
+            arm=arm,
+            nominal_offset=offset,
+            motion_frame=motion_frame,
+            label=label,
+        )
+        if push == "arm"
+        else None
+    )
+    push_xy_delta = push_ctx["push_xy_delta"] if push_ctx is not None else None
+    raw_end_tol = params.get("push_end_pose_tol_pos")
+    push_end_tol = float(raw_end_tol) if raw_end_tol is not None else None
+
+    stages_ref: list[StageTarget] = []
+
+    def _live_trim_before_lower(trim_stage: StageTarget) -> bool:
+        """Compensate live single-jaw slip / tilt lag after 6-GraspPushEnd before lowering in 6b."""
+        if push_ctx is None:
+            return False
+        try:
+            _refresh_live_base_pose_if_available(ctx)
+            bot_now = _pose_in_motion_frame(
+                ctx,
+                prim_path=_surface_child(push_ctx["crate_path"], "bottom"),
+                motion_frame=motion_frame,
+                object_role="slide_in_live_trim_bottom",
+                label=label,
+                params=params,
+            )
+            l_now, r_now, _ = _live_dual_poses(ctx, params, label)
+        except Exception as exc:  # noqa: BLE001
+            log_warn(f"[{label}] live trim skipped (pose read failed): {exc}")
+            return False
+        cx, cy = push_ctx["target_xy"]
+        in_x, in_y = push_ctx["in_axis"]
+        orth_x, orth_y = push_ctx["orth_axis"]
+        rem_dx = float(cx) - float(bot_now.position.x)
+        rem_dy = float(cy) - float(bot_now.position.y)
+        rem_in = rem_dx * in_x + rem_dy * in_y
+        rem_orth = rem_dx * orth_x + rem_dy * orth_y
+        # Account for the ~6mm forward bottom swing as the single-arm cantilevered crate un-tilts on lowering.
+        untilt_comp = float(params.get("slide_in_live_trim_untilt_m", 0.006) or 0.0)
+        adj_in = max(-0.006, min(0.024, rem_in - untilt_comp))
+        adj_orth = max(-0.012, min(0.012, rem_orth))
+        if math.hypot(adj_in, adj_orth) < float(params.get("slide_in_live_trim_deadband_m", 0.004)):
+            log_detail(
+                f"[{label}] live trim skip: rem_in={rem_in * 1000.0:+.1f}mm "
+                f"(adj_in={adj_in * 1000.0:+.1f}mm orth={adj_orth * 1000.0:+.1f}mm)"
+            )
+            return False
+        cur_outer = l_now if arm == "left" else r_now
+        sx = in_x * adj_in + orth_x * adj_orth
+        sy = in_y * adj_in + orth_y * adj_orth
+        new_x = float(cur_outer.position.x) + sx
+        new_y = float(cur_outer.position.y) + sy
+        trim_target = trim_stage.left if arm == "left" else trim_stage.right
+        if trim_target is None:
+            return False
+        ref_x = float(trim_target.pose.position.x)
+        ref_y = float(trim_target.pose.position.y)
+        delta_from_plan_x = new_x - ref_x
+        delta_from_plan_y = new_y - ref_y
+        trim_target.pose.position.x = new_x
+        trim_target.pose.position.y = new_y
+        # Keep downstream 6b/7/8/9 stages aligned with the trimmed outer-arm XY.
+        seen_trim = False
+        for st in stages_ref:
+            if st is trim_stage:
+                seen_trim = True
+                continue
+            if not seen_trim:
+                continue
+            ot = st.left if arm == "left" else st.right
+            if ot is not None:
+                ot.pose.position.x += delta_from_plan_x
+                ot.pose.position.y += delta_from_plan_y
+        log_sub(
+            f"slide_in live-trim: rem_in={rem_in * 1000.0:+.1f}mm -> "
+            f"adj=({adj_in * 1000.0:+.1f}, {adj_orth * 1000.0:+.1f})mm"
+        )
+        return True
+
     stages = build_bimanual_slide_in_sequence(
         left_current=l0,
         right_current=r0,
@@ -131,14 +401,20 @@ def skill_slide_in(
         slide_in_margin=margin,
         slide_in_inner_clear=inner_clear,
         slide_in_bumper_z_drop=drop,
+        slide_in_push_lift_z=push_lift,
+        push_xy_delta=push_xy_delta,
+        push_end_pose_tol_pos=push_end_tol,
+        live_trim_fn=_live_trim_before_lower if push_ctx is not None else None,
         push=push,
         output_frame_id=motion_frame,
         body_pose=body_pose,
         body_frame_id=body_frame_id,
     )
-    travel = abs(offset)
+    stages_ref.extend(stages)
+    travel = math.hypot(*push_xy_delta) if push_xy_delta is not None else abs(offset)
+    mode_tag = "closed-loop" if push_xy_delta is not None else "nominal"
     log_sub(
-        f"slide_in: arm={arm} push={push} offset={offset:.3f} grasp travel={travel:.3f}m ({motion_frame})"
+        f"slide_in: arm={arm} push={push} ({mode_tag}) offset={offset:.3f} grasp travel={travel:.3f}m ({motion_frame})"
     )
     return stages, ExecutionMeta(
         send_mode=_dual_mode(ctx),

@@ -135,6 +135,10 @@ class QueueRuntimeContext:
     grasp_offset_cache: dict[tuple[str, str], tuple[float, float, float]] = field(default_factory=dict)
     #: 跨 skill / stream job 复用的 USD ee_tip 相对偏移缓存（固定在闭爪初始状态）
     ee_tip_pose_cache: dict[tuple[str, str], Any] = field(default_factory=dict)
+    #: 多机编排协同上下文（单机运行为 None）
+    fleet: Any | None = None
+    #: 多机编排中的机器人标识（用于日志与 cinema cue 前缀）
+    robot_id: str = ""
 
     def __post_init__(self) -> None:
         if self.gripper_for_return_home == 0.0:

@@ -694,6 +694,40 @@ def skill_fsm_command(
     return [], _session_meta(ctx)
 
 
+def skill_set_controller_params(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any]
+) -> tuple[list[Any], ExecutionMeta]:
+    """动态设置指定 ROS 2 控制器节点参数（如提升 ``ocs2_wbc_controller`` / 手部控制器速度限值）。
+
+    params:
+        node (str, 可选): 目标节点全名，默认 ``ctx.interface.arm_controller``（如 ``/ocs2_wbc_controller``）。
+        parameters (dict[str, Any]): 要写入的参数字典。
+        require_ok (bool, 可选): 默认 False；为 True 时设置失败抛错。
+    """
+    raw_params = params.get("parameters")
+    if not isinstance(raw_params, Mapping) or not raw_params:
+        raise ValueError("robot.set_controller_params requires non-empty mapping params.parameters")
+    iface = ctx.interface
+    node = str(params.get("node") or getattr(iface, "arm_controller", "") or "").strip()
+    if not node:
+        raise ValueError("robot.set_controller_params: node is empty and interface.arm_controller unset")
+    if not node.startswith("/"):
+        node = "/" + node
+    setter = getattr(iface, "set_node_parameters", None)
+    if not callable(setter):
+        raise RuntimeError("robot.set_controller_params: interface has no set_node_parameters()")
+    ok = bool(setter(full_node_name=node, parameters=dict(raw_params)))
+    if ok:
+        log_detail(f"[Session] robot.set_controller_params {node} <- {dict(raw_params)}")
+        log_sub(f"params {node}: {len(raw_params)} key(s) -> OK")
+    else:
+        msg = f"robot.set_controller_params: failed on {node} ({list(raw_params.keys())})"
+        if bool(params.get("require_ok", False)):
+            raise RuntimeError(msg)
+        log_warn(msg)
+    return [], _session_meta(ctx)
+
+
 register_skill("session.scratch_put", skill_scratch_put)
 register_skill("session.scratch_clear", skill_scratch_clear)
 register_skill("robot.cache_ee_pose", skill_cache_ee_pose)
@@ -702,3 +736,4 @@ register_skill("robot.snapshot_state", skill_robot_snapshot_state)
 register_skill("robot.fsm_command", skill_fsm_command)
 register_skill("robot.send_mode_command", skill_send_mode_command)
 register_skill("robot.head_recenter", skill_head_recenter)
+register_skill("robot.set_controller_params", skill_set_controller_params)

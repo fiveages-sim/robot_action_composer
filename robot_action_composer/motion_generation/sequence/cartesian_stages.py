@@ -311,6 +311,16 @@ class StageTarget:
     body_pose: Any | None = None
     body_frame_id: str | None = None
     movel_duration: float | None = None
+    #: 可选单段位置到位容差覆盖（米），为空时沿用 execute_stage_sequence 的 pose_tol_pos。
+    pose_tol_pos: float | None = None
+    #: 可选单段笛卡尔连续轨迹拐角混合比例（[0, 1]），用于 CartesianTrajectory 合并段。
+    blend_ratio: float | None = None
+    #: 可选单段夹爪等待超时覆盖（秒），为空时沿用 execute_stage_sequence 的 gripper_action_wait。
+    wait_gripper_timeout: float | None = None
+    #: 为 True 时禁止与相邻段合并进同一条 CartesianTrajectory（如落箱垂直下插前要求先水平收敛）。
+    no_trajectory_merge: bool = False
+    #: 可选段前实时回调：在执行本段前调用，可原地微调本段/后续段目标；返回 False 时跳过本段（0s）。
+    pre_execute_fn: Callable[[StageTarget], bool] | None = None
 
     def to_action_dict(
         self,
@@ -445,6 +455,7 @@ def build_single_arm_pick_sequence(
     stage_prefix: str = "Pickup",
     hold_current_pose_on_grasp: bool = True,
     close_gripper: bool = True,
+    skip_gripper_command: bool = False,
 ) -> list[ArmStage]:
     """Build pick stages: Approach (optional) → CloseIn → Grasp → Lift (optional) → Retreat (optional).
 
@@ -506,12 +517,14 @@ def build_single_arm_pick_sequence(
     else:
         retreat_pose = None
     stages: list[ArmStage] = []
+    skip_g = bool(skip_gripper_command)
     i = 1
     if has_prepare:
         stages.append(
             ArmStage(
                 _stage_name(stage_prefix, i, PICK_STAGE_SUFFIXES[0]),
                 ArmTarget(pose=approach_pose, gripper=gripper_open),
+                skip_gripper_command=skip_g,
             )
         )
         i += 1
@@ -519,6 +532,7 @@ def build_single_arm_pick_sequence(
         ArmStage(
             _stage_name(stage_prefix, i, PICK_STAGE_SUFFIXES[1]),
             ArmTarget(pose=close_in_pose, gripper=gripper_open),
+            skip_gripper_command=skip_g,
         )
     )
     i += 1
@@ -533,6 +547,7 @@ def build_single_arm_pick_sequence(
                 wait_gripper_settle=True,
                 skip_arrival_check=True,
                 hold_current_pose=bool(hold_current_pose_on_grasp),
+                skip_gripper_command=skip_g,
             )
         )
     else:
@@ -543,6 +558,7 @@ def build_single_arm_pick_sequence(
             ArmStage(
                 _stage_name(stage_prefix, i, PICK_STAGE_SUFFIXES[3]),
                 ArmTarget(pose=lift_pose, gripper=held),
+                skip_gripper_command=skip_g,
             )
         )
     if retreat_pose is not None:
@@ -554,6 +570,7 @@ def build_single_arm_pick_sequence(
                     pose=retreat_pose,
                     gripper=gripper_open if (retreat_open_gripper or not close_gripper) else gripper_closed,
                 ),
+                skip_gripper_command=skip_g,
             )
         )
     return stages
@@ -1827,7 +1844,12 @@ def build_bimanual_place_relative_sequence(
 
         lt, rt = _pair(outer_off, gripper_closed, inner_off, gripper_closed)
         stages_slide.append(
-            StageTarget(name=_stage_name(stage_prefix, 1, "TranslateClosed"), left=lt, right=rt)
+            StageTarget(
+                name=_stage_name(stage_prefix, 1, "TranslateClosed"),
+                left=lt,
+                right=rt,
+                no_trajectory_merge=True,
+            )
         )
         hold_outer = bool(slide_in_hold_outer)
         outer_rel_grip = gripper_closed if hold_outer else gripper_open
@@ -2046,7 +2068,12 @@ def build_bimanual_place_relative_sequence(
 
         lt, rt = _pair(outer_off, gripper_closed, inner_off, gripper_closed)
         stages_slide.append(
-            StageTarget(name=_stage_name(stage_prefix, 1, "TranslateClosed"), left=lt, right=rt)
+            StageTarget(
+                name=_stage_name(stage_prefix, 1, "TranslateClosed"),
+                left=lt,
+                right=rt,
+                no_trajectory_merge=True,
+            )
         )
         # 只松内侧手。外侧手继续抓住，后面由它把箱子推进槽位。
         lt, rt = _pair(outer_off, gripper_closed, inner_off, gripper_open)
@@ -2057,6 +2084,7 @@ def build_bimanual_place_relative_sequence(
                 right=rt,
                 wait_gripper_settle=True,
                 wait_gripper_open_min=0.98,
+                wait_gripper_timeout=0.65,
                 hold_current_pose=True,
                 skip_arrival_check=True,
             )
@@ -2092,12 +2120,14 @@ def build_bimanual_place_relative_sequence(
                 ),
             )
 
+    ruh = abs(float(release_unclamp_half))
     stages.extend(
         [
             StageTarget(
                 name=_stage_name(stage_prefix, 1, PLACE_RELATIVE_SUFFIXES[0]),
                 left=ArmTarget(pose=l1, gripper=gripper_closed),
                 right=ArmTarget(pose=r1, gripper=gripper_closed),
+                no_trajectory_merge=True,
             ),
             StageTarget(
                 name=_stage_name(stage_prefix, 2, PLACE_RELATIVE_SUFFIXES[1]),
@@ -2105,20 +2135,20 @@ def build_bimanual_place_relative_sequence(
                 right=ArmTarget(pose=r1, gripper=gripper_open),
                 wait_gripper_settle=True,
                 wait_gripper_open_min=0.98,
+                wait_gripper_timeout=0.55 if ruh >= 1e-12 else None,
                 hold_current_pose=True,
                 skip_arrival_check=True,
             ),
         ]
     )
-    ruh = abs(float(release_unclamp_half))
     if ruh >= 1e-12:
         # 基于实时反馈位姿做对中-微外张 (-r/3, +r/3, +r/3，Z 不变)，先离外侧边、回中再微离内壁，
         # 严格留在 4.7mm 槽内并在双爪开度 >=0.98 时跳过剩余微步。
         step_spread = ruh / 3.0
-        for suffix, step_val in (
-            ("2a-ReleaseUnclamp1", -step_spread),
-            ("2b-ReleaseUnclamp2", step_spread),
-            ("2c-ReleaseUnclamp3", step_spread),
+        for suffix, step_val, step_wait in (
+            ("2a-ReleaseUnclamp1", -step_spread, 0.55),
+            ("2b-ReleaseUnclamp2", step_spread, None),
+            ("2c-ReleaseUnclamp3", step_spread, None),
         ):
             stages.append(
                 StageTarget(
@@ -2127,6 +2157,7 @@ def build_bimanual_place_relative_sequence(
                     right=ArmTarget(pose=_clone_pose_msg(r1), gripper=gripper_open),
                     wait_gripper_settle=True,
                     wait_gripper_open_min=0.98,
+                    wait_gripper_timeout=step_wait,
                     skip_if_grippers_open_min=0.98,
                     hold_current_pose=True,
                     hold_current_pose_spread_half=step_val,
@@ -2141,6 +2172,7 @@ def build_bimanual_place_relative_sequence(
                 left=ArmTarget(pose=_clone_pose_msg(l1), gripper=gripper_open),
                 right=ArmTarget(pose=_clone_pose_msg(r1), gripper=gripper_open),
                 wait_gripper_settle=True,
+                wait_gripper_open_min=0.98,
                 hold_current_pose=True,
                 hold_current_pose_dz=-drop_z,
                 skip_arrival_check=False,
@@ -2226,6 +2258,10 @@ def build_bimanual_slide_in_sequence(
     slide_in_margin: float = 0.01,
     slide_in_inner_clear: float = 0.055,
     slide_in_bumper_z_drop: float = 0.05,
+    slide_in_push_lift_z: float = 0.0,
+    push_xy_delta: tuple[float, float] | None = None,
+    push_end_pose_tol_pos: float | None = None,
+    live_trim_fn: Callable[[StageTarget], bool] | None = None,
     push: str = "arm",
     stage_prefix: str = "PlaceRel",
     output_frame_id: str | None = None,
@@ -2268,16 +2304,25 @@ def build_bimanual_slide_in_sequence(
     clear_dist = abs(sh) if abs(sh) >= 1e-12 else 0.08
     # 抓着推：外侧手从落箱沟槽出发，行程等于箱子偏出量。margin 只约束旧推板终点。
     push_dist = slide_s
-    # bumper_drop / margin 仍由调用方传入，抓着推入时外侧手保持落箱高度，不再下压成推板。
+    # bumper_drop / margin 仍由调用方传入；可选 slide_in_push_lift_z 在抓着横推时轻微抬起，
+    # 避免 L1+ 叠放时箱底嵌合裙边刮卡在下层箱口（11 mm 嵌套台阶）上。
+    push_lift = max(0.0, float(slide_in_push_lift_z))
     _ = (bumper_drop, margin)
 
     inner_clear_pose = _pose_translate_copy(inner0, -out_x * inner_clear, -out_y * inner_clear, 0.0)
     rx, ry, rz = retreat_xyz
     inner_retreat_pose = _pose_translate_copy(inner_clear_pose, rx, ry, rz)
-    outer_push_mid = _pose_translate_copy(outer0, -out_x * (0.5 * push_dist), -out_y * (0.5 * push_dist), 0.0)
-    outer_push_end = _pose_translate_copy(outer0, -out_x * push_dist, -out_y * push_dist, 0.0)
+    if push_xy_delta is not None:
+        push_dx, push_dy = float(push_xy_delta[0]), float(push_xy_delta[1])
+    else:
+        push_dx, push_dy = -out_x * push_dist, -out_y * push_dist
+    # Lift clear of the lower crate rim early (0.15 horizontal fraction) when push_lift > 0 so the
+    # crate bottom foot does not drag across the lower TopLip and deflect orthogonally in Y.
+    mid_frac = 0.15 if push_lift > 1e-4 else 0.5
+    outer_push_mid = _pose_translate_copy(outer0, mid_frac * push_dx, mid_frac * push_dy, push_lift)
+    outer_push_end = _pose_translate_copy(outer0, push_dx, push_dy, push_lift)
     outer_clear = _pose_translate_copy(
-        outer_push_end, out_x * (clear_dist + 0.03), out_y * (clear_dist + 0.03), 0.0
+        outer_push_end, out_x * (clear_dist + 0.03), out_y * (clear_dist + 0.03), -push_lift
     )
     outer_retreat_pose = _pose_translate_copy(outer_clear, rx, ry, rz)
 
@@ -2306,20 +2351,44 @@ def build_bimanual_slide_in_sequence(
         StageTarget(name=_stage_name(stage_prefix, 4, "InnerRetreatOpen"), left=lt, right=rt)
     )
     if push_mode == "arm":
+        outer_seat_lower = _pose_translate_copy(
+            outer_push_end, 0.0, 0.0, -(0.020 + push_lift)
+        )
         lt, rt = _pair(outer_push_mid, gripper_closed, inner_retreat_pose, gripper_open)
         stages.append(StageTarget(name=_stage_name(stage_prefix, 5, "GraspPushMid"), left=lt, right=rt))
         lt, rt = _pair(outer_push_end, gripper_closed, inner_retreat_pose, gripper_open)
-        stages.append(StageTarget(name=_stage_name(stage_prefix, 6, "GraspPushEnd"), left=lt, right=rt))
-        # 推入时箱子仍被外侧手吊离托盘。先保持抓住下放到托盘，再松爪，避免落下时滑回槽外。
+        stages.append(
+            StageTarget(
+                name=_stage_name(stage_prefix, 6, "GraspPushEnd"),
+                left=lt,
+                right=rt,
+                pose_tol_pos=push_end_pose_tol_pos,
+                blend_ratio=0.10,
+            )
+        )
+        # 推入时箱子仍被外侧手吊离托盘。先等 5->6 水平对准到 <= push_end_pose_tol_pos 后，
+        # 可选在 6a-LiveTrimClosed 根据实时箱底位姿补偿单臂推入打滑，再以精确目标 XY 独立垂直下放。
         lt, rt = _pair(outer_push_end, gripper_closed, inner_retreat_pose, gripper_open)
+        if live_trim_fn is not None:
+            stages.append(
+                StageTarget(
+                    name=f"{stage_prefix}-6a-LiveTrimClosed",
+                    left=lt,
+                    right=rt,
+                    pose_tol_pos=0.013,
+                    movel_duration=0.45,
+                    no_trajectory_merge=True,
+                    pre_execute_fn=live_trim_fn,
+                )
+            )
+        lt, rt = _pair(outer_seat_lower, gripper_closed, inner_retreat_pose, gripper_open)
         stages.append(
             StageTarget(
                 name=f"{stage_prefix}-6b-SeatLowerClosed",
                 left=lt,
                 right=rt,
-                hold_current_pose=True,
-                # 大于推入块 pose_tol_pos（15 mm），否则这段不会真正下落。
-                hold_current_pose_dz=-0.025,
+                pose_tol_pos=0.015,
+                no_trajectory_merge=True,
             )
         )
         # 外侧手还抓在沟槽里。原地张开时手指会顶住沟槽壁，箱子被顶离槽位。
@@ -2344,6 +2413,7 @@ def build_bimanual_slide_in_sequence(
                 left=lt,
                 right=rt,
                 wait_gripper_settle=True,
+                wait_gripper_open_min=0.98,
             )
         )
     if body_pose is not None:
@@ -2614,7 +2684,12 @@ def _wait_gripper_open_barrier(
     time_now_fn: Callable[[], float],
     sleep_fn: Callable[[float], None],
 ) -> None:
-    wait_s = max(0.0, float(gripper_action_wait))
+    eff_wait = (
+        float(stage.wait_gripper_timeout)
+        if stage.wait_gripper_timeout is not None
+        else float(gripper_action_wait)
+    )
+    wait_s = max(0.0, eff_wait)
     if wait_s <= 0.0:
         return
     min_open = stage.wait_gripper_open_min
@@ -2790,6 +2865,447 @@ def _wait_arm_arrive_and_settle(
             return {"arrived": True, "elapsed": elapsed, "result": last_res, "settled": True}
 
 
+def _pose_lin_ang_dist(a: Pose, b: Pose) -> tuple[float, float]:
+    """Return ``(linear_dist_m, angular_dist_rad)`` between two ``Pose`` messages."""
+    d_lin = math.sqrt(
+        (float(b.position.x) - float(a.position.x)) ** 2
+        + (float(b.position.y) - float(a.position.y)) ** 2
+        + (float(b.position.z) - float(a.position.z)) ** 2
+    )
+    dot = abs(
+        float(a.orientation.x) * float(b.orientation.x)
+        + float(a.orientation.y) * float(b.orientation.y)
+        + float(a.orientation.z) * float(b.orientation.z)
+        + float(a.orientation.w) * float(b.orientation.w)
+    )
+    d_ang = 2.0 * math.acos(max(0.0, min(1.0, dot)))
+    return d_lin, d_ang
+
+
+def _stage_arm_signature(stage: StageTarget, default_frame_id: str) -> tuple[bool, bool, str, float | None, float | None]:
+    eff_frame = stage.frame_id if stage.frame_id is not None else default_frame_id
+    l_g = None if stage.left is None else (None if stage.left.skip_gripper_command else float(stage.left.gripper))
+    r_g = None if stage.right is None else (None if stage.right.skip_gripper_command else float(stage.right.gripper))
+    return (stage.left is not None, stage.right is not None, eff_frame, l_g, r_g)
+
+
+def _stage_eligible_for_cartesian_traj(stage: StageTarget) -> bool:
+    return (
+        (stage.left is not None or stage.right is not None)
+        and not stage.hold_current_pose
+        and not stage.hold_current_z
+        and not stage.no_trajectory_merge
+        and stage.pre_execute_fn is None
+        and stage.skip_if_grippers_open_min is None
+        and not stage.skip_arrival_check
+        and stage.body_pose is None
+    )
+
+
+def _arm_moved_between(prev_stage: StageTarget | None, stage: StageTarget) -> tuple[bool, bool]:
+    """Return ``(left_moved, right_moved)`` compared against ``prev_stage`` (True if no prior pose)."""
+    l_moved = stage.left is not None
+    r_moved = stage.right is not None
+    if prev_stage is not None:
+        if stage.left is not None and prev_stage.left is not None:
+            dl, da = _pose_lin_ang_dist(prev_stage.left.pose, stage.left.pose)
+            l_moved = dl >= 2e-3 or da >= 5e-3
+        if stage.right is not None and prev_stage.right is not None:
+            dr, da = _pose_lin_ang_dist(prev_stage.right.pose, stage.right.pose)
+            r_moved = dr >= 2e-3 or da >= 5e-3
+    return l_moved, r_moved
+
+
+def _partition_cartesian_runs(
+    sequence: list[StageTarget],
+    *,
+    default_frame_id: str,
+) -> list[list[StageTarget]]:
+    """Group contiguous stages eligible for a single multi-waypoint ``CartesianTrajectory`` call.
+
+    Never merges across an active-arm handoff (e.g., inner-arm retreat followed by outer-arm push),
+    so sequential hand-clearance dependencies are strictly preserved.
+    """
+    runs: list[list[StageTarget]] = []
+    cur: list[StageTarget] = []
+    cur_sig: tuple[bool, bool, str, float | None, float | None] | None = None
+    cur_move_mask: tuple[bool, bool] | None = None
+    prev_stage: StageTarget | None = None
+
+    for stage in sequence:
+        move_mask = _arm_moved_between(prev_stage, stage)
+        if not _stage_eligible_for_cartesian_traj(stage):
+            if cur:
+                runs.append(cur)
+                cur = []
+                cur_sig = None
+                cur_move_mask = None
+            runs.append([stage])
+            prev_stage = stage
+            continue
+        sig = _stage_arm_signature(stage, default_frame_id)
+        handoff_mismatch = (
+            cur_move_mask is not None
+            and (move_mask != cur_move_mask)
+            and any(cur_move_mask)
+            and any(move_mask)
+        )
+        if cur and (sig != cur_sig or cur[-1].wait_gripper_settle or handoff_mismatch):
+            runs.append(cur)
+            cur = [stage]
+            cur_sig = sig
+            cur_move_mask = move_mask
+        else:
+            cur.append(stage)
+            cur_sig = sig
+            if cur_move_mask is None:
+                cur_move_mask = move_mask
+        prev_stage = stage
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def _can_use_cartesian_trajectory_action(interface: Any) -> bool:
+    client = getattr(interface, "cartesian_trajectory_action_client", None)
+    fn = getattr(interface, "execute_cartesian_trajectory_action", None)
+    return client is not None and callable(fn)
+
+
+def _pose_in_frame_best_effort(
+    interface: Any,
+    pose: Pose,
+    src_frame: str | None,
+    dst_frame: str | None,
+) -> Pose:
+    s = str(src_frame or "").strip()
+    d = str(dst_frame or "").strip()
+    if not s or not d or s == d:
+        return pose
+    tf_fn = getattr(interface, "transform_pose", None)
+    if callable(tf_fn):
+        try:
+            moved = tf_fn(pose, s, d, timeout=0.5)
+            if moved is not None:
+                return moved
+        except Exception:  # noqa: BLE001
+            pass
+    return pose
+
+
+def _wait_live_pose_within(
+    *,
+    interface: Any,
+    part: str,
+    target_pose: Pose,
+    target_frame_id: str,
+    timeout: float,
+    poll_period: float,
+    time_now_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    arm_pose_threshold: float | None,
+    arm_orient_threshold: float | None,
+    settle_window: float,
+    settle_pos_tol: float,
+) -> dict[str, Any]:
+    """Verify final EE pose against ``target_pose`` after a ``CartesianTrajectory`` finishes."""
+    side = "left" if part.startswith("left") else "right"
+    handler = getattr(interface, f"{side}_arm_handler", None)
+    if handler is None or not hasattr(handler, "get_pose"):
+        return {"arrived": True, "elapsed": 0.0, "result": {}}
+    handler_frame = handler.get_frame_id() if hasattr(handler, "get_frame_id") else None
+    cmp_target = _pose_in_frame_best_effort(interface, target_pose, target_frame_id, handler_frame)
+    pos_tol = float(arm_pose_threshold) if arm_pose_threshold is not None else 0.02
+    ori_deg_tol = float(arm_orient_threshold) if arm_orient_threshold is not None else 5.0
+    poll_dt = max(0.01, min(float(poll_period), 0.05))
+    t0 = float(time_now_fn())
+    anchor_t: float | None = None
+    anchor_xyz: tuple[float, float, float] | None = None
+    last_d = 0.0
+    last_deg = 0.0
+    while True:
+        cur = handler.get_pose()
+        now = float(time_now_fn())
+        elapsed = now - t0
+        if cur is not None:
+            d_lin, d_ang = _pose_lin_ang_dist(cur, cmp_target)
+            last_d, last_deg = d_lin, math.degrees(d_ang)
+            in_tol = d_lin <= pos_tol and last_deg <= ori_deg_tol
+            if in_tol:
+                if settle_window <= 0.0:
+                    return {
+                        "arrived": True,
+                        "elapsed": elapsed,
+                        "result": {"arrived": True, "position_distance": d_lin, "orientation_angle_deg": last_deg},
+                    }
+                cur_xyz = _pose_xyz_tuple(cur)
+                if cur_xyz is None:
+                    return {
+                        "arrived": True,
+                        "elapsed": elapsed,
+                        "result": {"arrived": True, "position_distance": d_lin, "orientation_angle_deg": last_deg},
+                    }
+                if anchor_t is None or anchor_xyz is None or math.dist(cur_xyz, anchor_xyz) > settle_pos_tol:
+                    anchor_t = now
+                    anchor_xyz = cur_xyz
+                elif now - anchor_t >= settle_window:
+                    return {
+                        "arrived": True,
+                        "elapsed": elapsed,
+                        "settled": True,
+                        "result": {"arrived": True, "position_distance": d_lin, "orientation_angle_deg": last_deg},
+                    }
+            else:
+                anchor_t = None
+                anchor_xyz = None
+        if elapsed >= timeout:
+            return {
+                "arrived": False,
+                "elapsed": elapsed,
+                "result": {"arrived": False, "position_distance": last_d, "orientation_angle_deg": last_deg},
+            }
+        sleep_fn(min(poll_dt, max(0.01, timeout - elapsed + 1e-3)))
+
+
+def _try_execute_cartesian_trajectory_run(
+    *,
+    interface: ROS2RobotInterface,
+    run: list[StageTarget],
+    frame_id: str,
+    gripper_mode: GripperMode,
+    arrival_timeout: float,
+    arrival_poll: float,
+    time_now_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    gripper_action_wait: float,
+    pose_tol_pos: float | None,
+    arm_orient_threshold: float | None,
+    settle_window: float,
+    settle_pos_tol: float,
+    blend_ratio: float,
+    max_linear_velocity: float,
+    max_angular_velocity: float,
+    on_stage_start: Callable[[str, StageTarget], None] | None,
+    on_stage_end: Callable[[str, dict[str, Any], dict[str, Any]], None] | None,
+    on_arrival_timeout: str,
+    warn_prefix: str,
+) -> bool:
+    """Attempt to execute ``run`` (>= 2 stages) as one continuous ``CartesianTrajectory`` action.
+
+    Returns ``True`` if executed via ``CartesianTrajectory``, or ``False`` if the caller should
+    fall back to standard stage-by-stage execution.
+    """
+    eff_frame = run[0].frame_id if run[0].frame_id is not None else frame_id
+    has_left = run[0].left is not None
+    has_right = run[0].right is not None
+    lh = getattr(interface, "left_arm_handler", None)
+    rh = getattr(interface, "right_arm_handler", None)
+    cur_l_raw = lh.get_pose() if (has_left and lh is not None and hasattr(lh, "get_pose")) else None
+    cur_r_raw = rh.get_pose() if (has_right and rh is not None and hasattr(rh, "get_pose")) else None
+    cur_l = (
+        _pose_in_frame_best_effort(
+            interface, cur_l_raw, lh.get_frame_id() if hasattr(lh, "get_frame_id") else None, eff_frame
+        )
+        if cur_l_raw is not None
+        else None
+    )
+    cur_r = (
+        _pose_in_frame_best_effort(
+            interface, cur_r_raw, rh.get_frame_id() if hasattr(rh, "get_frame_id") else None, eff_frame
+        )
+        if cur_r_raw is not None
+        else None
+    )
+
+    # Determine which arm(s) actually move across this run; omit a completely stationary companion
+    # arm (whose planned waypoints are identical) so lina_planning never receives zero-length segments.
+    def _arm_has_motion(poses: list[Pose]) -> bool:
+        if len(poses) < 2:
+            return bool(poses)
+        ref = poses[0]
+        for p in poses[1:]:
+            dl, da = _pose_lin_ang_dist(ref, p)
+            if dl >= 2e-3 or da >= 5e-3:
+                return True
+        return False
+
+    all_left = [s.left.pose for s in run if s.left is not None] if has_left else []
+    all_right = [s.right.pose for s in run if s.right is not None] if has_right else []
+    move_left = has_left and _arm_has_motion(all_left)
+    move_right = has_right and _arm_has_motion(all_right)
+    if not (move_left or move_right):
+        return False
+    left_poses: list[Pose] = all_left if move_left else []
+    right_poses: list[Pose] = all_right if move_right else []
+
+    stamps: list[float] = []
+    t_acc = 0.0
+    v_lin = max(0.05, float(max_linear_velocity))
+    v_ang = max(0.20, float(max_angular_velocity))
+    prev_l = cur_l
+    prev_r = cur_r
+    for i, st in enumerate(run):
+        seg_d = 0.0
+        seg_a = 0.0
+        if move_left and st.left is not None:
+            if prev_l is not None:
+                dl, da = _pose_lin_ang_dist(prev_l, st.left.pose)
+                if i > 0 and dl < 1e-4 and da < 1e-3:
+                    return False
+                seg_d = max(seg_d, dl)
+                seg_a = max(seg_a, da)
+            prev_l = st.left.pose
+        if move_right and st.right is not None:
+            if prev_r is not None:
+                dl, da = _pose_lin_ang_dist(prev_r, st.right.pose)
+                if i > 0 and dl < 1e-4 and da < 1e-3:
+                    return False
+                seg_d = max(seg_d, dl)
+                seg_a = max(seg_a, da)
+            prev_r = st.right.pose
+        if seg_d < 1e-4 and seg_a < 1e-3 and i > 0:
+            return False
+        est_dt = max(0.22, seg_d / v_lin, seg_a / v_ang)
+        if st.movel_duration is not None and float(st.movel_duration) > 0.0:
+            est_dt = max(0.20, min(est_dt, float(st.movel_duration)))
+        t_acc += est_dt
+        stamps.append(t_acc)
+
+    n = len(run)
+    default_blend = max(0.0, min(0.50, float(blend_ratio)))
+    blends = [
+        (0.0 if i == n - 1 else max(0.0, min(0.50, float(run[i].blend_ratio if run[i].blend_ratio is not None else default_blend))))
+        for i in range(n)
+    ]
+
+    _t0 = time_now_fn()
+    _send_gripper_commands(interface, run[0], gripper_mode)
+    if on_stage_start is not None:
+        on_stage_start(run[0].name, run[0])
+
+    run_label = " -> ".join(s.name for s in run)
+    logger.info("[StageTraj] %s (dur=%.2fs, blend=%.2f)", run_label, t_acc, default_blend)
+
+    try:
+        res = interface.execute_cartesian_trajectory_action(
+            left_poses=left_poses,
+            right_poses=right_poses,
+            frame_id=eff_frame,
+            time_mode=True,
+            blend_ratio_percent=blends,
+            left_time_from_start=stamps if move_left else None,
+            right_time_from_start=stamps if move_right else None,
+            max_linear_velocity=v_lin,
+            max_angular_velocity=v_ang,
+            auto_switch_fsm=True,
+            timeout=max(30.0, float(arrival_timeout) * n * 3.0),
+            wait_for_server_timeout=1.5,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[StageTraj] %s failed (%s); falling back to stage-by-stage", run_label, exc)
+        return False
+
+    if res is None or not bool(getattr(res, "success", False)):
+        msg = getattr(res, "message", "no result") if res is not None else "no result"
+        logger.warning("[StageTraj] %s rejected/failed (%s); falling back to stage-by-stage", run_label, msg)
+        return False
+
+    last_stage = run[-1]
+    stage_pose_tol = last_stage.pose_tol_pos if last_stage.pose_tol_pos is not None else pose_tol_pos
+    post_timeout = max(0.5, min(float(arrival_timeout), 3.0))
+    arrive_results: dict[str, dict[str, Any]] = {}
+    if move_left and last_stage.left is not None:
+        arrive_results["left_arm"] = _wait_live_pose_within(
+            interface=interface,
+            part="left_arm",
+            target_pose=last_stage.left.pose,
+            target_frame_id=eff_frame,
+            timeout=post_timeout,
+            poll_period=arrival_poll,
+            time_now_fn=time_now_fn,
+            sleep_fn=sleep_fn,
+            arm_pose_threshold=stage_pose_tol,
+            arm_orient_threshold=arm_orient_threshold,
+            settle_window=settle_window,
+            settle_pos_tol=settle_pos_tol,
+        )
+    if move_right and last_stage.right is not None:
+        arrive_results["right_arm"] = _wait_live_pose_within(
+            interface=interface,
+            part="right_arm",
+            target_pose=last_stage.right.pose,
+            target_frame_id=eff_frame,
+            timeout=post_timeout,
+            poll_period=arrival_poll,
+            time_now_fn=time_now_fn,
+            sleep_fn=sleep_fn,
+            arm_pose_threshold=stage_pose_tol,
+            arm_orient_threshold=arm_orient_threshold,
+            settle_window=settle_window,
+            settle_pos_tol=settle_pos_tol,
+        )
+
+    if last_stage.wait_gripper_settle:
+        _wait_gripper_open_barrier(
+            interface=interface,
+            stage=last_stage,
+            arrival_poll=arrival_poll,
+            gripper_action_wait=gripper_action_wait,
+            time_now_fn=time_now_fn,
+            sleep_fn=sleep_fn,
+        )
+
+    not_arrived = {part: r for part, r in arrive_results.items() if not r.get("arrived", False)}
+    timeout_msg: str | None = None
+    if not_arrived:
+        parts = []
+        for part, r in not_arrived.items():
+            inner = r.get("result") or {}
+            pos_d = inner.get("position_distance")
+            ori_deg = inner.get("orientation_angle_deg")
+            elapsed = r.get("elapsed", 0.0)
+            if isinstance(pos_d, (int, float)) and isinstance(ori_deg, (int, float)):
+                parts.append(f"{part} pos_err={float(pos_d) * 1000.0:.1f}mm ori_err={float(ori_deg):.1f}deg ({elapsed:.2f}s)")
+            else:
+                parts.append(f"{part}(elapsed={elapsed:.2f}s)")
+        from robot_action_composer.task_runtime.log_utils import log_warn
+
+        timeout_msg = f"timeout [{last_stage.name}]: {', '.join(parts)}"
+        log_warn(timeout_msg)
+        logger.debug("%s %s", warn_prefix, timeout_msg)
+
+    from robot_action_composer.task_runtime.log_utils import log_sub as _log_stage_time
+
+    def _fmt_part(part: str, r: dict[str, Any]) -> str:
+        side_lbl = part.split("_")[0]
+        if not r.get("arrived", False):
+            return f"{side_lbl}=TIMEOUT"
+        inner = r.get("result") or {}
+        pos_d = inner.get("position_distance")
+        settled_tag = "+settled" if r.get("settled") else ""
+        if isinstance(pos_d, (int, float)):
+            return f"{side_lbl}=ok{settled_tag}({float(pos_d) * 1000.0:.1f}mm)"
+        return f"{side_lbl}=ok{settled_tag}"
+
+    _arrived = ",".join(_fmt_part(p, r) for p, r in arrive_results.items()) or "no-arrival-check"
+    _log_stage_time(
+        f"[StageTime] {run_label} (CartesianTraj): {time_now_fn() - _t0:.2f}s ({_arrived})"
+    )
+
+    left_arrive = arrive_results.get("left_arm", {"arrived": True})
+    right_arrive = arrive_results.get("right_arm", {"arrived": True})
+    if on_stage_end is not None:
+        for st in run[:-1]:
+            on_stage_end(st.name, {"arrived": True}, {"arrived": True})
+        on_stage_end(last_stage.name, left_arrive, right_arrive)
+    if timeout_msg is not None and on_arrival_timeout == "abort":
+        raise RuntimeError(
+            f"Arrival {timeout_msg}; aborting (set on_arrival_timeout: warn on this block "
+            "or in runtime_defaults to continue)"
+        )
+    return True
+
+
 def execute_stage_sequence(
     *,
     interface: ROS2RobotInterface,
@@ -2809,6 +3325,10 @@ def execute_stage_sequence(
     on_arrival_timeout: str = "warn",
     settle_window: float = 0.0,
     settle_pos_tol: float = 0.001,
+    cartesian_trajectory: bool = False,
+    trajectory_blend_ratio: float = 0.30,
+    trajectory_max_linear_velocity: float = 0.45,
+    trajectory_max_angular_velocity: float = 1.20,
     on_stage_start: Callable[[str, StageTarget], None] | None = None,
     on_stage_poll: Callable[[str, str, dict[str, Any] | None, float], None] | None = None,
     on_stage_end: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None,
@@ -2835,187 +3355,230 @@ def execute_stage_sequence(
         raise ValueError(f"on_arrival_timeout must be 'warn' or 'abort', got {on_arrival_timeout!r}")
     arm_orient_threshold = pose_tol_ori_to_orient_deg(pose_tol_ori)
     last_stage_movel: float | None = None
-    for stage in sequence:
-        if stage.skip_if_grippers_open_min is not None:
-            fr = _live_gripper_open_fractions(interface)
-            req_idx = [
-                idx
-                for idx, arm_t in ((0, stage.left), (1, stage.right))
-                if arm_t is not None and float(arm_t.gripper) >= 0.5
-            ]
-            if req_idx and all(
-                fr[i] is not None and fr[i] >= float(stage.skip_if_grippers_open_min)
-                for i in req_idx
-            ):
-                logger.info(
-                    "[Stage] %s skipped (grippers already >= %.2f: L=%s R=%s)",
-                    stage.name,
-                    float(stage.skip_if_grippers_open_min),
-                    fr[0],
-                    fr[1],
-                )
-                continue
-        logger.info("[Stage] %s", stage.name)
-        _t_stage0 = time_now_fn()
-        # Resolve hold-current targets before notifying hooks so recorded actions
-        # match what is actually published.
-        _apply_hold_current_pose(interface, stage)
-        if on_stage_start is not None:
-            on_stage_start(stage.name, stage)
 
-        if stage.movel_duration is not None:
-            dur = float(stage.movel_duration)
-            if dur > 0.0 and dur != last_stage_movel:
-                arm_ctrl = str(getattr(interface, "arm_controller", "") or "").strip()
-                set_params = getattr(interface, "set_node_parameters", None)
-                if arm_ctrl and callable(set_params):
-                    try:
-                        set_params(full_node_name=arm_ctrl, parameters={"movel_duration": dur})
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[Stage] %s failed to set movel_duration=%.3f: %s", stage.name, dur, exc)
-                last_stage_movel = dur
+    use_cart_traj = bool(cartesian_trajectory) and _can_use_cartesian_trajectory_action(interface)
+    runs = (
+        _partition_cartesian_runs(sequence, default_frame_id=frame_id)
+        if use_cart_traj
+        else [[s] for s in sequence]
+    )
 
-        effective_frame_id = stage.frame_id if stage.frame_id is not None else frame_id
-        _send_arm_targets(interface, stage, send_mode, effective_frame_id)
-        _send_gripper_commands(interface, stage, gripper_mode)
-
-        arrive_results: dict[str, dict[str, Any]] = {}
-
-        if not stage.skip_arrival_check:
-            if stage.left:
-                arrive_results["left_arm"] = _wait_arm_arrive_and_settle(
-                    interface=interface,
-                    part="left_arm",
-                    timeout=arrival_timeout,
-                    poll_period=arrival_poll,
-                    time_now_fn=time_now_fn,
-                    sleep_fn=sleep_fn,
-                    arm_pose_threshold=pose_tol_pos,
-                    arm_orient_threshold=arm_orient_threshold,
-                    settle_window=settle_window,
-                    settle_pos_tol=settle_pos_tol,
-                    on_poll=(
-                        (lambda _r, _e, _sn=stage.name: on_stage_poll(_sn, "left_arm", _r, _e))
-                        if on_stage_poll is not None
-                        else None
-                    ),
-                )
-            if stage.right:
-                # Both targets were sent together, so the second arm only gets the
-                # remaining stage budget (or one immediate state check).
-                remaining = arrival_timeout
-                if stage.left:
-                    remaining = max(0.0, arrival_timeout - (time_now_fn() - _t_stage0))
-                arrive_results["right_arm"] = _wait_arm_arrive_and_settle(
-                    interface=interface,
-                    part="right_arm",
-                    timeout=remaining,
-                    poll_period=arrival_poll,
-                    time_now_fn=time_now_fn,
-                    sleep_fn=sleep_fn,
-                    arm_pose_threshold=pose_tol_pos,
-                    arm_orient_threshold=arm_orient_threshold,
-                    settle_window=settle_window,
-                    settle_pos_tol=settle_pos_tol,
-                    on_poll=(
-                        (lambda _r, _e, _sn=stage.name: on_stage_poll(_sn, "right_arm", _r, _e))
-                        if on_stage_poll is not None
-                        else None
-                    ),
-                )
-
-        if stage.wait_gripper_settle:
-            _wait_gripper_open_barrier(
+    for run in runs:
+        if (
+            use_cart_traj
+            and len(run) >= 2
+            and not (left_arrival_guard_stage and any(s.name == left_arrival_guard_stage for s in run))
+        ):
+            if _try_execute_cartesian_trajectory_run(
                 interface=interface,
-                stage=stage,
+                run=run,
+                frame_id=frame_id,
+                gripper_mode=gripper_mode,
+                arrival_timeout=arrival_timeout,
                 arrival_poll=arrival_poll,
-                gripper_action_wait=gripper_action_wait,
                 time_now_fn=time_now_fn,
                 sleep_fn=sleep_fn,
-            )
+                gripper_action_wait=gripper_action_wait,
+                pose_tol_pos=pose_tol_pos,
+                arm_orient_threshold=arm_orient_threshold,
+                settle_window=settle_window,
+                settle_pos_tol=settle_pos_tol,
+                blend_ratio=trajectory_blend_ratio,
+                max_linear_velocity=trajectory_max_linear_velocity,
+                max_angular_velocity=trajectory_max_angular_velocity,
+                on_stage_start=on_stage_start,
+                on_stage_end=on_stage_end,
+                on_arrival_timeout=on_arrival_timeout,
+                warn_prefix=warn_prefix,
+            ):
+                continue
 
-        not_arrived = {
-            part: r for part, r in arrive_results.items()
-            if not r.get("arrived", False)
-        }
-        timeout_msg: str | None = None
-        if not_arrived:
-            parts: list[str] = []
-            for part, r in not_arrived.items():
+        for stage in run:
+            if stage.skip_if_grippers_open_min is not None:
+                fr = _live_gripper_open_fractions(interface)
+                req_idx = [
+                    idx
+                    for idx, arm_t in ((0, stage.left), (1, stage.right))
+                    if arm_t is not None and float(arm_t.gripper) >= 0.5
+                ]
+                if req_idx and all(
+                    fr[i] is not None and fr[i] >= float(stage.skip_if_grippers_open_min)
+                    for i in req_idx
+                ):
+                    logger.info(
+                        "[Stage] %s skipped (grippers already >= %.2f: L=%s R=%s)",
+                        stage.name,
+                        float(stage.skip_if_grippers_open_min),
+                        fr[0],
+                        fr[1],
+                    )
+                    continue
+            if stage.pre_execute_fn is not None:
+                if stage.pre_execute_fn(stage) is False:
+                    logger.info("[Stage] %s skipped (pre_execute_fn)", stage.name)
+                    continue
+            logger.info("[Stage] %s", stage.name)
+            _t_stage0 = time_now_fn()
+            # Resolve hold-current targets before notifying hooks so recorded actions
+            # match what is actually published.
+            _apply_hold_current_pose(interface, stage)
+            if on_stage_start is not None:
+                on_stage_start(stage.name, stage)
+
+            if stage.movel_duration is not None:
+                dur = float(stage.movel_duration)
+                if dur > 0.0 and dur != last_stage_movel:
+                    arm_ctrl = str(getattr(interface, "arm_controller", "") or "").strip()
+                    set_params = getattr(interface, "set_node_parameters", None)
+                    if arm_ctrl and callable(set_params):
+                        try:
+                            set_params(full_node_name=arm_ctrl, parameters={"movel_duration": dur})
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("[Stage] %s failed to set movel_duration=%.3f: %s", stage.name, dur, exc)
+                    last_stage_movel = dur
+
+            effective_frame_id = stage.frame_id if stage.frame_id is not None else frame_id
+            _send_arm_targets(interface, stage, send_mode, effective_frame_id)
+            _send_gripper_commands(interface, stage, gripper_mode)
+
+            arrive_results: dict[str, dict[str, Any]] = {}
+
+            if not stage.skip_arrival_check:
+                stage_pose_tol = stage.pose_tol_pos if stage.pose_tol_pos is not None else pose_tol_pos
+                if stage.left:
+                    arrive_results["left_arm"] = _wait_arm_arrive_and_settle(
+                        interface=interface,
+                        part="left_arm",
+                        timeout=arrival_timeout,
+                        poll_period=arrival_poll,
+                        time_now_fn=time_now_fn,
+                        sleep_fn=sleep_fn,
+                        arm_pose_threshold=stage_pose_tol,
+                        arm_orient_threshold=arm_orient_threshold,
+                        settle_window=settle_window,
+                        settle_pos_tol=settle_pos_tol,
+                        on_poll=(
+                            (lambda _r, _e, _sn=stage.name: on_stage_poll(_sn, "left_arm", _r, _e))
+                            if on_stage_poll is not None
+                            else None
+                        ),
+                    )
+                if stage.right:
+                    # Both targets were sent together, so the second arm only gets the
+                    # remaining stage budget (or one immediate state check).
+                    remaining = arrival_timeout
+                    if stage.left:
+                        remaining = max(0.0, arrival_timeout - (time_now_fn() - _t_stage0))
+                    arrive_results["right_arm"] = _wait_arm_arrive_and_settle(
+                        interface=interface,
+                        part="right_arm",
+                        timeout=remaining,
+                        poll_period=arrival_poll,
+                        time_now_fn=time_now_fn,
+                        sleep_fn=sleep_fn,
+                        arm_pose_threshold=stage_pose_tol,
+                        arm_orient_threshold=arm_orient_threshold,
+                        settle_window=settle_window,
+                        settle_pos_tol=settle_pos_tol,
+                        on_poll=(
+                            (lambda _r, _e, _sn=stage.name: on_stage_poll(_sn, "right_arm", _r, _e))
+                            if on_stage_poll is not None
+                            else None
+                        ),
+                    )
+
+            if stage.wait_gripper_settle:
+                _wait_gripper_open_barrier(
+                    interface=interface,
+                    stage=stage,
+                    arrival_poll=arrival_poll,
+                    gripper_action_wait=gripper_action_wait,
+                    time_now_fn=time_now_fn,
+                    sleep_fn=sleep_fn,
+                )
+
+            not_arrived = {
+                part: r for part, r in arrive_results.items()
+                if not r.get("arrived", False)
+            }
+            timeout_msg: str | None = None
+            if not_arrived:
+                parts: list[str] = []
+                for part, r in not_arrived.items():
+                    inner = r.get("result") or {}
+                    pos_d = inner.get("position_distance")
+                    ori_deg = inner.get("orientation_angle_deg")
+                    ori_d = inner.get("orientation_distance")
+                    elapsed = r.get("elapsed")
+                    if not isinstance(ori_deg, (int, float)) and isinstance(ori_d, (int, float)):
+                        ori_deg = math.degrees(2.0 * math.acos(max(0.0, min(1.0, 1.0 - float(ori_d)))))
+                    if isinstance(pos_d, (int, float)) and isinstance(ori_deg, (int, float)):
+                        parts.append(
+                            f"{part} pos_err={float(pos_d) * 1000.0:.1f}mm ori_err={float(ori_deg):.1f}deg ({elapsed:.2f}s)"
+                            f"{_timeout_diag(interface, part)}"
+                        )
+                    else:
+                        parts.append(f"{part}(no_feedback, elapsed={elapsed:.2f}s)" if elapsed else f"{part}(no_feedback)")
+                from robot_action_composer.task_runtime.log_utils import log_warn
+
+                msg = f"timeout [{stage.name}]: {', '.join(parts)}"
+                log_warn(msg)
+                logger.debug("%s %s", warn_prefix, msg)
+                timeout_msg = msg
+
+            # 每步耗时（仿真秒）：含发送、等到位、夹爪等待。排查“哪一步停得久”看这行。
+            from robot_action_composer.task_runtime.log_utils import log_sub as _log_stage_time
+
+            def _fmt_part_status(part: str, r: dict[str, Any]) -> str:
+                side_lbl = part.split("_")[0]
+                if not r.get("arrived", False):
+                    return f"{side_lbl}=TIMEOUT"
                 inner = r.get("result") or {}
                 pos_d = inner.get("position_distance")
-                ori_deg = inner.get("orientation_angle_deg")
-                ori_d = inner.get("orientation_distance")
-                elapsed = r.get("elapsed")
-                if not isinstance(ori_deg, (int, float)) and isinstance(ori_d, (int, float)):
-                    ori_deg = math.degrees(2.0 * math.acos(max(0.0, min(1.0, 1.0 - float(ori_d)))))
-                if isinstance(pos_d, (int, float)) and isinstance(ori_deg, (int, float)):
-                    parts.append(
-                        f"{part} pos_err={float(pos_d) * 1000.0:.1f}mm ori_err={float(ori_deg):.1f}deg ({elapsed:.2f}s)"
-                        f"{_timeout_diag(interface, part)}"
-                    )
-                else:
-                    parts.append(f"{part}(no_feedback, elapsed={elapsed:.2f}s)" if elapsed else f"{part}(no_feedback)")
-            from robot_action_composer.task_runtime.log_utils import log_warn
+                settled_tag = "+settled" if r.get("settled") else ""
+                if isinstance(pos_d, (int, float)):
+                    return f"{side_lbl}=ok{settled_tag}({float(pos_d) * 1000.0:.1f}mm)"
+                return f"{side_lbl}=ok{settled_tag}"
 
-            msg = f"timeout [{stage.name}]: {', '.join(parts)}"
-            log_warn(msg)
-            logger.debug("%s %s", warn_prefix, msg)
-            timeout_msg = msg
-
-        # 每步耗时（仿真秒）：含发送、等到位、夹爪等待。排查“哪一步停得久”看这行。
-        from robot_action_composer.task_runtime.log_utils import log_sub as _log_stage_time
-
-        def _fmt_part_status(part: str, r: dict[str, Any]) -> str:
-            side_lbl = part.split("_")[0]
-            if not r.get("arrived", False):
-                return f"{side_lbl}=TIMEOUT"
-            inner = r.get("result") or {}
-            pos_d = inner.get("position_distance")
-            settled_tag = "+settled" if r.get("settled") else ""
-            if isinstance(pos_d, (int, float)):
-                return f"{side_lbl}=ok{settled_tag}({float(pos_d) * 1000.0:.1f}mm)"
-            return f"{side_lbl}=ok{settled_tag}"
-
-        _arrived = ",".join(
-            _fmt_part_status(part, r)
-            for part, r in arrive_results.items()
-        ) or "no-arrival-check"
-        _log_stage_time(
-            f"[StageTime] {stage.name}: {time_now_fn() - _t_stage0:.2f}s ({_arrived})"
-        )
-        left_arrive = arrive_results.get("left_arm", {"arrived": True})
-        right_arrive = arrive_results.get("right_arm", {"arrived": True})
-
-        if (
-            on_arrival_timeout == "abort"
-            and left_arrival_guard_stage
-            and stage.name == left_arrival_guard_stage
-            and not left_arrive.get("arrived", False)
-        ):
-            raise RuntimeError(
-                "Left arm did not arrive at guarded stage; skip subsequent grasp."
+            _arrived = ",".join(
+                _fmt_part_status(part, r)
+                for part, r in arrive_results.items()
+            ) or "no-arrival-check"
+            _log_stage_time(
+                f"[StageTime] {stage.name}: {time_now_fn() - _t_stage0:.2f}s ({_arrived})"
             )
-        if (
-            os.environ.get("RAC_STREAM_TRACE", "").strip().lower() in ("1", "true", "yes")
-            and (stage.name.startswith("PlaceRel") or "ParallelPick" in stage.name)
-        ):
-            def _fmt_ee(handler: Any) -> str:
-                p = handler.get_pose() if handler is not None else None
-                if p is None:
-                    return "None"
-                return f"({p.position.x:.3f},{p.position.y:.3f},{p.position.z:.3f})"
+            left_arrive = arrive_results.get("left_arm", {"arrived": True})
+            right_arrive = arrive_results.get("right_arm", {"arrived": True})
 
-            l_str = _fmt_ee(getattr(interface, "left_arm_handler", None))
-            r_str = _fmt_ee(getattr(interface, "right_arm_handler", None))
-            print(f"[StageTrace] {stage.name}: L_ee={l_str} R_ee={r_str}")
-        if on_stage_end is not None:
-            on_stage_end(stage.name, left_arrive, right_arrive)
-        if timeout_msg is not None and on_arrival_timeout == "abort":
-            raise RuntimeError(
-                f"Arrival {timeout_msg}; aborting (set on_arrival_timeout: warn on this block "
-                "or in runtime_defaults to continue)"
-            )
+            if (
+                on_arrival_timeout == "abort"
+                and left_arrival_guard_stage
+                and stage.name == left_arrival_guard_stage
+                and not left_arrive.get("arrived", False)
+            ):
+                raise RuntimeError(
+                    "Left arm did not arrive at guarded stage; skip subsequent grasp."
+                )
+            if (
+                os.environ.get("RAC_STREAM_TRACE", "").strip().lower() in ("1", "true", "yes")
+                and (stage.name.startswith("PlaceRel") or "ParallelPick" in stage.name)
+            ):
+                def _fmt_ee(handler: Any) -> str:
+                    p = handler.get_pose() if handler is not None else None
+                    if p is None:
+                        return "None"
+                    return f"({p.position.x:.3f},{p.position.y:.3f},{p.position.z:.3f})"
+
+                l_str = _fmt_ee(getattr(interface, "left_arm_handler", None))
+                r_str = _fmt_ee(getattr(interface, "right_arm_handler", None))
+                print(f"[StageTrace] {stage.name}: L_ee={l_str} R_ee={r_str}")
+            if on_stage_end is not None:
+                on_stage_end(stage.name, left_arrive, right_arrive)
+            if timeout_msg is not None and on_arrival_timeout == "abort":
+                raise RuntimeError(
+                    f"Arrival {timeout_msg}; aborting (set on_arrival_timeout: warn on this block "
+                    "or in runtime_defaults to continue)"
+                )
 
 
 # ---------------------------------------------------------------------------

@@ -94,15 +94,25 @@ def _build_ros2_interface(section: dict[str, Any] | None) -> Any:
         )
 
     if preset == "auto":
-        thresholds: dict[str, float] = {}
-        for key in ("pose_position_threshold", "pose_orientation_threshold"):
+        auto_kwargs: dict[str, Any] = {}
+        for key in (
+            "pose_position_threshold",
+            "pose_orientation_threshold",
+            "discovery_timeout",
+            "connect_ready_timeout",
+        ):
             if key in raw:
-                thresholds[key] = float(raw.pop(key))
+                auto_kwargs[key] = float(raw.pop(key))
+        for key in ("namespace", "topic_prefix", "node_name"):
+            if key in raw:
+                val = raw.pop(key)
+                if val is not None:
+                    auto_kwargs[key] = str(val)
         if raw:
             raise ValueError(
                 f"ros2_interface preset=auto does not accept keys: {sorted(raw)}"
             )
-        return default_motion_ros2_interface(**thresholds)
+        return default_motion_ros2_interface(**auto_kwargs)
 
     if preset == "single_arm":
         return ROS2RobotInterfaceConfig.default_single_arm(**raw)

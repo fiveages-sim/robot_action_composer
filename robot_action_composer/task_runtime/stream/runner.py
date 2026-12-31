@@ -34,7 +34,7 @@ from robot_action_composer.task_runtime.stream.models import (
 )
 from robot_action_composer.task_runtime.stream.scheduler import StreamScheduler
 from robot_action_composer.task_runtime.stream.template import build_job_runtime
-from robot_action_composer.task_runtime.types import queue_has_navigation
+from robot_action_composer.task_runtime.types import queue_has_navigation, queue_requires_nav2
 from robot_action_composer.task_runtime.stream.world_flow import WorldFlowController
 from robot_action_composer.task_runtime.stream.world_state import WorldStateObserver
 
@@ -164,6 +164,31 @@ def _require_nav2_ready_for_stream(
         "(need NavigateToPose client, bt_navigator+controller_server active on Motrix, "
         "and map←base TF). Refusing to start jobs."
     )
+
+
+def _template_queue_requires_nav2(task_entry: Mapping[str, Any]) -> bool:
+    """Check whether raw template ``task_queue`` contains any Nav2-dependent block."""
+    raw_q = task_entry.get("task_queue") or ()
+    if not isinstance(raw_q, (list, tuple)):
+        return False
+    cleaned: list[dict[str, Any]] = []
+    for blk in raw_q:
+        if not isinstance(blk, Mapping):
+            continue
+        if "parallel" in blk and isinstance(blk["parallel"], (list, tuple)):
+            subs = [
+                {k: v for k, v in s.items() if k != "when"}
+                for s in blk["parallel"]
+                if isinstance(s, Mapping)
+            ]
+            if subs:
+                cleaned.append({"parallel": subs})
+        else:
+            cleaned.append({k: v for k, v in blk.items() if k != "when"})
+    try:
+        return queue_requires_nav2(cleaned)
+    except Exception:
+        return False
 
 
 def _effective_base_path(robot_cfg: Any, task_entry: Mapping[str, Any]) -> str:
@@ -334,6 +359,9 @@ def run_stream_task(
     replenished_sources_total = 0
     attempt_counter = 0
     stop_reason = "completed"
+    judge_policy = None
+    judge_reports: list[Any] = []
+    run_judge_report = None
 
     try:
         if owns_interface:
@@ -361,14 +389,16 @@ def run_stream_task(
             if owns_sim_time:
                 sim_time.sleep(2.0)
 
-        # Hard gate: stream jobs need NavigateToPose + map←base TF. Do not start
-        # Job#1 while Nav2 lifecycle is still recovering (goals → status=6).
-        _require_nav2_ready_for_stream(
-            interface,
-            sim_time=sim_time,
-            base_link_entity_path=base_path,
-            max_wait_sec=float(os.environ.get("RAC_STREAM_NAV2_WAIT_S", "120") or "120"),
-        )
+        # Hard gate: only require Nav2 + map←base TF when this stream actually uses navigation
+        # or park_pose_world (fixed-base workzone / tabletop streams skip Nav2 cleanly).
+        needs_nav2 = config.policy.park_pose_world is not None or _template_queue_requires_nav2(task_entry)
+        if needs_nav2:
+            _require_nav2_ready_for_stream(
+                interface,
+                sim_time=sim_time,
+                base_link_entity_path=base_path,
+                max_wait_sec=float(os.environ.get("RAC_STREAM_NAV2_WAIT_S", "120") or "120"),
+            )
 
         obs = observer or WorldStateObserver(
             config,
@@ -423,6 +453,7 @@ def run_stream_task(
         last_failure_category: str | None = None
         last_route_action: str | None = None
         idle_started_at: float | None = None
+        needs_init = True
         while not stop_requested:
             if config.policy.max_jobs is not None and completed_jobs >= config.policy.max_jobs:
                 stop_reason = "max_jobs"
@@ -436,6 +467,7 @@ def run_stream_task(
                         for it in snapshot.pallets[z.zone_id].all_items()
                     ]
                     for z in config.sinks
+                    if z.zone_id in snapshot.pallets
                 }
                 off_pallet = [
                     (it.key, round(it.position[0], 3), round(it.position[1], 3), round(it.position[2], 3), round(it.linear_speed, 3), it.upright)
@@ -446,13 +478,16 @@ def run_stream_task(
                     f"[StreamTrace] observe: robot=({snapshot.robot_xy[0]:.3f},{snapshot.robot_xy[1]:.3f}) "
                     f"sinks={sink_summary} off_pallet={off_pallet}"
                 )
-            flow_res = flow_ctrl.tick(snapshot)
-            if flow_res.cleared_sinks:
-                cleared_sinks_total += len(flow_res.cleared_sinks)
-            if flow_res.replenished_sources:
-                replenished_sources_total += len(flow_res.replenished_sources)
-            if flow_res.moved_bodies > 0:
-                snapshot = obs.observe()
+            if config.mode == "pallet":
+                flow_res = flow_ctrl.tick(snapshot)
+                if flow_res.cleared_sinks:
+                    cleared_sinks_total += len(flow_res.cleared_sinks)
+                if flow_res.replenished_sources:
+                    replenished_sources_total += len(flow_res.replenished_sources)
+                if flow_res.moved_bodies > 0:
+                    snapshot = obs.observe()
+            else:
+                flow_res = None
 
             job = scheduler.next_job(
                 snapshot,
@@ -460,7 +495,11 @@ def run_stream_task(
                 attempt_counter=attempt_counter,
             )
             if job is None:
-                if flow_res.blocked_by_robot_zones and config.policy.park_pose_world is not None:
+                if (
+                    flow_res is not None
+                    and flow_res.blocked_by_robot_zones
+                    and config.policy.park_pose_world is not None
+                ):
                     print(
                         f"[Stream] Backing off to park pose {config.policy.park_pose_world} "
                         f"so WorldFlow can service {flow_res.blocked_by_robot_zones}"
@@ -476,7 +515,12 @@ def run_stream_task(
                         print("[Stream] WARN: failed to navigate to park pose")
                     continue
 
-                if not config.world_flow.enabled:
+                keep_waiting = (
+                    config.world_flow.enabled
+                    if config.mode == "pallet"
+                    else bool(config.workzone and config.workzone.keep_alive_when_empty)
+                )
+                if not keep_waiting:
                     stop_reason = "queue_drained"
                     break
 
@@ -486,7 +530,10 @@ def run_stream_task(
                 elif config.policy.max_idle_s is not None and (now - idle_started_at) >= config.policy.max_idle_s:
                     stop_reason = "max_idle"
                     break
-                print("[Stream] IDLE — waiting for source/sink availability...")
+                if config.mode == "workzone":
+                    print("[Stream] IDLE — waiting for settled parcel in workzone...")
+                else:
+                    print("[Stream] IDLE — waiting for source/sink availability...")
                 sim_time.sleep(config.policy.idle_poll_s)
                 continue
 
@@ -531,6 +578,8 @@ def run_stream_task(
                                     base_link_entity_path=base_path,
                                     park_pose_world=wp,
                                 )
+            if config.mode == "workzone":
+                job.bindings["needs_init"] = needs_init
             runtime, merged_queue = build_job_runtime(
                 task_entry,
                 scene=scene,
@@ -540,20 +589,29 @@ def run_stream_task(
             )
             if nav_wait_pending and queue_has_navigation(merged_queue):
                 ensure_nav_tf()
-            if job.bindings.get("can_bimanual_pick", False):
-                pick_mode_tag = "bimanual"
+            if config.mode == "workzone":
+                cinema.set_segment(job.job_index - 1, job.item.prim_path)
+                print(
+                    f"[Stream] Job #{job.job_index} START: {job.item.key} "
+                    f"(workzone={job.source_zone.zone_id} waybill={job.bindings.get('waybill_state')} "
+                    f"cos_z={float(job.bindings.get('waybill_cos_z', 0.0)):+.2f} "
+                    f"-> {job.sink_zone.zone_id})"
+                )
             else:
-                pull_flag = "yes" if job.bindings.get("needs_lateral_pull", True) else "no"
-                pick_mode_tag = f"{job.bindings['first_arm']}-first/pull={pull_flag}"
-            slide_arm = job.bindings.get("place_slide_in_arm") or "none"
-            cinema.set_segment(job.job_index - 1, job.item.prim_path)
-            print(
-                f"[Stream] Job #{job.job_index} START: {job.item.key} "
-                f"({job.source_zone.zone_id} {list(job.pick_slot)} L{job.pick_layer} "
-                f"[{job.bindings['pick_side']}/{pick_mode_tag}] -> "
-                f"{job.sink_zone.zone_id} {list(job.place_slot)} L{job.place_layer} "
-                f"[{job.bindings['place_side']}/slide={slide_arm}])"
-            )
+                if job.bindings.get("can_bimanual_pick", False):
+                    pick_mode_tag = "bimanual"
+                else:
+                    pull_flag = "yes" if job.bindings.get("needs_lateral_pull", True) else "no"
+                    pick_mode_tag = f"{job.bindings['first_arm']}-first/pull={pull_flag}"
+                slide_arm = job.bindings.get("place_slide_in_arm") or "none"
+                cinema.set_segment(job.job_index - 1, job.item.prim_path)
+                print(
+                    f"[Stream] Job #{job.job_index} START: {job.item.key} "
+                    f"({job.source_zone.zone_id} {list(job.pick_slot)} L{job.pick_layer} "
+                    f"[{job.bindings['pick_side']}/{pick_mode_tag}] -> "
+                    f"{job.sink_zone.zone_id} {list(job.place_slot)} L{job.place_layer} "
+                    f"[{job.bindings['place_side']}/slide={slide_arm}])"
+                )
 
             job_judge = (
                 StreamJobJudge(
@@ -565,11 +623,15 @@ def run_stream_task(
                     item_height_m=float(config.items.item_height),
                     interface=interface,
                 )
-                if judge_policy.enabled
+                if (judge_policy.enabled and config.mode == "pallet")
                 else None
             )
             judge_aborted = False
+            abort_cat: Any = None
+            abort_route: Any = None
             post_snap_for_judge: Any = None
+            job_wall_t0 = time.monotonic()
+            job_sim_t0 = float(sim_time.now_seconds()) if callable(getattr(sim_time, "now_seconds", None)) else None
             try:
                 exec_kwargs: dict[str, Any] = dict(
                     interface=interface,
@@ -699,13 +761,20 @@ def run_stream_task(
                 if config.policy.verify_placement:
                     post_snap = obs.observe()
                     post_snap_for_judge = post_snap
-                    ok, reason = obs.verify_item_in_slot(
-                        post_snap,
-                        item_key=job.item.key,
-                        sink_zone_id=job.sink_zone.zone_id,
-                        expected_slot=job.place_slot,
-                        expected_layer=job.place_layer,
-                    )
+                    if config.mode == "workzone" and config.workzone is not None:
+                        ok, reason = obs.verify_workzone_outcome(
+                            post_snap,
+                            item_key=job.item.key,
+                            wz=config.workzone,
+                        )
+                    else:
+                        ok, reason = obs.verify_item_in_slot(
+                            post_snap,
+                            item_key=job.item.key,
+                            sink_zone_id=job.sink_zone.zone_id,
+                            expected_slot=job.place_slot,
+                            expected_layer=job.place_layer,
+                        )
             except JudgeAbortError as exc:
                 ok = False
                 reason = str(exc)
@@ -733,16 +802,29 @@ def run_stream_task(
                 last_failure_category = abort_cat
                 last_route_action = abort_route
 
+            job_wall_dt = time.monotonic() - job_wall_t0
+            job_sim_dt = (
+                float(sim_time.now_seconds()) - job_sim_t0
+                if (job_sim_t0 is not None and callable(getattr(sim_time, "now_seconds", None)))
+                else None
+            )
+            dt_tag = (
+                f" sim_dt={job_sim_dt:.2f}s wall_dt={job_wall_dt:.2f}s"
+                if job_sim_dt is not None
+                else f" wall_dt={job_wall_dt:.2f}s"
+            )
             if ok:
                 completed_jobs += 1
                 consecutive_failures = 0
+                needs_init = False
                 scheduler.clear_cooldown(job.item.key)
-                print(f"[Stream] Job #{job.job_index} OK ({reason})")
+                print(f"[Stream] Job #{job.job_index} OK ({reason}{dt_tag})")
             else:
                 failed_jobs += 1
                 consecutive_failures += 1
+                needs_init = True
                 scheduler.mark_failed(job.item.key, attempt_counter)
-                print(f"[Stream] Job #{job.job_index} FAILED: {reason}")
+                print(f"[Stream] Job #{job.job_index} FAILED: {reason}{dt_tag}")
                 if judge_aborted:
                     cat_s = last_failure_category or "UNKNOWN"
                     route_s = last_route_action or "RETRY_OR_REPLAN"
@@ -759,7 +841,7 @@ def run_stream_task(
 
         if stop_requested:
             stop_reason = "sigint"
-        if judge_policy.enabled:
+        if judge_policy is not None and judge_policy.enabled:
             run_judge_report = RunJudgeReport.from_jobs(judge_reports)
         return StreamRunSummary(
             completed_jobs=completed_jobs,
@@ -785,7 +867,7 @@ def run_stream_task(
                 interface.send_fsm_command(FSM_HOLD)
         except Exception:
             pass
-        if judge_policy.enabled:
+        if judge_policy is not None and judge_policy.enabled:
             final_judge_rep = run_judge_report or RunJudgeReport.from_jobs(judge_reports)
             print(final_judge_rep.format_summary())
             if judge_policy.report_path:

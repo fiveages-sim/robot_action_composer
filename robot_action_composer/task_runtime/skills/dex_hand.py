@@ -1,15 +1,16 @@
-"""Dex-hand queue skills: privileged HUG auto-grasp via ``run_auto_grasp``.
+"""Dex-hand queue skills: privileged HUG auto-grasp (``dex_hand.auto_grasp``) and
+direct joint-space posture presets (``dex_hand.set_pose``).
 
-Registers ``dex_hand.auto_grasp``. Reuses motion ``ctx.interface`` and per-robot
-``grasp_generation.yaml`` (same library as Viser / ``grasp-generation auto``).
-Does **not** clear or move table props.
+Reuses motion ``ctx.interface`` (``send_left_hand_joint_positions`` /
+``send_right_hand_joint_positions``) and per-robot ``grasp_generation.yaml``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+import time
 from typing import Any
 
 from robot_action_composer.motion_generation.sequence.cartesian_stages import (  # pyright: ignore[reportMissingImports]
@@ -18,6 +19,26 @@ from robot_action_composer.motion_generation.sequence.cartesian_stages import ( 
 from robot_action_composer.task_runtime.context import QueueRuntimeContext
 from robot_action_composer.task_runtime.registry import register_skill
 from robot_action_composer.task_runtime.types import ExecutionMeta
+
+# Default 12-DOF Xhand1 presets in xhand1_description joint order:
+# [thumb1, thumb2, thumb3, index1, index2, index3, mid1, mid2, ring1, ring2, pinky1, pinky2]
+XHAND1_POSE_PRESETS: dict[str, tuple[float, ...]] = {
+    # All-zero open posture keeps thumb straight UP (+Z_tip) with zero inward palm protrusion.
+    "open": (0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00),
+    "open_flat": (0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00),
+    # Firm flat-palm finger curl + thumb wrap for bimanual rigid/soft parcel clamping (sustains normal force during flips).
+    "palm_clamp": (0.45, 0.30, 0.35, 0.00, 0.35, 0.25, 0.35, 0.25, 0.35, 0.25, 0.35, 0.25),
+    "clamp": (0.45, 0.30, 0.35, 0.00, 0.35, 0.25, 0.35, 0.25, 0.35, 0.25, 0.35, 0.25),
+    "power_grasp": (1.40, 0.66, 0.85, 0.00, 1.20, 0.80, 1.20, 0.80, 1.20, 0.80, 1.20, 0.80),
+    "close": (1.40, 0.66, 0.85, 0.00, 1.20, 0.80, 1.20, 0.80, 1.20, 0.80, 1.20, 0.80),
+    "pinch_edge": (1.45, 0.45, 0.55, 0.00, 0.75, 0.55, 0.75, 0.55, 0.20, 0.15, 0.20, 0.15),
+    # Arched-claw single-hand presets (22.2 cm level opening -> deep straight-pinch grasp, PhysX-verified for 8.5-15 cm boxes).
+    "claw_open": (1.60, -0.68, 0.15, 0.00, 0.55, 0.30, 0.55, 0.30, 0.55, 0.30, 0.55, 0.30),
+    "claw_grasp": (1.60, 0.50, 0.45, 0.00, 1.05, 0.50, 1.05, 0.50, 1.05, 0.50, 1.05, 0.50),
+    "claw_pinch": (1.60, 0.65, 0.60, 0.00, 1.25, 0.65, 1.25, 0.65, 1.25, 0.65, 1.25, 0.65),
+    # Flat rigid 4-finger paddle with thumb tucked cleanly against palm for direct tabletop sweep push.
+    "sweep_blade": (1.40, 0.55, 0.55, 0.00, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05),
+}
 
 
 def _default_meta(ctx: QueueRuntimeContext) -> ExecutionMeta:
@@ -188,8 +209,162 @@ def skill_auto_grasp(
     return [], _default_meta(ctx)
 
 
+def _coerce_joint_vector(raw: Any, *, label: str) -> list[float]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or not raw:
+        raise ValueError(f"{label} must be a non-empty list of floats, got {raw!r}")
+    return [float(v) for v in raw]
+
+
+def _resolve_named_pose_vector(
+    pose_name: str,
+    custom_poses: Any,
+) -> list[float]:
+    key = str(pose_name or "").strip().lower()
+    if isinstance(custom_poses, Mapping):
+        for k, v in custom_poses.items():
+            if str(k).strip().lower() == key:
+                return _coerce_joint_vector(v, label=f"dex_hand.set_pose.poses.{k}")
+    if key in XHAND1_POSE_PRESETS:
+        return list(XHAND1_POSE_PRESETS[key])
+    known = ", ".join(sorted(XHAND1_POSE_PRESETS))
+    raise ValueError(f"dex_hand.set_pose: unknown pose preset {key!r}; built-ins: {known}")
+
+
+def _resolve_hand_pose_positions(
+    params: Mapping[str, Any],
+    *,
+    side: str,
+) -> list[float]:
+    side_key = f"{side}_positions"
+    if params.get(side_key) is not None:
+        return _coerce_joint_vector(params[side_key], label=f"dex_hand.set_pose.{side_key}")
+    if params.get("positions") is not None:
+        return _coerce_joint_vector(params["positions"], label="dex_hand.set_pose.positions")
+
+    side_pose_key = f"{side}_pose"
+    pose_name = str(params.get(side_pose_key) or params.get("pose") or "").strip().lower()
+    if not pose_name:
+        raise ValueError(
+            "dex_hand.set_pose requires 'pose', 'positions', or per-side "
+            f"'{side_pose_key}'/'{side_key}'"
+        )
+
+    return _resolve_named_pose_vector(pose_name, params.get("poses"))
+
+
+def _sleep_ctx(ctx: QueueRuntimeContext, sec: float) -> None:
+    if sec <= 0.0:
+        return
+    sim_time = getattr(ctx, "sim_time", None)
+    if sim_time is not None and callable(getattr(sim_time, "sleep", None)):
+        sim_time.sleep(sec)
+    else:
+        time.sleep(sec)
+
+
+def _read_last_side_positions(ctx: QueueRuntimeContext, side: str) -> list[float] | None:
+    getter = getattr(ctx, "scratch_get", None)
+    prev = getter("dex_hand.last_set_pose", None) if callable(getter) else None
+    if prev is None:
+        sc = getattr(ctx, "scratch", None)
+        if isinstance(sc, Mapping):
+            prev = sc.get("dex_hand.last_set_pose")
+    if isinstance(prev, Mapping):
+        by_side = prev.get("by_side") or prev.get("positions")
+        if isinstance(by_side, Mapping):
+            raw = by_side.get(side)
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and raw:
+                return [float(v) for v in raw]
+    return None
+
+
+def skill_set_pose(
+    ctx: QueueRuntimeContext, params: Mapping[str, Any]
+) -> tuple[list[Any], ExecutionMeta]:
+    """Command 12-DOF (or N-DOF) dexterous-hand target joint positions directly.
+
+    params:
+        arm (str): ``"left"`` | ``"right"`` | ``"both"`` (default ``"both"``).
+        pose (str): Built-in or custom preset name (e.g. ``open_flat``, ``palm_clamp``,
+            ``claw_open``, ``claw_grasp``, ``claw_pinch``, ``sweep_blade``).
+            Optional per-side ``left_pose`` / ``right_pose``.
+        positions (list[float]): Explicit joint vector overriding ``pose``.
+            Optional per-side ``left_positions`` / ``right_positions``.
+        poses (dict[str, list[float]]): Optional task-level custom preset table.
+        ramp_s (float): Optional smooth linear interpolation duration in seconds
+            from ``from_pose`` / previous commanded side posture (default ``0.0``).
+        ramp_steps (int): Number of interpolation steps when ``ramp_s > 0`` (default ``8``).
+        from_pose (str): Optional starting preset name for ramping (per-side ``left_from_pose`` / ``right_from_pose``).
+        wait_s (float): Settle wait after publishing final target positions (default ``0.45``).
+    """
+    arm = str(params.get("arm") or "both").strip().lower()
+    if arm not in ("left", "right", "both"):
+        raise ValueError(f"dex_hand.set_pose: arm must be 'left', 'right', or 'both', got {arm!r}")
+
+    wait_s = max(0.0, float(params.get("wait_s", 0.45)))
+    ramp_s = max(0.0, float(params.get("ramp_s", 0.0)))
+    ramp_steps = max(1, int(params.get("ramp_steps", 8)))
+    sides = ("left", "right") if arm == "both" else (arm,)
+    iface = ctx.interface
+    targets: dict[str, list[float]] = {}
+    send_fns: dict[str, Any] = {}
+    starts: dict[str, list[float] | None] = {}
+
+    for side in sides:
+        q = _resolve_hand_pose_positions(params, side=side)
+        fn_name = "send_left_hand_joint_positions" if side == "left" else "send_right_hand_joint_positions"
+        fn = getattr(iface, fn_name, None)
+        if not callable(fn):
+            raise TypeError(f"dex_hand.set_pose: interface missing {fn_name}()")
+        targets[side] = q
+        send_fns[side] = fn
+        if ramp_s > 0.0:
+            fp = str(params.get(f"{side}_from_pose") or params.get("from_pose") or "").strip()
+            q0 = _resolve_named_pose_vector(fp, params.get("poses")) if fp else _read_last_side_positions(ctx, side)
+            starts[side] = q0 if (q0 is not None and len(q0) == len(q)) else None
+        else:
+            starts[side] = None
+
+    if ramp_s > 0.0 and any(starts[s] is not None for s in sides):
+        dt = ramp_s / float(ramp_steps)
+        for step_idx in range(1, ramp_steps + 1):
+            alpha = float(step_idx) / float(ramp_steps)
+            for side in sides:
+                q1 = targets[side]
+                q0 = starts[side]
+                if q0 is None:
+                    q_cmd = q1
+                else:
+                    q_cmd = [q0[i] + alpha * (q1[i] - q0[i]) for i in range(len(q1))]
+                send_fns[side](q_cmd)
+            _sleep_ctx(ctx, dt)
+    else:
+        for side in sides:
+            send_fns[side](targets[side])
+
+    pose_label = str(params.get("pose") or "custom").strip()
+    ramp_tag = f" ramp={ramp_s:.2f}s/{ramp_steps}" if ramp_s > 0.0 else ""
+    print(f"[dex_hand] set_pose arm={arm} pose={pose_label!r} dof={len(next(iter(targets.values())))}{ramp_tag} wait={wait_s:.2f}s")
+
+    # Preserve per-side history across single-arm calls so subsequent ramps know each hand's previous posture.
+    prev_by_side: dict[str, list[float]] = {}
+    for s in ("left", "right"):
+        prev_q = _read_last_side_positions(ctx, s)
+        if prev_q is not None:
+            prev_by_side[s] = prev_q
+    prev_by_side.update(targets)
+    ctx.scratch_put(
+        "dex_hand.last_set_pose",
+        {"arm": arm, "pose": pose_label, "positions": targets, "by_side": prev_by_side},
+    )
+
+    _sleep_ctx(ctx, wait_s)
+    return [], _default_meta(ctx)
+
+
 def _register() -> None:
     register_skill("dex_hand.auto_grasp", skill_auto_grasp)
+    register_skill("dex_hand.set_pose", skill_set_pose)
 
 
 _register()
