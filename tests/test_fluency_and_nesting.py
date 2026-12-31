@@ -571,4 +571,54 @@ def test_slide_in_live_trim_pre_execute_fn_skip_and_shift() -> None:
     assert not called
 
 
+def test_place_full_3d_level_and_yaw_square_and_support_pull() -> None:
+    from ros2_robot_interface.utils.quat_pose import (
+        quat_multiply,
+        quat_normalize,
+        rotate_vector_by_quat,
+    )
+    from robot_action_composer.task_runtime.skills.dual_arm import (
+        _level_full_quaternion,
+        _shrink_support_xy_offset,
+        _square_yaw_quaternion,
+    )
+
+    # 1. Support XY shrink pulls <= 4mm back to exact nominal (0, 0) and shrinks larger offsets by 4mm.
+    assert _shrink_support_xy_offset(0.003, -0.002, pull_m=0.004, max_shift_m=0.03) == (0.0, 0.0)
+    ox, oy = _shrink_support_xy_offset(0.010, 0.0, pull_m=0.004, max_shift_m=0.03)
+    assert ox == pytest.approx(0.006, abs=1e-9)
+    assert oy == pytest.approx(0.0, abs=1e-9)
+
+    # 2. Full 3D level eliminates BOTH pitch (around Y) and roll (around X).
+    # Create a crate tilted 2.5 deg in roll and 3.0 deg in pitch, plus 2.4 deg yaw off pallet X.
+    def _q_axis(ax: tuple[float, float, float], deg: float) -> tuple[float, float, float, float]:
+        r = math.radians(deg) * 0.5
+        s, c = math.sin(r), math.cos(r)
+        return (ax[0] * s, ax[1] * s, ax[2] * s, c)
+
+    bot_q = quat_normalize(
+        quat_multiply(
+            _q_axis((0.0, 0.0, 1.0), 2.4),
+            quat_multiply(_q_axis((0.0, 1.0, 0.0), 3.0), _q_axis((1.0, 0.0, 0.0), -2.5)),
+        )
+    )
+    n_crate = rotate_vector_by_quat((0.0, 0.0, 1.0), bot_q)
+    q_lvl = _level_full_quaternion(n_crate, (0.0, 0.0, 1.0))
+    assert q_lvl is not None
+    bot_q_lvl = quat_normalize(quat_multiply(q_lvl, bot_q))
+    n_after = rotate_vector_by_quat((0.0, 0.0, 1.0), bot_q_lvl)
+    assert n_after[0] == pytest.approx(0.0, abs=1e-6)
+    assert n_after[1] == pytest.approx(0.0, abs=1e-6)
+    assert n_after[2] == pytest.approx(1.0, abs=1e-6)
+
+    # 3. Yaw squaring rotates 2.4 deg off pallet X back to 0.0 deg.
+    q_yaw = _square_yaw_quaternion(bot_q_lvl, (0.0, 0.0, 1.0), (1.0, 0.0), (0.0, 1.0))
+    assert q_yaw is not None
+    bot_q_sq = quat_normalize(quat_multiply(q_yaw, bot_q_lvl))
+    bx_after = rotate_vector_by_quat((1.0, 0.0, 0.0), bot_q_sq)
+    assert bx_after[0] == pytest.approx(1.0, abs=1e-6)
+    assert bx_after[1] == pytest.approx(0.0, abs=1e-6)
+
+
+
 

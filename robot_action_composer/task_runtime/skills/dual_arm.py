@@ -1239,6 +1239,101 @@ def _level_pitch_quaternion_around_axis(
     return quat_normalize((u[0] * s, u[1] * s, u[2] * s, c))
 
 
+def _level_full_quaternion(
+    n_from: tuple[float, float, float],
+    n_to: tuple[float, float, float],
+    *,
+    min_angle_rad: float = 0.004,
+    max_angle_rad: float = 0.70,
+) -> tuple[float, float, float, float] | None:
+    """Return shortest-arc 3D rotation aligning ``n_from`` to ``n_to`` (both pitch and roll)."""
+    nf_sq = n_from[0] ** 2 + n_from[1] ** 2 + n_from[2] ** 2
+    nt_sq = n_to[0] ** 2 + n_to[1] ** 2 + n_to[2] ** 2
+    if nf_sq < 1e-18 or nt_sq < 1e-18:
+        return None
+    inv_f = 1.0 / math.sqrt(nf_sq)
+    inv_t = 1.0 / math.sqrt(nt_sq)
+    a = (n_from[0] * inv_f, n_from[1] * inv_f, n_from[2] * inv_f)
+    b = (n_to[0] * inv_t, n_to[1] * inv_t, n_to[2] * inv_t)
+    cr = (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+    sin_t = math.sqrt(cr[0] ** 2 + cr[1] ** 2 + cr[2] ** 2)
+    cos_t = max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+    angle = math.atan2(sin_t, cos_t)
+    if angle <= min_angle_rad or angle >= max_angle_rad or sin_t < 1e-12:
+        return None
+    inv_s = 1.0 / sin_t
+    u = (cr[0] * inv_s, cr[1] * inv_s, cr[2] * inv_s)
+    half = 0.5 * angle
+    s = math.sin(half)
+    c = math.cos(half)
+    return quat_normalize((u[0] * s, u[1] * s, u[2] * s, c))
+
+
+def _square_yaw_quaternion(
+    bot_q: tuple[float, float, float, float],
+    n_target: tuple[float, float, float],
+    x_axis: tuple[float, float],
+    y_axis: tuple[float, float],
+    *,
+    min_angle_rad: float = 0.003,
+    max_angle_rad: float = 0.26,
+) -> tuple[float, float, float, float] | None:
+    """Return yaw rotation around ``n_target`` aligning crate horizontal X to nearest 90 deg of pallet."""
+    bx = rotate_vector_by_quat((1.0, 0.0, 0.0), bot_q)
+    px = bx[0] * x_axis[0] + bx[1] * x_axis[1]
+    py = bx[0] * y_axis[0] + bx[1] * y_axis[1]
+    if math.hypot(px, py) < 1e-6:
+        return None
+    crate_yaw = math.atan2(py, px)
+    nearest_90 = round(crate_yaw / (math.pi * 0.5)) * (math.pi * 0.5)
+    yaw_delta = nearest_90 - crate_yaw
+    while yaw_delta > math.pi:
+        yaw_delta -= 2.0 * math.pi
+    while yaw_delta < -math.pi:
+        yaw_delta += 2.0 * math.pi
+    if abs(yaw_delta) <= min_angle_rad or abs(yaw_delta) > max_angle_rad:
+        return None
+    z_sign = 1.0 if (x_axis[0] * y_axis[1] - x_axis[1] * y_axis[0]) >= 0.0 else -1.0
+    n_sq = n_target[0] ** 2 + n_target[1] ** 2 + n_target[2] ** 2
+    if n_sq < 1e-18:
+        return None
+    inv_n = 1.0 / math.sqrt(n_sq)
+    u = (n_target[0] * inv_n, n_target[1] * inv_n, n_target[2] * inv_n)
+    half = 0.5 * yaw_delta * z_sign
+    s = math.sin(half)
+    c = math.cos(half)
+    return quat_normalize((u[0] * s, u[1] * s, u[2] * s, c))
+
+
+def _shrink_support_xy_offset(
+    ox: float,
+    oy: float,
+    *,
+    pull_m: float,
+    max_shift_m: float,
+) -> tuple[float, float]:
+    """Clamp and radially shrink support-crate XY offset toward nominal grid to prevent layer drift."""
+    mag = math.hypot(ox, oy)
+    if not math.isfinite(mag) or mag <= 1e-6:
+        return 0.0, 0.0
+    if max_shift_m > 0.0 and mag > max_shift_m:
+        scale = max_shift_m / mag
+        ox *= scale
+        oy *= scale
+        mag = max_shift_m
+    if pull_m > 0.0:
+        if mag <= pull_m:
+            return 0.0, 0.0
+        shrink = (mag - pull_m) / mag
+        ox *= shrink
+        oy *= shrink
+    return ox, oy
+
+
 def _layer_pitch(
     ctx: QueueRuntimeContext,
     params: Mapping[str, Any],
@@ -1378,12 +1473,9 @@ def _pallet_hand_mid_target(
                 ox = float(sup_pose.position.x) - cx
                 oy = float(sup_pose.position.y) - cy
                 max_shift = float(params.get("support_xy_max_shift_m", 0.030))
-                shift_mag = math.hypot(ox, oy)
-                if math.isfinite(shift_mag) and shift_mag > 1e-6:
-                    if shift_mag > max_shift > 0.0:
-                        scale = max_shift / shift_mag
-                        ox *= scale
-                        oy *= scale
+                pull_m = max(0.0, float(params.get("support_xy_nominal_pull_m", 0.0) or 0.0))
+                ox, oy = _shrink_support_xy_offset(ox, oy, pull_m=pull_m, max_shift_m=max_shift)
+                if math.hypot(ox, oy) > 1e-6:
                     cx += ox
                     cy += oy
                     log_detail(
@@ -1459,33 +1551,43 @@ def _pallet_hand_mid_target(
                 f"{label}: held crate {crate_path!r} is {held_dist:.2f}m from hand midpoint "
                 f"(>{limit:.2f}m); aborting place"
             )
-    if bool(params.get("level_crate", False)):
+    if bool(params.get("level_crate", False)) or bool(params.get("square_yaw_to_pallet", False)):
         n_target = rotate_vector_by_quat((0.0, 0.0, 1.0), top_q)
         bot_q = pose_quat_xyzw(bottom_pose)
-        n_crate = rotate_vector_by_quat((0.0, 0.0, 1.0), bot_q)
-        hand_axis = (left.position.x - right.position.x, left.position.y - right.position.y, 0.0)
-        q_level = _level_pitch_quaternion_around_axis(n_crate, n_target, hand_axis)
-        if q_level is not None:
+        q_align: tuple[float, float, float, float] | None = None
+        if bool(params.get("level_crate", False)):
+            n_crate = rotate_vector_by_quat((0.0, 0.0, 1.0), bot_q)
+            if bool(params.get("level_crate_roll", False)):
+                q_align = _level_full_quaternion(n_crate, n_target)
+            else:
+                hand_axis = (left.position.x - right.position.x, left.position.y - right.position.y, 0.0)
+                q_align = _level_pitch_quaternion_around_axis(n_crate, n_target, hand_axis)
+        if bool(params.get("square_yaw_to_pallet", False)):
+            bot_q_cur = quat_normalize(quat_multiply(q_align, bot_q)) if q_align is not None else bot_q
+            q_yaw = _square_yaw_quaternion(bot_q_cur, n_target, frame.x_axis, frame.y_axis)
+            if q_yaw is not None:
+                q_align = quat_normalize(quat_multiply(q_yaw, q_align)) if q_align is not None else q_yaw
+        if q_align is not None:
             for p in (left, right):
                 rx, ry, rz = rotate_vector_by_quat(
                     (p.position.x - mid_x, p.position.y - mid_y, p.position.z - mid_z),
-                    q_level,
+                    q_align,
                 )
                 p.position.x = mid_x + rx
                 p.position.y = mid_y + ry
                 p.position.z = mid_z + rz
-                set_pose_quat_xyzw(p, quat_normalize(quat_multiply(q_level, pose_quat_xyzw(p))))
+                set_pose_quat_xyzw(p, quat_normalize(quat_multiply(q_align, pose_quat_xyzw(p))))
             brx, bry, brz = rotate_vector_by_quat(
                 (bot_x - mid_x, bot_y - mid_y, bot_z - mid_z),
-                q_level,
+                q_align,
             )
             bot_x = mid_x + brx
             bot_y = mid_y + bry
             bot_z = mid_z + brz
-            tilt_deg = math.degrees(2.0 * math.acos(max(-1.0, min(1.0, abs(q_level[3])))))
+            align_deg = math.degrees(2.0 * math.acos(max(-1.0, min(1.0, abs(q_align[3])))))
             log_detail(
-                f"[{label}] level_crate pitch={tilt_deg:.1f}deg "
-                f"leveled_bottom=({bot_x:.3f},{bot_y:.3f},{bot_z:.3f})"
+                f"[{label}] align_crate rot={align_deg:.1f}deg "
+                f"aligned_bottom=({bot_x:.3f},{bot_y:.3f},{bot_z:.3f})"
             )
     dx = seat[0] - bot_x
     dy = seat[1] - bot_y

@@ -299,8 +299,8 @@ def test_bimanual_place_slide_in_left_and_right_sequences() -> None:
     assert stages_l[6].left.pose.position.z == pytest.approx(0.60)
     assert stages_l[7].name == "PlaceRel-6b-SeatLowerClosed"
     assert stages_l[7].left.gripper == pytest.approx(0.0)
-    assert stages_l[7].hold_current_pose is True
-    assert stages_l[7].hold_current_pose_dz == pytest.approx(-0.025)
+    assert stages_l[7].no_trajectory_merge is True
+    assert stages_l[7].left.pose.position.z == pytest.approx(0.60 - 0.020)
     assert stages_l[8].left.gripper == pytest.approx(1.0)
     assert stages_l[8].hold_current_pose is False
     # Release leaves the groove while opening, instead of opening in place.

@@ -138,7 +138,7 @@ _ROS_ARM_MOVEL_DURATION_PARAM = "movel_duration"
 
 def _apply_arm_movel_duration(ctx: QueueRuntimeContext, *, duration: Any, label: str) -> None:
     """在单臂笛卡尔段执行前写 ``arm_controller.movel_duration``。"""
-    if duration is None:
+    if duration is None or not getattr(ctx, "use_stamped", True):
         return
     try:
         d = float(duration)
@@ -561,6 +561,11 @@ def skill_pick(ctx: QueueRuntimeContext, params: Mapping[str, Any]) -> tuple[lis
         tf_lookup_timeout=tf_lookup_timeout,
         label="single_arm.pick",
     )
+    if params.get("approach_pose_tol_pos") is not None:
+        app_tol = float(params["approach_pose_tol_pos"])
+        for st in stages:
+            if st.name.endswith("-Approach"):
+                st.pose_tol_pos = app_tol
     ctx.task_cfg = replace(ctx.task_cfg, common=qt.common, pick=pk)
     ctx.gripper_for_return_home = gripper_open if (pk.retreat_open_gripper or not pk.close_gripper) else gripper_closed
     return stages, ExecutionMeta(

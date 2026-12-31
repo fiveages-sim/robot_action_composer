@@ -2375,7 +2375,7 @@ def build_bimanual_slide_in_sequence(
                     name=f"{stage_prefix}-6a-LiveTrimClosed",
                     left=lt,
                     right=rt,
-                    pose_tol_pos=0.013,
+                    pose_tol_pos=0.006,
                     movel_duration=0.45,
                     no_trajectory_merge=True,
                     pre_execute_fn=live_trim_fn,

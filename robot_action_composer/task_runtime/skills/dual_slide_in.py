@@ -20,6 +20,10 @@ from typing import Any
 
 from geometry_msgs.msg import Pose
 
+from ros2_robot_interface.utils.quat_pose import (  # pyright: ignore[reportMissingImports]
+    rotate_vector_by_quat,
+)
+
 from robot_action_composer.motion_generation.sequence.cartesian_stages import (  # pyright: ignore[reportMissingImports]
     ArmTarget,
     StageTarget,
@@ -33,9 +37,10 @@ from robot_action_composer.task_runtime.ee_motion_frame import (
     bimanual_poses_in_motion_frame,
     clone_pose,
     param_vec3,
+    pose_quat_xyzw,
 )
 from robot_action_composer.task_runtime.log_utils import fmt_xyz, log_detail, log_sub, log_warn
-from robot_action_composer.task_runtime.object_binding import resolve_object_prim_path
+from robot_action_composer.task_runtime.object_binding import object_dimension, resolve_object_prim_path
 from robot_action_composer.task_runtime.pallet_grid import (
     cell_center,
     edge_prim_path,
@@ -51,6 +56,7 @@ from robot_action_composer.task_runtime.skills.dual_arm import (
     _dual_mode,
     _hold_body_tracking_pose,
     _pose_in_motion_frame,
+    _shrink_support_xy_offset,
     _surface_child,
 )
 from robot_action_composer.task_runtime.skills.single_arm import _refresh_live_base_pose_if_available
@@ -188,11 +194,9 @@ def _resolve_closed_loop_push_context(
                 )
                 ox, oy = float(sup_pose.position.x) - cx, float(sup_pose.position.y) - cy
                 max_shift = float(params.get("support_xy_max_shift_m", 0.030))
-                smag = math.hypot(ox, oy)
-                if math.isfinite(smag) and smag > 1e-6:
-                    if smag > max_shift > 0.0:
-                        ox *= max_shift / smag
-                        oy *= max_shift / smag
+                pull_m = max(0.0, float(params.get("support_xy_nominal_pull_m", 0.0) or 0.0))
+                ox, oy = _shrink_support_xy_offset(ox, oy, pull_m=pull_m, max_shift_m=max_shift)
+                if math.hypot(ox, oy) > 1e-6:
                     cx += ox
                     cy += oy
         bot_pose = _pose_in_motion_frame(
@@ -230,6 +234,7 @@ def _resolve_closed_loop_push_context(
         "push_xy_delta": (push_dx, push_dy),
         "target_xy": (cx, cy),
         "crate_path": crate_path,
+        "crate_key": crate_key,
         "in_axis": (in_x, in_y),
         "orth_axis": (orth_x, orth_y),
         "layer": layer,
@@ -347,17 +352,33 @@ def skill_slide_in(
         rem_dy = float(cy) - float(bot_now.position.y)
         rem_in = rem_dx * in_x + rem_dy * in_y
         rem_orth = rem_dx * orth_x + rem_dy * orth_y
-        # Account for the ~6mm forward bottom swing as the single-arm cantilevered crate un-tilts on lowering.
-        untilt_comp = float(params.get("slide_in_live_trim_untilt_m", 0.006) or 0.0)
-        adj_in = max(-0.006, min(0.024, rem_in - untilt_comp))
+        cur_outer = l_now if arm == "left" else r_now
+        cur_inner = r_now if arm == "left" else l_now
+        # First-principles cantilever un-tilt swing: when suspended from the outer groove at height h_pivot
+        # above crate/bottom, the crate normal tilts toward +in by angle theta, so lowering rotates bottom
+        # forward along +in by h_pivot * dot(n_z, in_axis). Use crate groove height (~height - 0.035m)
+        # rather than wrist TCP z (which sits ~0.12m above the groove).
+        raw_untilt = params.get("slide_in_live_trim_untilt_m")
+        if raw_untilt is not None:
+            untilt_comp = float(raw_untilt)
+        else:
+            bot_q = pose_quat_xyzw(bot_now)
+            n_z = rotate_vector_by_quat((0.0, 0.0, 1.0), bot_q)
+            crate_h = object_dimension(getattr(ctx, "objects", None), push_ctx.get("crate_key"), "height")
+            if crate_h is not None and crate_h > 0.05:
+                h_pivot = max(0.05, float(crate_h) - 0.035)
+            else:
+                h_pivot = max(0.0, min(0.32, float(cur_outer.position.z) - float(bot_now.position.z) - 0.12))
+            untilt_comp = max(0.0, (n_z[0] * in_x + n_z[1] * in_y) * h_pivot)
+        adj_in = max(-0.008, min(0.024, rem_in - untilt_comp))
         adj_orth = max(-0.012, min(0.012, rem_orth))
-        if math.hypot(adj_in, adj_orth) < float(params.get("slide_in_live_trim_deadband_m", 0.004)):
+        if math.hypot(adj_in, adj_orth) < float(params.get("slide_in_live_trim_deadband_m", 0.003)):
             log_detail(
                 f"[{label}] live trim skip: rem_in={rem_in * 1000.0:+.1f}mm "
+                f"untilt={untilt_comp * 1000.0:.1f}mm "
                 f"(adj_in={adj_in * 1000.0:+.1f}mm orth={adj_orth * 1000.0:+.1f}mm)"
             )
             return False
-        cur_outer = l_now if arm == "left" else r_now
         sx = in_x * adj_in + orth_x * adj_orth
         sy = in_y * adj_in + orth_y * adj_orth
         new_x = float(cur_outer.position.x) + sx
@@ -365,6 +386,10 @@ def skill_slide_in(
         trim_target = trim_stage.left if arm == "left" else trim_stage.right
         if trim_target is None:
             return False
+        # Hold the retracted inner arm at its current live pose so arrival checks only wait on the pushing arm.
+        inner_target = trim_stage.right if arm == "left" else trim_stage.left
+        if inner_target is not None:
+            inner_target.pose = clone_pose(cur_inner)
         ref_x = float(trim_target.pose.position.x)
         ref_y = float(trim_target.pose.position.y)
         delta_from_plan_x = new_x - ref_x
@@ -384,7 +409,7 @@ def skill_slide_in(
                 ot.pose.position.x += delta_from_plan_x
                 ot.pose.position.y += delta_from_plan_y
         log_sub(
-            f"slide_in live-trim: rem_in={rem_in * 1000.0:+.1f}mm -> "
+            f"slide_in live-trim: rem_in={rem_in * 1000.0:+.1f}mm untilt={untilt_comp * 1000.0:.1f}mm -> "
             f"adj=({adj_in * 1000.0:+.1f}, {adj_orth * 1000.0:+.1f})mm"
         )
         return True

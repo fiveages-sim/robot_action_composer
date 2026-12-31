@@ -284,10 +284,18 @@ def _run_skill_block(
             exec_kw["pose_tol_pos"] = common.pose_tol_pos
             exec_kw["pose_tol_ori"] = common.pose_tol_ori
             exec_kw["on_arrival_timeout"] = common.on_arrival_timeout
+        if spec.params.get("use_stamped") is not None:
+            from robot_action_composer.motion_generation.sequence.cartesian_stages import SendMode
+
+            exec_kw["send_mode"] = (
+                SendMode.STAMPED if bool(spec.params["use_stamped"]) else SendMode.UNSTAMPED
+            )
         if spec.params.get("max_stage_duration") is not None:
             exec_kw["arrival_timeout"] = float(spec.params["max_stage_duration"])
         if spec.params.get("pose_tol_pos") is not None:
             exec_kw["pose_tol_pos"] = float(spec.params["pose_tol_pos"])
+        if spec.params.get("pose_tol_ori") is not None:
+            exec_kw["pose_tol_ori"] = float(spec.params["pose_tol_ori"])
         if spec.params.get("on_arrival_timeout") is not None:
             exec_kw["on_arrival_timeout"] = str(spec.params["on_arrival_timeout"])
         required = getattr(meta, 'required_arrival', None)
@@ -547,7 +555,7 @@ def build_queue_runtime_context(
     if use_stamped:
         frame_id = override_fid or base_path.rsplit("/", 1)[-1]
     else:
-        frame_id = "arm_base"
+        frame_id = override_fid or "arm_base"
     frame_is_world = frame_id.lower() == "world"
     if frame_is_world or not use_isaac_base_pose:
         # Identity "base" ⇒ get_object_pose_from_service returns world coordinates.

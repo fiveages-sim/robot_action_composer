@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from typing import Any
 
@@ -33,7 +34,10 @@ from robot_action_composer.task_runtime.stream.models import (
     parse_stream_config,
 )
 from robot_action_composer.task_runtime.stream.scheduler import StreamScheduler
-from robot_action_composer.task_runtime.stream.template import build_job_runtime
+from robot_action_composer.task_runtime.stream.template import (
+    build_job_pipeline_phases,
+    build_job_runtime,
+)
 from robot_action_composer.task_runtime.types import queue_has_navigation, queue_requires_nav2
 from robot_action_composer.task_runtime.stream.world_flow import WorldFlowController
 from robot_action_composer.task_runtime.stream.world_state import WorldStateObserver
@@ -177,14 +181,14 @@ def _template_queue_requires_nav2(task_entry: Mapping[str, Any]) -> bool:
             continue
         if "parallel" in blk and isinstance(blk["parallel"], (list, tuple)):
             subs = [
-                {k: v for k, v in s.items() if k != "when"}
+                {k: v for k, v in s.items() if k not in ("when", "phase")}
                 for s in blk["parallel"]
                 if isinstance(s, Mapping)
             ]
             if subs:
                 cleaned.append({"parallel": subs})
         else:
-            cleaned.append({k: v for k, v in blk.items() if k != "when"})
+            cleaned.append({k: v for k, v in blk.items() if k not in ("when", "phase")})
     try:
         return queue_requires_nav2(cleaned)
     except Exception:
@@ -454,7 +458,449 @@ def run_stream_task(
         last_route_action: str | None = None
         idle_started_at: float | None = None
         needs_init = True
-        while not stop_requested:
+        if config.mode == "workzone" and config.workzone is not None and config.workzone.dual_arm_pipeline:
+            wz = config.workzone
+
+            @dataclass
+            class _InFlightRightJob:
+                job: Any
+                runtime: Any
+                center_clear: threading.Event
+                done: threading.Event
+                thread: threading.Thread
+                job_wall_t0: float
+                job_sim_t0: float | None
+                ok: bool = False
+                reason: str = ""
+                exc: BaseException | None = None
+
+            def _sim_now() -> float | None:
+                fn = getattr(sim_time, "now_seconds", None)
+                return float(fn()) if callable(fn) else None
+
+            def _run_phase(rt: Any, phase_blocks: list[Any]) -> None:
+                if not phase_blocks:
+                    return
+                ekw: dict[str, Any] = dict(
+                    interface=interface,
+                    sim_time=sim_time,
+                    robot_cfg=robot_cfg,
+                    runtime=rt,
+                    blocks=phase_blocks,
+                    reset_env=False,
+                    use_stamped=use_stamped,
+                    task_key=task_key or str(task_entry.get("task_key") or ""),
+                    scene=scene,
+                    grasp_offset_cache=grasp_offset_cache,
+                    hold_on_finish=False,
+                )
+                if job_executor is None:
+                    ekw["ee_tip_pose_cache"] = ee_tip_pose_cache
+                    if wz.arrival_poll_s is not None:
+                        ekw["execute_stage_kwargs"] = {"arrival_poll": float(wz.arrival_poll_s)}
+                execute_fn(**ekw)
+
+            right_slot: _InFlightRightJob | None = None
+            first_ok_sim_t: float | None = None
+            last_ok_sim_t: float | None = None
+            first_start_sim_t: float | None = None
+
+            def _reap_right(slot: _InFlightRightJob) -> bool:
+                nonlocal completed_jobs, failed_jobs, consecutive_failures, needs_init, first_ok_sim_t, last_ok_sim_t
+                slot.thread.join()
+                j_wall_dt = time.monotonic() - slot.job_wall_t0
+                now_sim = _sim_now()
+                j_sim_dt = (
+                    now_sim - slot.job_sim_t0
+                    if (slot.job_sim_t0 is not None and now_sim is not None)
+                    else None
+                )
+                cyc_tag = ""
+                if slot.ok and now_sim is not None:
+                    if first_ok_sim_t is None:
+                        first_ok_sim_t = now_sim
+                    if last_ok_sim_t is not None:
+                        cyc_tag = f" cycle_dt={now_sim - last_ok_sim_t:.2f}s"
+                    last_ok_sim_t = now_sim
+                dt_tag = (
+                    f" sim_dt={j_sim_dt:.2f}s{cyc_tag} wall_dt={j_wall_dt:.2f}s"
+                    if j_sim_dt is not None
+                    else f" wall_dt={j_wall_dt:.2f}s"
+                )
+                if slot.ok:
+                    completed_jobs += 1
+                    consecutive_failures = 0
+                    scheduler.clear_cooldown(slot.job.item.key)
+                    print(f"[Stream] Job #{slot.job.job_index} OK ({slot.reason}{dt_tag})")
+                    return True
+                failed_jobs += 1
+                consecutive_failures += 1
+                if slot.exc is not None or consecutive_failures >= 2:
+                    needs_init = True
+                scheduler.mark_failed(slot.job.item.key, attempt_counter)
+                print(f"[Stream] Job #{slot.job.job_index} FAILED: {slot.reason}{dt_tag}")
+                if consecutive_failures >= config.policy.max_consecutive_failures:
+                    raise RuntimeError(
+                        f"Stream aborted after {consecutive_failures} consecutive failure(s): {slot.reason}"
+                    )
+                return False
+
+            def _launch_right(
+                r_job: Any,
+                r_rt: Any,
+                r_phases: dict[str, list[Any]],
+                w_t0: float,
+                s_t0: float | None,
+            ) -> _InFlightRightJob:
+                center_clear = threading.Event()
+                done = threading.Event()
+                slot_box: list[_InFlightRightJob] = []
+
+                def _worker() -> None:
+                    slot = slot_box[0]
+                    try:
+                        if r_phases["deliver_center"]:
+                            _run_phase(r_rt, r_phases["deliver_center"])
+                        center_clear.set()
+                        if r_phases["deliver_tail"]:
+                            _run_phase(r_rt, r_phases["deliver_tail"])
+                        if config.policy.verify_placement:
+                            p_snap = obs.observe()
+                            slot.ok, slot.reason = obs.verify_workzone_outcome(
+                                p_snap,
+                                item_key=r_job.item.key,
+                                wz=wz,
+                            )
+                        else:
+                            slot.ok, slot.reason = True, "executed"
+                    except BaseException as exc:  # noqa: BLE001
+                        slot.exc = exc
+                        slot.ok = False
+                        slot.reason = str(exc)
+                    finally:
+                        center_clear.set()
+                        done.set()
+
+                th = threading.Thread(
+                    target=_worker,
+                    name=f"stream-right-{r_job.item.key}",
+                    daemon=True,
+                )
+                slot = _InFlightRightJob(
+                    job=r_job,
+                    runtime=r_rt,
+                    center_clear=center_clear,
+                    done=done,
+                    thread=th,
+                    job_wall_t0=w_t0,
+                    job_sim_t0=s_t0,
+                )
+                slot_box.append(slot)
+                th.start()
+                return slot
+
+            idle_logged = False
+            try:
+                while not stop_requested:
+                    in_flight = 1 if right_slot is not None else 0
+                    if config.policy.max_jobs is not None and completed_jobs >= config.policy.max_jobs:
+                        stop_reason = "max_jobs"
+                        break
+                    if config.policy.max_jobs is not None and (completed_jobs + in_flight) >= config.policy.max_jobs:
+                        assert right_slot is not None
+                        _reap_right(right_slot)
+                        right_slot = None
+                        continue
+
+                    if right_slot is not None and right_slot.done.is_set():
+                        _reap_right(right_slot)
+                        right_slot = None
+                        continue
+
+                    snapshot = obs.observe()
+                    excl = frozenset((right_slot.job.item.key,)) if right_slot is not None else None
+                    job = scheduler.next_job(
+                        snapshot,
+                        completed_jobs + (1 if right_slot is not None else 0) + 1,
+                        attempt_counter=attempt_counter,
+                        exclude_keys=excl,
+                    )
+                    if job is None:
+                        if right_slot is not None:
+                            if right_slot.done.is_set():
+                                _reap_right(right_slot)
+                                right_slot = None
+                            else:
+                                sim_time.sleep(config.policy.idle_poll_s)
+                            continue
+                        if not wz.keep_alive_when_empty:
+                            stop_reason = "queue_drained"
+                            break
+                        now = time.monotonic()
+                        if idle_started_at is None:
+                            idle_started_at = now
+                            idle_logged = False
+                        elif config.policy.max_idle_s is not None and (now - idle_started_at) >= config.policy.max_idle_s:
+                            stop_reason = "max_idle"
+                            break
+                        if not idle_logged:
+                            items_dbg = ", ".join(
+                                f"{it.key}@({it.position[0]:.2f},{it.position[1]:.2f},{it.position[2]:.2f},v={it.linear_speed:.2f},z={it.zone_id})"
+                                for it in snapshot.items.values()
+                            )
+                            print(f"[Stream] IDLE — waiting for settled parcel in workzone ({items_dbg})")
+                            idle_logged = True
+                        sim_time.sleep(config.policy.idle_poll_s)
+                        continue
+
+                    idle_started_at = None
+                    idle_logged = False
+                    attempt_counter += 1
+                    job.bindings["needs_init"] = needs_init
+                    runtime, phases = build_job_pipeline_phases(
+                        task_entry,
+                        scene=scene,
+                        job=job,
+                        item_pool=config.items,
+                        allowed=allowed,
+                    )
+                    cinema.set_segment(job.job_index - 1, job.item.prim_path)
+                    overlap_tag = f"overlap:{right_slot.job.item.key}" if right_slot is not None else "solo"
+                    print(
+                        f"[Stream] Job #{job.job_index} START: {job.item.key} "
+                        f"(workzone={job.source_zone.zone_id} waybill={job.bindings.get('waybill_state')} "
+                        f"mode={job.bindings.get('handoff_mode')} cos_z={float(job.bindings.get('waybill_cos_z', 0.0)):+.2f} "
+                        f"pipe={overlap_tag} -> {job.sink_zone.zone_id})"
+                    )
+
+                    j_wall_t0 = time.monotonic()
+                    j_sim_t0 = _sim_now()
+                    if first_start_sim_t is None and j_sim_t0 is not None:
+                        first_start_sim_t = j_sim_t0
+
+                    pre_right_thread: threading.Thread | None = None
+                    pre_right_err: list[BaseException] = []
+                    pre_right_launched = False
+
+                    def _start_pre_right_async() -> None:
+                        nonlocal pre_right_thread, pre_right_launched
+                        if pre_right_launched or not phases["pre_right"]:
+                            return
+                        pre_right_launched = True
+
+                        def _pre_worker() -> None:
+                            try:
+                                _run_phase(runtime, phases["pre_right"])
+                            except BaseException as exc:  # noqa: BLE001
+                                pre_right_err.append(exc)
+
+                        pre_right_thread = threading.Thread(
+                            target=_pre_worker,
+                            name=f"stream-preright-{job.item.key}",
+                            daemon=True,
+                        )
+                        pre_right_thread.start()
+
+                    try:
+                        if needs_init and phases["init"]:
+                            if right_slot is not None:
+                                _reap_right(right_slot)
+                                right_slot = None
+                            _run_phase(runtime, phases["init"])
+                            needs_init = False
+
+                        if right_slot is not None and right_slot.done.is_set():
+                            _reap_right(right_slot)
+                            right_slot = None
+
+                        # If the next parcel sits near/right of the robot midline (by < +0.24m),
+                        # wait until Right clears center (or finishes if by < -0.04m or right_direct)
+                        # so both arms never enter the center workspace simultaneously; if far-left
+                        # corner (by > 0.56m), wait for Right to finish stretching to outfeed so waist
+                        # can yaw left cleanly.
+                        dx_i = float(job.item.position[0]) - float(snapshot.robot_xy[0])
+                        dy_i = float(job.item.position[1]) - float(snapshot.robot_xy[1])
+                        item_by = math.sin(-float(snapshot.robot_yaw)) * dx_i + math.cos(-float(snapshot.robot_yaw)) * dy_i
+                        is_right_direct = not phases["acquire"] and not phases["stage"] and not phases["handoff"]
+                        if right_slot is not None and (is_right_direct or item_by < -0.04 or item_by > 0.56):
+                            _reap_right(right_slot)
+                            right_slot = None
+                        elif right_slot is not None and item_by < 0.24:
+                            while not right_slot.center_clear.is_set():
+                                time.sleep(0.005)
+                            if right_slot.done.is_set():
+                                _reap_right(right_slot)
+                                right_slot = None
+
+                        if right_slot is None and item_by >= 0.0:
+                            _start_pre_right_async()
+
+                        if phases["acquire"]:
+                            _run_phase(runtime, phases["acquire"])
+
+                        # Physical guard (real sim only): verify Left actually lifted the parcel before
+                        # moving to chest/center table or dispatching Right arm across the workspace.
+                        stage_aborted_reason: str | None = None
+                        if job_executor is None and phases["acquire"]:
+                            acq_snap = obs.observe()
+                            acq_it = acq_snap.items.get(job.item.key)
+                            if acq_it is not None:
+                                dz_lift = float(acq_it.position[2]) - float(job.item.position[2])
+                                if dz_lift < 0.020 and float(acq_it.position[2]) < 1.00:
+                                    stage_aborted_reason = (
+                                        f"post-acquire lift failed (z={acq_it.position[2]:.3f}m, dz={dz_lift:+.3f}m)"
+                                    )
+
+                        if stage_aborted_reason is None:
+                            if right_slot is not None:
+                                while not right_slot.center_clear.is_set():
+                                    time.sleep(0.005)
+                                if right_slot.done.is_set():
+                                    _reap_right(right_slot)
+                                    right_slot = None
+                                    _start_pre_right_async()
+                                elif not pre_right_launched and phases["pre_right"]:
+                                    # As soon as Right finishes deliver_tail during Left's stage move,
+                                    # immediately launch pre_right so Right flies straight to pre_catch
+                                    # in parallel with the rest of Left's stage (saves ~0.45s/cycle!).
+                                    _wait_slot = right_slot
+                                    pre_right_launched = True
+
+                                    def _chained_pre_worker() -> None:
+                                        try:
+                                            _wait_slot.done.wait()
+                                            if _wait_slot.exc is None:
+                                                _run_phase(runtime, phases["pre_right"])
+                                        except BaseException as exc:  # noqa: BLE001
+                                            pre_right_err.append(exc)
+
+                                    pre_right_thread = threading.Thread(
+                                        target=_chained_pre_worker,
+                                        name=f"stream-preright-chain-{job.item.key}",
+                                        daemon=True,
+                                    )
+                                    pre_right_thread.start()
+
+                            if phases["stage"]:
+                                _run_phase(runtime, phases["stage"])
+
+                            if job_executor is None and phases["stage"]:
+                                stg_snap = obs.observe()
+                                stg_it = stg_snap.items.get(job.item.key)
+                                if stg_it is not None:
+                                    hmode = str(job.bindings.get("handoff_mode") or "")
+                                    if hmode == "table_relay":
+                                        dx_b = float(stg_it.position[0]) - float(stg_snap.robot_xy[0])
+                                        dy_b = float(stg_it.position[1]) - float(stg_snap.robot_xy[1])
+                                        c_y = math.cos(-float(stg_snap.robot_yaw))
+                                        s_y = math.sin(-float(stg_snap.robot_yaw))
+                                        bx = c_y * dx_b - s_y * dy_b
+                                        by = s_y * dx_b + c_y * dy_b
+                                        if by > 0.14 or bx > 0.80 or float(stg_it.position[2]) < 0.80:
+                                            stage_aborted_reason = (
+                                                f"post-stage table_relay off-center (base=({bx:.3f},{by:.3f}), z={stg_it.position[2]:.3f}m)"
+                                            )
+                                    elif float(stg_it.position[2]) < 1.00:
+                                        stage_aborted_reason = (
+                                            f"post-stage parcel dropped before handoff (z={stg_it.position[2]:.3f}m)"
+                                        )
+
+                        if stage_aborted_reason is None:
+                            if pre_right_thread is not None:
+                                pre_right_thread.join()
+                                pre_right_thread = None
+                                if pre_right_err:
+                                    raise pre_right_err[0]
+
+                            if right_slot is not None:
+                                prev_had_exc = right_slot.exc is not None
+                                _reap_right(right_slot)
+                                right_slot = None
+                                if prev_had_exc:
+                                    # Right hit a controller exception; drop into clean recovery before handoff.
+                                    needs_init = True
+                                    continue
+
+                            if not pre_right_launched and phases["pre_right"]:
+                                _run_phase(runtime, phases["pre_right"])
+                            if phases["handoff"]:
+                                _run_phase(runtime, phases["handoff"])
+                    except Exception as exc:  # noqa: BLE001
+                        if pre_right_thread is not None:
+                            pre_right_thread.join()
+                        if right_slot is not None:
+                            try:
+                                _reap_right(right_slot)
+                            except RuntimeError:
+                                raise
+                            right_slot = None
+                        failed_jobs += 1
+                        consecutive_failures += 1
+                        needs_init = True
+                        scheduler.mark_failed(job.item.key, attempt_counter)
+                        print(f"[Stream] Job #{job.job_index} FAILED (left/handoff): {exc}")
+                        if consecutive_failures >= config.policy.max_consecutive_failures:
+                            raise RuntimeError(
+                                f"Stream aborted after {consecutive_failures} consecutive failure(s): {exc}"
+                            ) from exc
+                        continue
+
+                    if stage_aborted_reason is not None:
+                        if pre_right_thread is not None:
+                            pre_right_thread.join()
+                            pre_right_thread = None
+                        try:
+                            open_fn = getattr(interface, "send_left_hand_joint_positions", None)
+                            if callable(open_fn):
+                                from robot_action_composer.task_runtime.skills.dex_hand import XHAND1_POSE_PRESETS
+                                open_fn(list(XHAND1_POSE_PRESETS["claw_open"]))
+                        except Exception:
+                            pass
+                        failed_jobs += 1
+                        consecutive_failures += 1
+                        # If OCS2 tripped into HOLD (e.g. self-collision), trigger clean FSM recovery on next tick.
+                        try:
+                            q_fsm = getattr(interface, "query_fsm_command", None)
+                            if callable(q_fsm) and q_fsm() != 3:
+                                needs_init = True
+                        except Exception:
+                            pass
+                        if consecutive_failures >= 2:
+                            needs_init = True
+                        scheduler.mark_failed(job.item.key, attempt_counter)
+                        print(f"[Stream] Job #{job.job_index} ABORT ({stage_aborted_reason}) — fast retry")
+                        if consecutive_failures >= config.policy.max_consecutive_failures:
+                            raise RuntimeError(
+                                f"Stream aborted after {consecutive_failures} consecutive failure(s): {stage_aborted_reason}"
+                            )
+                        continue
+
+                    # Fork Right-arm delivery + verification while Left immediately acquires the next parcel!
+                    right_slot = _launch_right(job, runtime, phases, j_wall_t0, j_sim_t0)
+            finally:
+                if right_slot is not None:
+                    try:
+                        _reap_right(right_slot)
+                    except Exception:
+                        pass
+                    right_slot = None
+                end_sim = _sim_now()
+                if completed_jobs >= 2 and first_ok_sim_t is not None and last_ok_sim_t is not None and last_ok_sim_t > first_ok_sim_t:
+                    steady_span = last_ok_sim_t - first_ok_sim_t
+                    steady_avg = steady_span / float(completed_jobs - 1)
+                    steady_pph = 3600.0 / steady_avg
+                    total_tag = (
+                        f" (total {end_sim - first_start_sim_t:.2f}s incl. init)"
+                        if (first_start_sim_t is not None and end_sim is not None)
+                        else ""
+                    )
+                    print(
+                        f"[Stream] Pipeline throughput: steady {steady_avg:.2f}s/parcel "
+                        f"(~{steady_pph:.0f} parcels/hr over {completed_jobs - 1} intervals){total_tag}"
+                    )
+        while not stop_requested and not (
+            config.mode == "workzone" and config.workzone is not None and config.workzone.dual_arm_pipeline
+        ):
             if config.policy.max_jobs is not None and completed_jobs >= config.policy.max_jobs:
                 stop_reason = "max_jobs"
                 break

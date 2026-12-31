@@ -216,6 +216,8 @@ class WorkzoneSpec:
     verify_waybill_cos_min: float = 0.75
     verify_left_workzone: bool = True
     keep_alive_when_empty: bool = True
+    dual_arm_pipeline: bool = False
+    arrival_poll_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -610,6 +612,12 @@ def _parse_workzone(raw: Any) -> WorkzoneSpec:
         verify_waybill_cos_min=float(raw.get("verify_waybill_cos_min", 0.75)),
         verify_left_workzone=bool(raw.get("verify_left_workzone", True)),
         keep_alive_when_empty=bool(raw.get("keep_alive_when_empty", True)),
+        dual_arm_pipeline=bool(raw.get("dual_arm_pipeline", False)),
+        arrival_poll_s=(
+            max(0.005, float(raw["arrival_poll_s"]))
+            if raw.get("arrival_poll_s") is not None
+            else None
+        ),
     )
 
 

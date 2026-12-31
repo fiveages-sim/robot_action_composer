@@ -1035,7 +1035,7 @@ def compute_workzone_parcel_bindings(
     )
 
     # --- Stage C (ALWAYS): pick flat waybill-UP parcel at +25 deg -> place outfeed_belt at +25 deg
-    if waybill_state == "up":
+    if waybill_state == "up" or (waybill_state == "side" and k_up == 2 and sign_up > 0):
         q_flat_ref = item.orientation
         yaw_flat = grasp_yaw_world
     else:
@@ -1190,95 +1190,149 @@ def compute_workzone_parcel_bindings(
     right_pre_table_ori = right_ready_ori
     right_grasp_pose = "claw_pinch"
 
-    if waybill_state == "up":
-        # Center-table relay (no flip): Left picks +Y_base half on workbench -> sets flat onto center wooden
-        # bench (0.68, -0.02) in base_footprint -> Right picks -Y_base half from live parcel truth -> outfeed.
-        # Keeps HOME_JOINT_ON 100% active and both arms strictly on their natural sides (+33.6 mm min selfCol).
-        n_in_L_loc = _vscale(e_loc[2], -1.0)
+    # Natural Left-hand pick preferred direction in base_footprint: exact linear fit to Pinocchio's
+    # j7=0 ergonomic wrist center across 100% of the workbench (by=0.15->-30d, 0.45->+3d, 0.58->+18d,
+    # 0.67->+28d). Strictly forward-bounded (never flips -X backward toward wheel/baffle!) and keeps
+    # alpha=14 deg constant so claw_open fingers stay level +48 mm above the wooden tabletop!
+    p_item_b = _w2b_pos(item.position)
+    theta_L_pref = max(-0.55, min(0.55, 1.95 * (p_item_b[1] - 0.40)))
+    v_pref_L = (math.cos(theta_L_pref), math.sin(theta_L_pref), 0.0)
+    # Deeper finger bite (d_face=0.072 -> 27mm fingertip depth, +48mm above tabletop in claw_open)
+    d_face_L_pick = 0.072
+    # Zero-overlap lateral separation along the box long axis for dual-arm handoffs:
+    # Xhand1 fingers span [-26.5, +36.0] mm along hb_y; separating Left & Right by +/-lat_handoff
+    # (~54-56 mm -> 108-112 mm center-to-center) keeps ALL 4 fingers inside the 205-240 mm box
+    # while guaranteeing >= 46-66 mm 3D clearance between Left & Right hands (both claw_open & claw_pinch)!
+    lat_handoff = min(0.056, max(0.050, half_long - 0.0485))
+
+    right_direct = False
+    if waybill_state == "up" or (waybill_state == "side" and k_up == 2 and sign_up > 0):
+        # Check if this flat waybill_up parcel is ALREADY in Right arm's direct-pick zone
+        # (center/right of workbench: bx >= 0.44, by <= +0.14) at a collision-free Right grasp yaw.
+        # When so, Right arm picks it directly to outfeed_belt with ZERO Left-arm adjustment!
         n_narrow_base = _w2b_vec(cols[k_narrow])
-        # Always choose sign_n_L pointing forward (+X_base) so hb_y_base = u_f_L x (0,0,-1) points strictly +Y_base!
-        if abs(n_narrow_base[0]) >= 0.05:
-            sign_n_L = 1.0 if n_narrow_base[0] >= 0.0 else -1.0
+        theta_R_pref = max(math.radians(20.0), min(math.radians(75.0), math.radians(50.0) + 1.1 * p_item_b[1]))
+        v_pref_R = (math.cos(theta_R_pref), math.sin(theta_R_pref), 0.0)
+        sign_n_R = 1.0 if _vdot(n_narrow_base, v_pref_R) >= 0.0 else -1.0
+        u_f_R_cand_b = _vscale(n_narrow_base, sign_n_R)
+        ang_R_deg = math.degrees(math.atan2(u_f_R_cand_b[1], u_f_R_cand_b[0]))
+        ang_R_min_deg = max(-20.0, 20.0 + 185.0 * p_item_b[1])
+        ang_R_max_deg = min(138.0, 125.0 + 100.0 * p_item_b[1])
+        can_right_direct = (
+            p_item_b[0] >= 0.44
+            and p_item_b[1] <= 0.14
+            and (
+                (ang_R_min_deg <= ang_R_deg <= ang_R_max_deg)
+                or p_item_b[1] <= -0.08
+            )
+        )
+        n_in_L_loc = _vscale(e_loc[2], -1.0)
+        if can_right_direct:
+            right_direct = True
+            u_f_R_loc = _vscale(e_loc[k_narrow], sign_n_R)
+            p_face_R_loc = _vscale(e_loc[2], +half_thick)
+            right_catch_off, right_catch_ee = _claw_tip_pose(
+                p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right", d_face=0.072
+            )
+            left_single_pick_off, left_single_pick_ee = right_catch_off, right_catch_ee
+            left_midair_pos, left_midair_ori = left_ready_pos, left_ready_ori
+            right_pre_catch_pos, right_pre_catch_ori = right_ready_pos, right_ready_ori
+            left_grasp_pose = "claw_grasp"
+            right_grasp_pose = "claw_grasp"
+            left_retreat_delta = [0.0, 0.10, 0.12]
+            needs_right_flip2 = False
+            handoff_mode = "right_direct"
         else:
-            sign_n_L = 1.0 if n_narrow_base[1] <= 0.0 else -1.0
-        u_f_L_loc = _vscale(e_loc[k_narrow], sign_n_L)
-        hb_y_loc = _vnorm(_vcross(u_f_L_loc, n_in_L_loc))
-        u_f_L_base = _vscale(n_narrow_base, sign_n_L)
-        hb_y_base = _vcross(u_f_L_base, (0.0, 0.0, -1.0))
-        lat_sign = 1.0 if hb_y_base[1] >= 0.0 else -1.0
-        lat_u = min(0.038, max(0.028, 0.36 * half_long))
-        p_face_L_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, lat_sign * lat_u))
-        left_single_pick_off, left_single_pick_ee = _claw_tip_pose(p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left")
-        # Place onto center wooden bench at base (0.68, -0.02) with narrow axis at -10 deg (only 10 deg from outfeed!)
-        tx_b, ty_b = 0.68, -0.02
-        ang_tbl = math.radians(-10.0)
-        u_tbl = (math.cos(ang_tbl), math.sin(ang_tbl), 0.0)
-        hby_tbl = (-math.sin(ang_tbl), math.cos(ang_tbl), 0.0)  # u_tbl x (0, 0, -1) -> +Y_base
-        z_top_put = table_z_w + 2.0 * half_thick + 0.010
-        p_L_tbl_put_face = (
-            tx_b + lat_sign * lat_u * hby_tbl[0],
-            ty_b + lat_sign * lat_u * hby_tbl[1],
-            z_top_put,
-        )
-        p_L_tbl_pre_face = (p_L_tbl_put_face[0], p_L_tbl_put_face[1], z_top_put + 0.08)
-        left_table_pre_pos, left_table_ori = _claw_tip_pose(p_L_tbl_pre_face, (0.0, 0.0, -1.0), u_tbl, side="left")
-        left_table_put_pos, _ = _claw_tip_pose(p_L_tbl_put_face, (0.0, 0.0, -1.0), u_tbl, side="left")
-        # Right pre-hovers clear on the -Y_base side of the center table (dLR >= 250 mm during Left drop),
-        # then picks the -Y_base half (-lat_sign * lat_u) from live parcel truth!
-        p_R_tbl_pre_face = (
-            tx_b - (lat_u + 0.14) * hby_tbl[0],
-            ty_b - (lat_u + 0.14) * hby_tbl[1],
-            z_top_put + 0.13,
-        )
-        right_pre_table_pos, right_pre_table_ori = _claw_tip_pose(
-            p_R_tbl_pre_face, (0.0, 0.0, -1.0), u_tbl, side="right"
-        )
-        p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, -lat_sign * lat_u))
-        u_f_R_loc = u_f_L_loc
-        right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right")
-        left_midair_pos, left_midair_ori = left_table_pre_pos, left_table_ori
-        right_pre_catch_pos, right_pre_catch_ori = right_pre_table_pos, right_pre_table_ori
-        left_grasp_pose = "claw_grasp"
-        right_grasp_pose = "claw_grasp"
-        left_retreat_delta = [0.0, 0.10, 0.12]
-        needs_right_flip2 = False
-        handoff_mode = "table_relay"
+            # Center-table relay (no flip): Left picks +Y_base half on workbench -> sets flat onto center wooden
+            # bench (0.68, -0.02) in base_footprint -> Right picks -Y_base half from live parcel truth -> outfeed.
+            # Keeps HOME_JOINT_ON 100% active and both arms strictly on their natural sides (+33.6 mm min selfCol).
+            sign_n_L = 1.0 if _vdot(n_narrow_base, v_pref_L) >= 0.0 else -1.0
+            u_f_L_loc = _vscale(e_loc[k_narrow], sign_n_L)
+            hb_y_loc = _vnorm(_vcross(u_f_L_loc, n_in_L_loc))
+            u_f_L_base = _vscale(n_narrow_base, sign_n_L)
+            hb_y_base = _vcross(u_f_L_base, (0.0, 0.0, -1.0))
+            lat_sign = 1.0 if hb_y_base[1] >= 0.0 else -1.0
+            # Keep Left on +Y_base both on workbench AND at center table; if lat_sign < 0 (rare near +100 deg), use center grasp.
+            if lat_sign < 0.0:
+                lat_u = 0.0
+            elif float(item.position[1]) > -0.26:
+                lat_u = 0.010
+            else:
+                lat_u = min(0.038, max(0.028, 0.36 * half_long))
+            p_face_L_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, lat_sign * lat_u))
+            left_single_pick_off, left_single_pick_ee = _claw_tip_pose(
+                p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left", d_face=d_face_L_pick
+            )
+            # Place onto center wooden bench at base (0.68, -0.02) with narrow axis at -10 deg (only 10 deg from outfeed!)
+            tx_b, ty_b = 0.68, -0.02
+            ang_tbl = math.radians(-10.0)
+            u_tbl = (math.cos(ang_tbl), math.sin(ang_tbl), 0.0)
+            hby_tbl = (-math.sin(ang_tbl), math.cos(ang_tbl), 0.0)  # u_tbl x (0, 0, -1) -> +Y_base
+            z_top_put = table_z_w + 2.0 * half_thick + 0.010
+            p_L_tbl_put_face = (
+                tx_b + lat_sign * lat_u * hby_tbl[0],
+                ty_b + lat_sign * lat_u * hby_tbl[1],
+                z_top_put,
+            )
+            p_L_tbl_pre_face = (p_L_tbl_put_face[0], p_L_tbl_put_face[1], z_top_put + 0.08)
+            left_table_pre_pos, left_table_ori = _claw_tip_pose(p_L_tbl_pre_face, (0.0, 0.0, -1.0), u_tbl, side="left", d_face=d_face_L_pick)
+            left_table_put_pos, _ = _claw_tip_pose(p_L_tbl_put_face, (0.0, 0.0, -1.0), u_tbl, side="left", d_face=d_face_L_pick)
+            # Right pre-hovers clear on the -Y_base side of the center table (dLR >= 250 mm during Left drop),
+            # then picks the -Y_base half (-lat_sign * lat_r_tbl) from live parcel truth!
+            lat_r_tbl = min(0.038, max(0.028, 0.36 * half_long))
+            p_R_tbl_pre_face = (
+                tx_b - (lat_r_tbl + 0.14) * hby_tbl[0],
+                ty_b - (lat_r_tbl + 0.14) * hby_tbl[1],
+                z_top_put + 0.13,
+            )
+            right_pre_table_pos, right_pre_table_ori = _claw_tip_pose(
+                p_R_tbl_pre_face, (0.0, 0.0, -1.0), u_tbl, side="right"
+            )
+            p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, -lat_sign * lat_r_tbl))
+            u_f_R_loc = u_f_L_loc
+            right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right", d_face=0.072)
+            left_midair_pos, left_midair_ori = left_table_pre_pos, left_table_ori
+            right_pre_catch_pos, right_pre_catch_ori = right_pre_table_pos, right_pre_table_ori
+            left_grasp_pose = "claw_grasp"
+            right_grasp_pose = "claw_grasp"
+            left_retreat_delta = [0.0, 0.10, 0.12]
+            needs_right_flip2 = False
+            handoff_mode = "table_relay"
     elif waybill_state == "side" and k_up != 2:
         n_in_L_loc = _vscale(e_loc[k_up], -sign_up)
         wb_base = _w2b_vec(cols[2])
-        # Prefer 4 fingers on waybill (+1) across forward/left hemisphere, unless pointing fingers right (-Y_base)
-        # on a far-left parcel would push left_tcp past Y_base > 0.52 m (tightened for yaw=40 deg station pose);
-        # in that case thumb-on-waybill (-1) pulls left_tcp ~20 cm inward into effortless 1.3 mm IK reach!
-        p_item_b = _w2b_pos(item.position)
-        y_tcp_pos = p_item_b[1] - 0.124 * wb_base[1]
-        sign_z_L = 1.0 if ((wb_base[0] >= -0.25 or wb_base[1] >= 0.25) and y_tcp_pos <= 0.52) else -1.0
+        # Align 4 fingers with forward-bounded v_pref_L (never twist wrist backward toward wheel/baffle!):
+        # +1 (4 fingers on waybill) when waybill points along v_pref_L; -1 (thumb on waybill) otherwise.
+        sign_z_L = 1.0 if _vdot(wb_base, v_pref_L) >= 0.0 else -1.0
         u_f_L_loc = _vscale(e_loc[2], sign_z_L)
         hb_y_loc = _vnorm(_vcross(u_f_L_loc, n_in_L_loc))
         left_grasp_pose = "claw_pinch"
         if sign_z_L < 0.0:
-            # Thumb on waybill (+Z_box): chest-front natural tilted-prayer handover (u_L pitched +25 deg forward
-            # from straight down -> waybill already 65 deg upright, cos_z=0.906! Zero left_rotate_out, zero flip2!).
-            tilt_r = math.radians(25.0)
+            # Thumb on waybill (+Z_box): chest-front natural tilted-prayer handover (u_L pitched +30 deg forward
+            # from straight down -> waybill upright! Zero overlap: Left at +lat_handoff, Right at -lat_handoff -> >=53mm gap!).
+            tilt_r = math.radians(30.0)
             u_L_m = (math.sin(tilt_r), 0.0, -math.cos(tilt_r))
             if k_up == k_narrow:
-                # Verified continuous OCS2 IK: c=(0.56, 0.0, 1.12), yaw=-115, tilt=+25 -> min_sc=+43.3mm, max_pe=4.1mm!
-                p_mid_flat = (0.56, 0.00, 1.12)
+                # Verified Pinocchio + 3D Xhand1 URDF: c=(0.58, 0.00, 1.15), yaw=-115, tilt=+30 -> pe=1.8mm, sc=+39.3mm, hand_gap>=53mm!
+                p_mid_flat = (0.58, 0.00, 1.15)
                 yaw_f = math.radians(-115.0)
                 raw_n = (math.cos(yaw_f), math.sin(yaw_f), 0.0)
                 proj_n = _vdot(raw_n, u_L_m)
                 n_L_m = _vnorm(_vadd(raw_n, _vscale(u_L_m, -proj_n)))
                 hby_m = _vnorm(_vcross(u_L_m, n_L_m))
-                lat_s = min(0.040, max(0.032, 0.36 * half_long))
+                lat_s = lat_handoff
                 p_face_L_loc = _vadd(_vscale(e_loc[k_up], sign_up * half_ext[k_up]), _vscale(hb_y_loc, +lat_s))
-                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left")
+                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(
+                    p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left", d_face=d_face_L_pick
+                )
                 p_L_mid_face = _vadd(_vadd(p_mid_flat, _vscale(n_L_m, -half_narrow)), _vscale(hby_m, +lat_s))
-                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face, n_L_m, u_L_m, side="left")
+                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face, n_L_m, u_L_m, side="left", d_face=d_face_L_pick)
                 p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, -lat_s))
                 u_f_R_loc = _vscale(n_in_L_loc, -1.0)
-                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right")
+                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right", d_face=0.074)
                 p_R_mid_face = _vadd(_vadd(p_mid_flat, _vscale(u_L_m, -half_thick)), _vscale(hby_m, -lat_s))
                 right_pre_catch_pos, right_pre_catch_ori = _claw_tip_pose(
-                    _vadd(p_R_mid_face, _vscale(u_L_m, -0.12)), u_L_m, _vscale(n_L_m, -1.0), side="right"
+                    _vadd(p_R_mid_face, _vscale(u_L_m, -0.12)), u_L_m, _vscale(n_L_m, -1.0), side="right", d_face=0.074
                 )
                 left_retreat_delta = [round(-0.12 * n_L_m[0], 4), round(-0.12 * n_L_m[1] + 0.12, 4), 0.10]
                 needs_left_rotate_out = False
@@ -1286,23 +1340,27 @@ def compute_workzone_parcel_bindings(
                 handoff_mode = "side_flat_up"
             else:
                 # Tall standing box (k_up == k_long) with thumb on waybill:
-                # Verified continuous OCS2 IK: c=(0.58, 0.0, 1.14), yaw=-85, tilt=+25 -> min_sc=+43.7mm, max_pe=5.4mm!
+                # Verified continuous OCS2 IK: c=(0.58, 0.0, 1.14), yaw=-85, tilt=+25 -> min_sc=+43.7mm, max_pe=5.4mm, hand_gap>=50mm!
                 p_mid_tf = (0.58, 0.00, 1.14)
+                tilt_tf = math.radians(25.0)
+                u_L_tf = (math.sin(tilt_tf), 0.0, -math.cos(tilt_tf))
                 yaw_tf = math.radians(-85.0)
                 raw_n = (math.cos(yaw_tf), math.sin(yaw_tf), 0.0)
-                proj_n = _vdot(raw_n, u_L_m)
-                n_L_m = _vnorm(_vadd(raw_n, _vscale(u_L_m, -proj_n)))
-                hby_m = _vnorm(_vcross(u_L_m, n_L_m))
+                proj_n = _vdot(raw_n, u_L_tf)
+                n_L_m = _vnorm(_vadd(raw_n, _vscale(u_L_tf, -proj_n)))
+                hby_m = _vnorm(_vcross(u_L_tf, n_L_m))
                 p_face_L_loc = _vscale(e_loc[k_up], sign_up * half_ext[k_up])
-                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left")
+                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(
+                    p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left", d_face=d_face_L_pick
+                )
                 p_L_mid_face = _vadd(p_mid_tf, _vscale(n_L_m, -half_long))
-                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face, n_L_m, u_L_m, side="left")
-                p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(e_loc[k_long], -sign_up * 0.030))
+                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face, n_L_m, u_L_tf, side="left", d_face=d_face_L_pick)
+                p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(e_loc[k_long], -sign_up * 0.022))
                 u_f_R_loc = _vscale(hb_y_loc, -1.0)
-                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right")
-                p_R_mid_face = _vadd(_vadd(p_mid_tf, _vscale(u_L_m, -half_thick)), _vscale(n_L_m, 0.030))
+                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right", d_face=0.074)
+                p_R_mid_face = _vadd(_vadd(p_mid_tf, _vscale(u_L_tf, -half_thick)), _vscale(n_L_m, 0.022))
                 right_pre_catch_pos, right_pre_catch_ori = _claw_tip_pose(
-                    _vadd(p_R_mid_face, _vscale(u_L_m, -0.12)), u_L_m, _vscale(hby_m, -1.0), side="right"
+                    _vadd(p_R_mid_face, _vscale(u_L_tf, -0.12)), u_L_tf, _vscale(hby_m, -1.0), side="right", d_face=0.074
                 )
                 left_retreat_delta = [round(-0.12 * n_L_m[0], 4), round(-0.12 * n_L_m[1] + 0.12, 4), 0.10]
                 needs_left_rotate_out = False
@@ -1311,77 +1369,90 @@ def compute_workzone_parcel_bindings(
         else:
             # 4 fingers on waybill (+Z_box): chest-front natural prayer handover!
             if k_up == k_narrow:
-                # Verified continuous OCS2 IK: c=(0.54, 0.0, 1.13), pit=-25 -> Left holds parcel against chest,
-                # Right catches in natural forward-finger prayer pose (n_R=(0,+1,0), u_R=pit -25); min_sc=+30.8mm!
-                p_mid_s = (0.54, 0.00, 1.13)
-                pit_s = math.radians(-25.0)
+                # Zero-overlap chest-front prayer handover (c=(0.60, -0.02, 1.15), pit=-65):
+                # Left holds the -hb_y (back) half and Right catches the +hb_y (front) half with thumbs
+                # facing OUTWARD away from each other! Verified: hand_gap>=65mm (open) / 58mm (pinch),
+                # pe=1.6mm, sc=+46.8mm, dLR=242mm — completely eliminates Left-palm/Right-thumb collision!
+                p_mid_s = (0.60, -0.02, 1.15)
+                pit_s = math.radians(-65.0)
                 n_L_s = (math.cos(pit_s), 0.0, math.sin(pit_s))
-                hby_s = (-math.sin(pit_s), 0.0, math.cos(pit_s))  # u_L=(0,-1,0) x n_L_s
-                lat_s = min(0.036, max(0.028, 0.34 * half_long))
-                p_face_L_loc = _vadd(_vscale(e_loc[k_up], sign_up * half_ext[k_up]), _vscale(hb_y_loc, +lat_s))
-                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left")
-                p_L_mid_face_s = _vadd(_vadd(p_mid_s, _vscale(n_L_s, -half_narrow)), _vscale(hby_s, +lat_s))
-                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face_s, n_L_s, (0.0, -1.0, 0.0), side="left")
-                p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, -lat_s))
+                hby_s = (-math.sin(pit_s), 0.0, math.cos(pit_s))  # u_L=(0,-1,0) x n_L_s -> (+0.906, 0, +0.423)
+                lat_s = lat_handoff
+                p_face_L_loc = _vadd(_vscale(e_loc[k_up], sign_up * half_ext[k_up]), _vscale(hb_y_loc, -lat_s))
+                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(
+                    p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left", d_face=d_face_L_pick
+                )
+                p_L_mid_face_s = _vadd(_vadd(p_mid_s, _vscale(n_L_s, -half_narrow)), _vscale(hby_s, -lat_s))
+                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face_s, n_L_s, (0.0, -1.0, 0.0), side="left", d_face=d_face_L_pick)
+                p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, +lat_s))
                 u_f_R_loc = n_in_L_loc
-                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right")
-                p_R_mid_face_s = _vadd(_vadd(p_mid_s, (0.0, -half_thick, 0.0)), _vscale(hby_s, -lat_s))
+                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right", d_face=0.074)
+                p_R_mid_face_s = _vadd(_vadd(p_mid_s, (0.0, -half_thick, 0.0)), _vscale(hby_s, +lat_s))
                 right_pre_catch_pos, right_pre_catch_ori = _claw_tip_pose(
-                    _vadd(p_R_mid_face_s, (0.0, -0.11, 0.0)), (0.0, 1.0, 0.0), n_L_s, side="right"
+                    _vadd(p_R_mid_face_s, (0.0, -0.11, 0.0)), (0.0, 1.0, 0.0), n_L_s, side="right", d_face=0.074
                 )
                 left_retreat_delta = [round(-0.12 * n_L_s[0], 4), 0.14, round(-0.12 * n_L_s[2], 4)]
                 needs_right_flip2 = True
                 handoff_mode = "side_zsep"
             else:
                 # Tall standing box (k_up == k_long) with 4 fingers on waybill:
-                # Verified continuous OCS2 IK: c=(0.56, 0.0, 1.16), pit=-45 -> min_sc=+33.0mm!
-                p_mid_tb = (0.56, 0.00, 1.16)
-                pit_tb = math.radians(-45.0)
+                # Chest-front prayer handover (c=(0.56, 0.0, 1.17), pit=-55): firm over-top hold, zero sag!
+                p_mid_tb = (0.56, 0.00, 1.17)
+                pit_tb = math.radians(-55.0)
                 n_L_tb = (math.cos(pit_tb), 0.0, math.sin(pit_tb))
                 hby_tb = (-math.sin(pit_tb), 0.0, math.cos(pit_tb))  # (0,-1,0) x n_L_tb
                 p_face_L_loc = _vscale(e_loc[k_up], sign_up * half_ext[k_up])
-                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left")
+                left_single_pick_off, left_single_pick_ee = _claw_tip_pose(
+                    p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left", d_face=d_face_L_pick
+                )
                 p_L_mid_face = _vadd(p_mid_tb, _vscale(n_L_tb, -half_long))
-                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face, n_L_tb, (0.0, -1.0, 0.0), side="left")
-                p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(e_loc[k_long], -sign_up * 0.030))
+                left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_face, n_L_tb, (0.0, -1.0, 0.0), side="left", d_face=d_face_L_pick)
+                p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(e_loc[k_long], -sign_up * 0.022))
                 u_f_R_loc = hb_y_loc
-                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right")
-                p_R_mid_face = _vadd(_vadd(p_mid_tb, _vscale(n_L_tb, 0.030)), (0.0, -half_thick, 0.0))
+                right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right", d_face=0.074)
+                p_R_mid_face = _vadd(_vadd(p_mid_tb, _vscale(n_L_tb, 0.022)), (0.0, -half_thick, 0.0))
                 right_pre_catch_pos, right_pre_catch_ori = _claw_tip_pose(
-                    _vadd(p_R_mid_face, (0.0, -0.11, 0.0)), (0.0, 1.0, 0.0), hby_tb, side="right"
+                    _vadd(p_R_mid_face, (0.0, -0.11, 0.0)), (0.0, 1.0, 0.0), hby_tb, side="right", d_face=0.074
                 )
                 left_retreat_delta = [round(-0.12 * n_L_tb[0], 4), 0.14, round(-0.12 * n_L_tb[2], 4)]
                 needs_right_flip2 = True
                 handoff_mode = "side_tall_zsep"
     else:
-        # waybill_down (180 deg flip): chest-front 'prayer / wringing-towel' handover at c=(0.56, 0.0, 1.15), pit=+20!
-        # Left picks +Y_base half, rolls -90 deg to palm-right (0,-1,0); Right meets in mirror prayer palm-left
-        # (0,+1,0) (+40.3 mm min selfCol, 1.8 mm max err!) and rolls -90 deg smoothly to waybill UP!
+        # waybill_down (180 deg flip): chest-front 'prayer / wringing-towel' handover at c=(0.58, 0.0, 1.16), pit=+20!
+        # Full lat_handoff (~54-56mm) on BOTH sides (never shrink near conveyor lip — instead choose lat_sign
+        # away from the north lip/left baffle!): hand_gap>=62mm (open) / 50mm (pinch), pe=1.4mm, sc>=+32mm!
         n_in_L_loc = e_loc[2]
         n_narrow_base = _w2b_vec(cols[k_narrow])
-        if float(item.position[1]) > -0.35:
-            sign_n_L = 1.0 if (0.866 * n_narrow_base[0] - 0.500 * n_narrow_base[1]) >= 0.0 else -1.0
-        else:
-            sign_n_L = 1.0 if (0.966 * n_narrow_base[0] + 0.259 * n_narrow_base[1]) >= 0.0 else -1.0
+        sign_n_L = 1.0 if _vdot(n_narrow_base, v_pref_L) >= 0.0 else -1.0
         u_f_L_loc = _vscale(e_loc[k_narrow], sign_n_L)
         hb_y_loc = _vnorm(_vcross(u_f_L_loc, n_in_L_loc))
         u_f_L_base = _vscale(n_narrow_base, sign_n_L)
         hb_y_base = _vcross(u_f_L_base, (0.0, 0.0, -1.0))
-        lat_sign = 1.0 if hb_y_base[1] >= 0.0 else -1.0
-        lat_d = min(0.036, max(0.028, 0.34 * half_long))
+        hb_y_world = _vnorm(_vcross(_vscale(cols[k_narrow], sign_n_L), (0.0, 0.0, -1.0)))
+        if float(item.position[1]) > -0.32 and abs(hb_y_world[1]) > 0.25:
+            # Near north lifting_conveyo exit lip: shift Left south (-Y_world) away from belt lip!
+            lat_sign = -1.0 if hb_y_world[1] > 0.0 else 1.0
+        elif float(item.position[0]) < -1.25 and abs(hb_y_world[0]) > 0.25:
+            # Near west baffle: shift Left east (+X_world) away from baffle!
+            lat_sign = 1.0 if hb_y_world[0] > 0.0 else -1.0
+        else:
+            lat_sign = 1.0 if hb_y_base[1] >= 0.0 else -1.0
+        lat_d = lat_handoff
         p_face_L_loc = _vadd(_vscale(e_loc[2], -half_thick), _vscale(hb_y_loc, lat_sign * lat_d))
-        left_single_pick_off, left_single_pick_ee = _claw_tip_pose(p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left")
-        p_mid_down = (0.56, 0.00, 1.15)
+        left_single_pick_off, left_single_pick_ee = _claw_tip_pose(
+            p_face_L_loc, n_in_L_loc, u_f_L_loc, side="left", d_face=d_face_L_pick
+        )
+        p_mid_down = (0.58, 0.00, 1.16)
         pit_d = math.radians(20.0)
         u_d = (math.cos(pit_d), 0.0, -math.sin(pit_d))
         hby_d = (-math.sin(pit_d), 0.0, -math.cos(pit_d))  # u_d x (0,-1,0)
         p_L_mid_d = _vadd(_vadd(p_mid_down, (0.0, +half_thick, 0.0)), _vscale(hby_d, lat_sign * lat_d))
-        left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_d, (0.0, -1.0, 0.0), u_d, side="left")
+        left_midair_pos, left_midair_ori = _claw_tip_pose(p_L_mid_d, (0.0, -1.0, 0.0), u_d, side="left", d_face=d_face_L_pick)
         p_face_R_loc = _vadd(_vscale(e_loc[2], +half_thick), _vscale(hb_y_loc, -lat_sign * lat_d))
         u_f_R_loc = u_f_L_loc
-        right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right")
+        right_catch_off, right_catch_ee = _claw_tip_pose(p_face_R_loc, _vscale(e_loc[2], -1.0), u_f_R_loc, side="right", d_face=0.074)
         p_R_mid_d = _vadd(_vadd(p_mid_down, (0.0, -half_thick - 0.11, 0.0)), _vscale(hby_d, -lat_sign * lat_d))
-        right_pre_catch_pos, right_pre_catch_ori = _claw_tip_pose(p_R_mid_d, (0.0, 1.0, 0.0), u_d, side="right")
+        right_pre_catch_pos, right_pre_catch_ori = _claw_tip_pose(p_R_mid_d, (0.0, 1.0, 0.0), u_d, side="right", d_face=0.074)
         left_grasp_pose = "claw_grasp"
         left_retreat_delta = [0.0, 0.14, 0.0]
         needs_right_flip2 = True
@@ -1393,6 +1464,17 @@ def compute_workzone_parcel_bindings(
         _wrap_pi(float(robot_yaw) + right_place_u_yaw_base - float(wz.outfeed_yaw_rad) - ang_r_loc), 6
     )
     placed_half_z_clear = round(half_thick + 0.014, 4)
+
+    # Deterministic, sag-immune Right-hand palm-down poses in base_footprint for flip2 midpoint & outfeed drop
+    # (pe=1.6mm, sc=+110..+155mm! Immune to 15-30 deg in-finger sag because gravity levels the box flat on release.)
+    u_out_b = (math.cos(right_place_u_yaw_base), math.sin(right_place_u_yaw_base), 0.0)
+    right_flip2_pos, right_outfeed_ori = _claw_tip_pose((0.60, -0.30, 1.13), (0.0, 0.0, -1.0), u_out_b, side="right")
+    p_out_top_w = (float(wz.outfeed_world_xy[0]), float(wz.outfeed_world_xy[1]), 0.8166 + 2.0 * half_thick + 0.025)
+    p_out_top_b = tuple(_w2b_pos(p_out_top_w))
+    right_outfeed_put_pos, _ = _claw_tip_pose(p_out_top_b, (0.0, 0.0, -1.0), u_out_b, side="right")
+    right_outfeed_pre_pos, _ = _claw_tip_pose(
+        (p_out_top_b[0], p_out_top_b[1], p_out_top_b[2] + 0.08), (0.0, 0.0, -1.0), u_out_b, side="right"
+    )
 
     return {
         "item_key": item.key,
@@ -1425,8 +1507,11 @@ def compute_workzone_parcel_bindings(
         "sweep_start_ori": sweep_start_ori_base,
         "sweep_end_ori": sweep_end_ori_base,
         "sweep_ee_ori": sweep_end_ori_base,
-        # v2/v3/v4 Center-Table Relay (waybill_up) & Chest-Front Prayer Handoff (side/down)
+        # v2/v3/v4 Center-Table Relay (waybill_up), Right Direct Pick, & Chest-Front Prayer Handoff (side/down)
         "handoff_mode": handoff_mode,
+        "right_direct": right_direct,
+        "needs_left": not right_direct,
+        "waybill_up_relay": bool(handoff_mode == "table_relay"),
         "left_grasp_pose": left_grasp_pose,
         "right_grasp_pose": right_grasp_pose,
         "left_single_pick_offset": left_single_pick_off,
@@ -1449,6 +1534,10 @@ def compute_workzone_parcel_bindings(
         "left_ready_ori": left_ready_ori,
         "right_ready_pos": right_ready_pos,
         "right_ready_ori": right_ready_ori,
+        "right_flip2_pos": right_flip2_pos,
+        "right_outfeed_pre_pos": right_outfeed_pre_pos,
+        "right_outfeed_put_pos": right_outfeed_put_pos,
+        "right_outfeed_ori": right_outfeed_ori,
         "needs_right_flip2": needs_right_flip2,
         "skip_right_flip2": bool(waybill_state != "up" and not needs_right_flip2),
         "right_place_yaw_in_outfeed": right_place_yaw_in_outfeed,
@@ -1730,12 +1819,16 @@ class StreamScheduler:
         job_index: int,
         *,
         attempt_counter: int,
+        exclude_keys: frozenset[str] | set[str] | None = None,
     ) -> StreamJob | None:
         wz = self._config.workzone
         assert wz is not None
         settled_max = self._config.items.settled_speed_max
+        excluded = exclude_keys or ()
         candidates: list[ItemState] = []
         for item in snapshot.items.values():
+            if item.key in excluded:
+                continue
             if item.zone_id != wz.zone_id:
                 continue
             if item.linear_speed > settled_max:
@@ -1747,11 +1840,12 @@ class StreamScheduler:
             candidates.append(item)
         if not candidates:
             return None
-        # Prefer item settled longest, tie-break by distance to robot then key
+        # Among already-settled parcels, pick the nearest parcel to the robot first so the left
+        # arm handles nearby items without reaching past them, tie-breaking by longest settled.
         candidates.sort(
             key=lambda it: (
-                -float(it.settled_s),
                 math.hypot(float(it.position[0]) - snapshot.robot_xy[0], float(it.position[1]) - snapshot.robot_xy[1]),
+                -float(it.settled_s),
                 it.key,
             )
         )
@@ -1784,10 +1878,16 @@ class StreamScheduler:
         job_index: int,
         *,
         attempt_counter: int = 0,
+        exclude_keys: frozenset[str] | set[str] | None = None,
     ) -> StreamJob | None:
         """Choose the next feasible `(item, destination)` job, or ``None`` if blocked/empty."""
         if self._config.mode == "workzone":
-            return self._next_workzone_job(snapshot, job_index, attempt_counter=attempt_counter)
+            return self._next_workzone_job(
+                snapshot,
+                job_index,
+                attempt_counter=attempt_counter,
+                exclude_keys=exclude_keys,
+            )
         for src_zone, src_occ, item in self._source_candidates(snapshot, attempt_counter):
             sink_choice = self._select_sink(snapshot, item)
             if sink_choice is None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from fnmatch import fnmatch
 import math
+import threading
 import time
 from typing import Any
 
@@ -120,6 +121,7 @@ class WorldStateObserver:
         self._geometries: dict[str, PalletGeometry] | None = None
         self._tracked_items: list[tuple[str, str, str]] | None = None  # (key, prim_path, category)
         self._settled_since: dict[str, float] = {}
+        self._obs_lock = threading.Lock()
 
     def _sim(self) -> SimBackend:
         return self._backend if self._backend is not None else get_sim_backend()
@@ -237,6 +239,10 @@ class WorldStateObserver:
 
     def observe(self) -> WorldSnapshot:
         """Capture one atomic snapshot of robot, tracked items, and pallet occupancy."""
+        with self._obs_lock:
+            return self._observe_unlocked()
+
+    def _observe_unlocked(self) -> WorldSnapshot:
         sim = self._sim()
         geoms = self._ensure_pallet_geometries()
         tracked = self._ensure_tracked_items()
